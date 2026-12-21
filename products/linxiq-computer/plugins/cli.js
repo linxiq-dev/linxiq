@@ -6,6 +6,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 import { AGENT_NAME } from '../agent-names.js'
 import { isPluginEventSourceDeviceId, listenForPluginEvents } from './listen.js'
+import { MAX_WAIT, validWait, waitForPluginEvent } from './wait.js'
 import { signPlugin } from './runner.js'
 
 const LISTENER_STATE = 'plugin-listeners-v1'
@@ -23,7 +24,10 @@ linxiq plugin keygen <新目录>
 linxiq plugin sign <包目录> --key-id <签名密钥ID> --key <私钥.pem>
 linxiq plugin ui
 linxiq plugin identity --as <主控名称>
-linxiq plugin listen <源设备ID> --config <配置.json> --as <主控名称>`
+linxiq plugin listen <源设备ID> --config <配置.json> --as <主控名称>
+linxiq plugin wait --device <电脑名或设备ID> --plugin <插件ID> --as <主控名称> [--event <事件名>] [--once] [--timeout-ms <毫秒>]
+  在已有 Agent 连接上等待一条获准的事件，输出一行 JSON 后签收并退出。默认等待 24 小时，超时返回 idle。
+  示例  linxiq plugin wait --as codex --device HOME-PC --plugin wechat --event message.received --once`
 
 function usageError() {
   return new Error(`插件命令参数无效。\n${USAGE}`)
@@ -121,10 +125,31 @@ async function lockListener(home, expectedOrigin) {
 
 export async function runPluginCli({
   args = [], home, agentName, controllerServer, withController, invoke, openPlugins, output = console.log, log = console.error, signal,
-  listen = listenForPluginEvents,
+  listen = listenForPluginEvents, requestShared,
 } = {}) {
   const [action, ...values] = args
   if (!action || action === 'help' || action === '--help' || action === '-h') { output(USAGE); return }
+  if (action === 'wait') {
+    if (values.length === 1 && ['--help','-h'].includes(values[0])) { output(USAGE); return }
+    const { flags } = parameters(values, 0, { as: STR, device: STR, plugin: STR, event: STR, once: { type: 'boolean' }, 'timeout-ms': STR })
+    if (!AGENT_NAME.test(agentName ?? '') || flags.as !== undefined && flags.as !== agentName)
+      throw new Error('请用 --as 指定正在运行的 Agent 主控身份')
+    const timeout = flags['timeout-ms'] ?? String(MAX_WAIT)
+    const options = { device: flags.device?.trim(), plugin: flags.plugin, name: flags.event, timeoutMs: Number(timeout) }
+    if (!/^\d+$/.test(timeout) || !validWait(options)) throw usageError()
+    if (!controllerServer) throw new Error('此 Agent 还没有登录，请先在对应 MCP 会话中调用 link_devices')
+    const print = output !== console.log ? output : line => new Promise((resolve, reject) => {
+      const failed = error => reject(error)
+      process.stdout.once('error', failed)
+      process.stdout.write(line + '\n', error => {
+        if (error) return reject(error)
+        process.stdout.off('error', failed)
+        resolve()
+      })
+    })
+    return interruptible(stop => waitForPluginEvent({ home, server: remoteOrigin(controllerServer),
+      requestShared, options, signal: stop, output: print }), signal)
+  }
   const agentCommand = action === 'identity' || action === 'listen'
   if (agentCommand) {
     const listening = action === 'listen'

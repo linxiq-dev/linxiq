@@ -51,3 +51,13 @@ export async function runOwnedAgent({ params, peer, signal, runtime, policy, pro
   }
   return run(request, ceiling)
 }
+
+// The host router only sends RpcError messages to a peer. Keep the same boundary
+// for policy-limited runs, shared runs and the owner's original command path.
+export async function agentRpc(RpcError, invoke) {
+  try { return await invoke() }
+  catch (error) {
+    if (error instanceof RpcError) throw error
+    throw new RpcError(error?.code ?? 'AGENT_FAILED', error?.message ?? String(error))
+  }
+}

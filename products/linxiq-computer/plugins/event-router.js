@@ -386,7 +386,7 @@ export function createEventRouter({
   function lend(candidate, access, now, wanted, lease) {
     let next = Infinity
     for (const item of candidate.pending) {
-      if (!wanted(item.targetId)) continue
+      if (!wanted(item.targetId, item.event)) continue
       if (item.availableAt > now) { next = Math.min(next, item.availableAt); continue }
       item.attempts += 1
       item.availableAt = now + lease
@@ -426,6 +426,30 @@ export function createEventRouter({
       })
       if (result?.queued || storageError) schedule(0)
       return result ?? { accepted: false, reason: 'storage' }
+    },
+
+    // A single suspended request, separate from the bounded events/next poll.
+    // Wait for a committed change, a matching lease becoming due, or cancellation.
+    async wait(peerId, { plugin, name, timeoutMs, signal }) {
+      if (!id(peerId) || peerId.length > 251 || !id(plugin) || name !== undefined && !EVENT_NAME.test(name) ||
+          !boundedInt(timeoutMs, 1, 86_400_000)) return { refused: true }
+      const target = `peer:${peerId}`, until = Date.now() + timeoutMs
+      const matches = (to, event) => to === target && event.pluginId === plugin && (!name || name === event.name)
+      while (!closed && !signal?.aborted) {
+        const result = transaction((candidate, access, now, changed) => {
+          if (!Array.from(access.allowed.values()).some(rule => matches(rule.targetId, rule))) return { refused: true }
+          if (now >= until) return { idle: true }
+          const { item, event, next } = lend(candidate, access, now, matches, peerLeaseMs)
+          if (!item) return { wakeAt: Math.min(next, until) }
+          changed()
+          return { deliveryId: item.deliveryId, event }
+        })
+        if (!result) return { unavailable: true }
+        if (!result.wakeAt) return result
+        if (waiters.size >= MAX_WAITERS) return { busy: true }
+        await waitForPoll(Math.max(0, result.wakeAt - Date.now()), signal)
+      }
+      return { cancelled: true }
     },
 
     async poll(peerId, { waitMs = 0, leaseMs, signal } = {}) {

@@ -267,6 +267,10 @@ hidden there (`.env`, `.git`): linxiq runs outside your sandbox and must not rea
 file the answer gives the same copy as a command, `linxiq files send|get …`, to run in your own shell — also the way to
 copy a big file in the background. To move or delete a file, use `link_command`.
 
+## 后台等待插件事件
+
+需要收到已授权的插件事件后继续工作时，先调用 `link_devices`，再用后台命令 `linxiq plugin wait --as codex --device HOME-PC --plugin wechat --event message.received --once`。换成当前主控和来源电脑的实际名称。等进程退出后读取标准输出的一行 JSON，`idle: true` 表示超时。保留前台 MCP 连接，不要另起同身份监听进程或定时查询。此命令只领取转发给当前 Agent 的事件，用户没有授权时不要发送消息。
+
 ## link_storage
 
 只访问用户指定的共享项目。使用 `tree` 获取当前文件路径和版本，`read` 读取小型文本，`write` 传 `path`、`text`、`baseRev`。新建时版本填 0。收到冲突副本时告诉用户两份文件的位置。移动和复制用 `move`、`copy`，传 `to` 和基础版本。删除前确认范围。不可索取、复制或发布本机凭据、存储令牌或桶配置。若用户限制文件权限，尊重拒绝。

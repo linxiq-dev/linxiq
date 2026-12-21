@@ -673,12 +673,21 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     await Promise.all(owned.filter(([key, localUri]) => removeSubscriber(key, localUri, sKey)).map(([key, localUri]) => unsubscribePlugin(key, localUri)))
   }
 
+  // Cancellation is scoped to the authenticated channel, never just a caller-supplied ID.
+  const eventWaits = new Map(), cancelledWaits = new Map()
+  function cancelWaits(peerId, connectionId) {
+    for (const pending of eventWaits.values()) {
+      if (pending.peerId === peerId && (connectionId === undefined || pending.connectionId === connectionId)) pending.stop.abort()
+    }
+  }
   async function peerClosed(peerId, connectionId = '') {
+    cancelWaits(peerId, connectionId)
     if (!id(peerId)) return
     await dropSubscriberKey(subscriberKeyOf(peerId, connectionId))
   }
 
   async function revokePeerSubscriptions(peerId) {
+    cancelWaits(peerId)
     if (!id(peerId)) return
     const matching = [...subscriberIndex.keys()].filter(sKey => JSON.parse(sKey)[0] === peerId)
     await Promise.all(matching.map(sKey => dropSubscriberKey(sKey)))
@@ -1075,6 +1084,35 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const key = connector.slice(7)
     if (key === 'events') {
       const routes = destinations
+      if (method === 'events/cancel') {
+        if (!id(params?.requestId)) return response(rpcId, { cancelled: false })
+        const key = JSON.stringify([peerId, connectionId, params.requestId])
+        const pending = eventWaits.get(key)
+        if (pending) pending.stop.abort()
+        else {
+          // The original wait may still be in the asynchronous access check.
+          if (cancelledWaits.size >= 128) cancelledWaits.delete(cancelledWaits.keys().next().value)
+          cancelledWaits.set(key, now() + 60_000)
+        }
+        return response(rpcId, { cancelled: !!pending })
+      }
+      if (method === 'events/wait') {
+        const key = JSON.stringify([peerId, connectionId, rpcId])
+        const cancelledUntil = cancelledWaits.get(key)
+        cancelledWaits.delete(key)
+        if (cancelledUntil > now()) return response(rpcId, { cancelled: true })
+        if (!routes?.wait || !id(rpcId) || !pluginId(params?.plugin) || eventWaits.has(key)) return response(rpcId, { refused: true })
+        if (eventWaits.size >= 32 || [...eventWaits.values()].filter(wait => wait.peerId === peerId).length >= 8)
+          return response(rpcId, { busy: true })
+        const began = revision, stop = new AbortController()
+        const signal = AbortSignal.any([stop.signal, policyLifetime.signal])
+        eventWaits.set(key, { peerId, connectionId, stop })
+        try {
+          const delivery = await routes.wait(peerId, { plugin: params.plugin, name: params.name, timeoutMs: params.timeoutMs, signal })
+          return response(rpcId, !signal.aborted && available() && began === revision && routes === destinations
+            ? delivery : { cancelled: true })
+        } finally { eventWaits.delete(key) }
+      }
       if (method === 'events/next') {
         const began = revision
         const offered = await routes?.poll(peerId, {waitMs: params.waitMs, leaseMs: params.leaseMs})

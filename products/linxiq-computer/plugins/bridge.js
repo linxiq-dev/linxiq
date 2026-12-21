@@ -83,6 +83,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
       if (req.kind === 'pulse') return false
       if (LETS_GO.has(req.kind)) return { ok: true }
       if (permits && req.kind === 'rpc' && req.connector === 'plugin:events' && req.message?.jsonrpc === '2.0' && req.message?.id !== undefined) {
+        if (req.message.method === 'events/wait') return { jsonrpc: '2.0', id: req.message.id, result: { refused: true } }
         if (req.message.method === 'events/next') return { jsonrpc: '2.0', id: req.message.id, result: { idle: true } }
         if (req.message.method === 'events/ack') return { jsonrpc: '2.0', id: req.message.id, result: { accepted: false } }
       }
@@ -359,7 +360,7 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       const result = reply?.pluginPolicyStamp ? reply.message : reply
       // Don't disclose data returned by a slow plugin or a long poll to a revoked/disconnected controller.
       const hasData = ['tools/call', 'resources/read', 'resources/list', 'resources/templates/list'].includes(message?.method)
-        || (message?.method === 'events/next' && !result?.result?.idle)
+        || (['events/next', 'events/wait'].includes(message?.method) && !result?.result?.idle)
       const given = async () => {
         if (!permitted() || (hasData && !await freshAllows(peer.deviceId)) || !permitted()) return false
         // A setting changed under it, which is no answer yet: a subscription is asked for again.

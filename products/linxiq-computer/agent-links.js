@@ -10,6 +10,7 @@
  *
  * Previews, remote assistance and the computer "here" keep a link in the process: they hold state on the connection.
  */
+import { noController, pluginWaitRequest } from './plugins/wait.js'
 import { join, resolve } from 'node:path'
 import { askPlugin, callDevice, reach } from './link-lost.js'
 import { keepSubscriptions, TOOLS_CHANGED } from './resource-watch.js'
@@ -122,6 +123,9 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
   async function handle({ agent, home, op, args = [], quiet = false } = {}, signal) {
     validateAgent(agent, home)
     if (!Array.isArray(args) || args.length > 6) throw new Error('Invalid Agent link request')
+    // A background waiter is a guest of an existing link. In particular it must
+    // never enter open() when that would create another controller for --as.
+    if (op === 'pluginWait' && (quiet || !links.has(agent))) throw noController()
     // The Agent signed in again (its old sign-in stopped working): the next call opens a link with the new one. Its
     // sessions and what they subscribed to stay.
     if (op === 'reset') { close(agent); return { reset: true } }
@@ -148,6 +152,11 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
     try {
       const link = await entry.link
       switch (op) {
+        case 'pluginWait': {
+          const expected = readSettings(join(home, 'settings.json'))?.controller?.server
+          if (!expected || new URL(expected).origin !== new URL(link.status()?.serverUrl).origin) throw noController()
+          return await pluginWaitRequest(link, args[0], signal)
+        }
         case 'status': return { serverUrl: link.status()?.serverUrl }
         case 'devices': return await link.devices({ describe: args[0]?.describe === true, ...(Number.isFinite(args[0]?.describeTimeoutMs) ? { describeTimeoutMs: args[0].describeTimeoutMs } : {}) })
         case 'describe': return await link.describe(args[0])

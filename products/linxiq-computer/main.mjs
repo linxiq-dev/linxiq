@@ -74,6 +74,7 @@ import { createDistribution } from './plugins/catalog.js'
 import { createPluginAccessSync } from './plugin-access-sync.js'
 import { pluginPeers } from './plugins/peers.js'
 import { createResidents, privateFolder } from './plugins/residents.js'
+import { servePluginWait } from './plugins/wait.js'
 import { runPluginCli } from './plugins/cli.js'
 import { createPluginsPage } from './plugins/console.js'
 import { localCapabilities } from './computer/capabilities.js'
@@ -223,7 +224,7 @@ import { installedAppVersion, localProblems } from './problems.js'
 import { runMcpHub } from './mcp-hub.js'
 import { agentLinkProxy, createAgentLinks, isNotPassedOn, SIGNED_OUT } from './agent-links.js'
 import { ENDED, holdSubscriptions, keepSubscriptions } from './resource-watch.js'
-import { runOwnedAgent } from './agent-runtime/device-policy.js'
+import { agentRpc, runOwnedAgent } from './agent-runtime/device-policy.js'
 import { createAgentRuntime } from './agent-runtime/client.js'
 import { createAllowedAgents } from './agent-runtime/allowed.js'
 import { askElsewhere, computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
@@ -258,8 +259,9 @@ function linkConnectionSource(agent) {
 }
 const agentName = (() => {
   const i = process.argv.indexOf('--as'), named = i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined
-  if (named || !['online', 'company'].includes(process.argv[2])) return named
-  // Being a member of a company is an Agent's: where only one is signed in here, it is that one.
+  const waiting = process.argv[2] === 'plugin' && process.argv[3] === 'wait'
+  if (named || (!waiting && !['online', 'company'].includes(process.argv[2]))) return named
+  // Only infer the identity when exactly one Agent is configured here.
   let all = []
   try { all = readdirSync(join(baseHome, 'agents')).filter(name => AGENT_NAME.test(name) && existsSync(join(baseHome, 'agents', name, 'settings.json'))) } catch { /* none yet */ }
   return all.length === 1 ? all[0] : undefined
@@ -3447,23 +3449,24 @@ async function start() {
           }
           if (!policy && settings.connectors?.computer?.exec !== true)
             throw new RpcError('PERMISSION_DENIED', `${settings.name} 没有打开「执行命令」。可单独在「Agent 接入」允许本人其他设备调用。`)
-          if (policy) {
-            const kind = await peerKind(peer.deviceId, peer.signal)
-            if (!kind.user || kind.enrollTokenId) throw new RpcError('PERMISSION_DENIED', '此连接需要独立授权。')
-            const programs = await executionPrograms()
-            ownerAllows(peer)
-            const result = await runOwnedAgent({ params, peer, signal: peer.signal, runtime: agentRuntime, policy, programs, by })
-            if (['start','stop','close'].includes(params?.action)) control.audit({ at:new Date().toISOString(), event:'agent-' + params.action,
-              peer:peer.deviceId, peerName:by, agent:result.session?.agent, session:result.session?.id })
+          return agentRpc(RpcError, async () => {
+            let result
+            if (policy) {
+              const kind = await peerKind(peer.deviceId, peer.signal)
+              if (!kind.user || kind.enrollTokenId) throw new RpcError('PERMISSION_DENIED', '此连接需要独立授权。')
+              const programs = await executionPrograms()
+              ownerAllows(peer)
+              result = await runOwnedAgent({ params, peer, signal: peer.signal, runtime: agentRuntime, policy, programs, by })
+            } else {
+              result = grant
+                ? await agentRuntime.shared({ grant, device: peer.deviceId }, { ...params, by }, peer.signal)
+                : await agentRuntime.handle({ ...params, by }, peer.signal, { elsewhere: true, peer })
+            }
+            if (['start', 'stop', 'close'].includes(params?.action)) control.audit({ at: new Date().toISOString(), event: `agent-${params.action}`,
+              peer: peer.deviceId, peerName: by, agent: result.session?.agent, session: result.session?.id,
+              ...(!policy && result.session?.ref ? { ref: result.session.ref } : {}) })
             return result
-          }
-          try {
-            const result = grant
-              ? await agentRuntime.shared({ grant, device: peer.deviceId }, { ...params, by }, peer.signal)
-              : await agentRuntime.handle({ ...params, by }, peer.signal, { elsewhere: true, peer })
-            if (['start', 'stop', 'close'].includes(params?.action)) control.audit({ at: new Date().toISOString(), event: `agent-${params.action}`, peer: peer.deviceId, peerName: by, agent: result.session?.agent, session: result.session?.id, ...(result.session?.ref ? { ref: result.session.ref } : {}) })
-            return result
-          } catch (error) { throw new RpcError(error.code ?? 'AGENT_FAILED', error.message) }
+          })
         },
         /**
          * The AI companies here (company/; docs/ai-team/design.md 5 in linxiq-remote): `{ op, company, … }`. Who asks is what the
@@ -4460,6 +4463,8 @@ const USAGE = `linxiq — 灵栖
   plugin install <文件或目录> | installCatalog <id> | enable <id> | disable <id> | rollback <id> | remove <id>
   plugin logs <id> | revoke <id> --agent <设备ID>         看插件的运行日志；收回某个 Agent 的写操作授权
   plugin trust <密钥ID> --key <公钥.pem>                  信任一个插件发布者，之后能安装它签名的插件
+  plugin wait --device <电脑> --plugin <插件> --as <名称> [--event <事件名>] [--once] [--timeout-ms <毫秒>]
+                                                  复用已有 Agent 连接，收到一条获准事件后输出 JSON 并退出
   plugin listen <deviceId> --config <file> --as <name>    将指定设备的新事件交给本机主控
   plugin identity --as <name>          查询主控 ID
   systemd-unit [--system]               打印让 systemd 常驻运行灵栖的 unit（不含代理凭据，代理由 Agent 在内存里交给它）
@@ -4868,6 +4873,7 @@ else if (command === 'start') await start()
 else if (command === 'plugin') {
   try {
     await runPluginCli({ args:process.argv.slice(3), home, agentName, withController, controllerServer:readSettings()?.controller?.server,
+      requestShared: (request, signal) => pipeCall('agentLink', { agent: agentName, home, op: 'pluginWait', args: [request] }, signal, baseHome),
       openPlugins: () => requestControl('desktopWindow', {tab:'plugins'}, baseHome, 20_000),
       invoke:(action,params) => requestControl('plugins',{action,params},baseHome,180_000) })
   } catch (error) { console.error(error.message); process.exitCode = 1 }
@@ -5060,6 +5066,7 @@ else if (command === 'mcp' || command === 'mcp-hub') {
   // PowerShell runs a quoted program only after the call operator.
   const signIn = `${process.platform === 'win32' && quoted[0].startsWith('"') ? '& ' : ''}${quoted.join(' ')} connect${agentName ? ` --as ${agentName}` : ''}`
   let link = null, opening = null, own = null, ownOpening = null, sharing = process.env.LINXIQ_SHARED_LINKS !== '0'
+  let stopPluginWait
   const mcpSessionId = `mcp-${randomUUID()}`
   const resourceListeners = new Set()
   // What computers say by themselves, for local-mcp.js; and this Agent's subscriptions, over linxiq here or a link of its own.
@@ -5108,7 +5115,11 @@ else if (command === 'mcp' || command === 'mcp-hub') {
     opening ??= (async () => {
       const shared = await sharedLink()
       if (shared) return (link = shared)
-      return (link = await ownLink())
+      const current = await ownLink()
+      if (agentName && !stopPluginWait) {
+        stopPluginWait = await servePluginWait(home, current).catch(() => undefined)
+      }
+      return (link = current)
     })().catch(error => { opening = null; throw error })
     return opening
   }
@@ -5141,7 +5152,11 @@ else if (command === 'mcp' || command === 'mcp-hub') {
   // Link on this computer and is tried once more on a new connection.
   const healing_ = healing({
     open: signedIn,
-    drop: async stale => { if (link === stale) { link = null; opening = null; if (stale?.shared) heldSubscriptions.lost() } if (own === stale) { own = null; ownOpening = null } await stale?.close().catch(() => {}) },
+    drop: async stale => {
+      if (link === stale) { link = null; opening = null; if (stale?.shared) heldSubscriptions.lost() }
+      if (own === stale) { stopPluginWait?.(); stopPluginWait = undefined; own = null; ownOpening = null }
+      await stale?.close().catch(() => {})
+    },
     signInAgain: () => agentName ? signInThroughLinxiq({ renew: true }) : Promise.resolve(null),
     help: `Ask the person to sign in linxiq on this computer, or to run this in a terminal (it prints a link to allow in any browser), then try again:\n${signIn} --auth url`,
   })
@@ -5299,6 +5314,7 @@ else if (command === 'mcp' || command === 'mcp-hub') {
     ownSubscriptions.close()
     link?.closeWatch?.()
     // The shared link stays with linxiq here; this process's own one closes.
+    stopPluginWait?.()
     await own?.close()
   }
   }
