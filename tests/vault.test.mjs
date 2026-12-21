@@ -612,11 +612,11 @@ test('the guard takes a new linxiq.app when its copy checks; one that did not is
     const move = async (file, args) => {
       if (file === '/usr/bin/plutil') return { stdout:args.at(-1).startsWith(system) ? '0.10.23-rc.26' : '0.10.23-rc.24' }
       assert.ok(args.at(-1).includes(system))
-      assert.ok(!args.at(-1).includes('/Users/test'))
+      assert.ok(!args.at(-1).includes('/Users/me'))
       assert.match(args.at(-1), /codesign --verify --deep --strict/)
       return { stdout:'' }
     }
-    const afterMove = { app:'/Users/test/Applications/linxiq.app', home, exec:move, exit:() => exited++ }
+    const afterMove = { app:'/Users/me/Applications/linxiq.app', home, exec:move, exit:() => exited++ }
     assert.equal(await updateFromApp(afterMove), true)
     writeFileSync(join(home, 'version'), '0.10.23-rc.27')
     assert.equal(await updateFromApp(afterMove), false, 'never revert to an old bundle')
