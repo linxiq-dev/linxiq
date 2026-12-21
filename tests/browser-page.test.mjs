@@ -81,6 +81,7 @@ test('a short text is still typed, Chinese through the input method; a long one 
   await fill(1, '@e1', CHINESE, { pace: 'human' })
   assert.deepEqual(long.sent.filter(([method]) => method === 'Input.insertText').map(([, params]) => params.text), [CHINESE])
   assert.equal(composed(long.sent), 0)
+  assert.equal(long.sent.some(([method, params]) => method === 'Input.dispatchKeyEvent' && String(params.key).toLowerCase() === 'v' && (params.modifiers & 6)), false, 'pasteLike must never fire Ctrl/Meta+V and leak OS clipboard')
 })
 
 test('a page that takes every key slowly gets the rest of the text at once', async t => {

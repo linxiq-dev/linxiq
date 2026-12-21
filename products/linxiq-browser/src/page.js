@@ -783,9 +783,11 @@ async function enterHuman(send, text) {
   return typeHuman(send, text, { initials: typing.initials, wait: ms => sleep(ms * typing.speed), until: Date.now() + TYPE_LIMIT_MS })
 }
 
-/** A long text pasted: the paste shortcut, the text in at once. */
+/** A long text inserted at once after a brief natural pause (without firing Ctrl/Meta+V, which reads the OS clipboard on Windows). */
 async function pasteLike(send, text) {
-  await humanCombo(send, MAC ? 'meta+v' : 'ctrl+v', { run: false, during: () => send('Input.insertText', { text }) })
+  await sleep(human.settleMs())
+  await send('Input.insertText', { text })
+  await sleep(human.duration(Math.random, 80, 0.3, 40, 200))
 }
 
 /** One character typed as a key: a key down carrying its text (letters, digits, Chinese alike), then up. */

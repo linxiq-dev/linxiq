@@ -533,17 +533,25 @@
     if (!el) return false
     if (!el.matches('input, textarea, [contenteditable], [role="textbox"]')) return true
     const wording = [nameOf(el), el.getAttribute('placeholder'), el.getAttribute('name'), el.id].join(' ')
-    const sensitive = el.matches('input[type=password], [autocomplete*="password" i], [autocomplete*="cc-" i], [data-linxiq-vault-filled=true]') ||
-      /密码|支付|安全码|银行卡|卡号|password|passcode|payment|credit.?card|card.?number|security.?code|cvv|cvc/i.test(wording)
+    const hardSensitive = el.matches('input[type=password], [autocomplete*="password" i], [autocomplete*="cc-" i], [data-linxiq-vault-filled=true]') ||
+      /密码|支付|银行卡|卡号|password|passcode|payment|credit.?card|card.?number|cvv|cvc|\bcard\b.*security.?code|security.?code.*\bcard\b|[34][ -]?digit(?:s)?[ -]?security.?code/i.test(wording)
+    const cardSecurityCode = /安全码|security.?code/i.test(wording) && !otpSecurityCode(el, wording)
+    const sensitive = hardSensitive || cardSecurityCode
     if (trustedOtp && !sensitive && verificationField(el)) return true
     if (sensitive || secret(el) || verificationField(el) || /密码|验证码|动态码|安全码|卡号|password|passcode|one[ -]?time[ -]?(?:code|password)|verification[ -]?code|\botp\b/i.test(wording)) {
       throw new Error('需要本人填写密码、验证码或支付信息')
     }
     return true
   }
+  function otpSecurityCode(el, wording) {
+    return el.matches('[autocomplete~=one-time-code]') ||
+      el.matches('input[inputmode=numeric][maxlength="6"]') ||
+      /6[ -]?digit(?:s)?[ -]?security[ -]?code|6位(?:登录)?安全码/i.test(wording)
+  }
   function verificationField(el) {
+    const wording = [nameOf(el, 'textbox'), el.id, el.name, el.getAttribute('placeholder')].join(' ')
     return el.matches('input, textarea') && (el.matches('[autocomplete~=one-time-code]') || el.matches('input[inputmode=numeric][maxlength="6"]') ||
-      /验证码|动态码|verification[ -]?code|one[ -]?time[ -]?code|\botp\b/i.test([nameOf(el, 'textbox'), el.id, el.name, el.getAttribute('placeholder')].join(' ')))
+      /验证码|动态码|verification[ -]?code|one[ -]?time[ -]?code|\botp\b|6[ -]?digit(?:s)?[ -]?security[ -]?code|6位(?:登录)?安全码/i.test(wording))
   }
   function fillTyped(ref, text, append) {
     const el = element(ref)
