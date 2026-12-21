@@ -22,6 +22,7 @@ import { callAgentTool, describeAgentTool } from './agent-decision.js'
 import { LINK_CANVAS } from './canvas.js'
 import { DISCUSSION } from './canvas/discussion.js'
 import { hasScreen, nearestFirst } from './presence.js'
+import { WECHAT_WATCH, createWechatWatch } from './wechat-watch.js'
 import { randomUUID } from 'node:crypto'
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { agentFromClient } from './agent-names.js'
@@ -273,7 +274,7 @@ const PLUGIN_EVENTS_TOOL = {
     additionalProperties: false,
   },
 }
-const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'show_card', 'devices', 'assist', 'browser_profiles', 'proxies', 'conventions', 'preview', 'feedback', 'plugin_events', 'company', 'online'])
+const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'show_card', 'devices', 'assist', 'browser_profiles', 'proxies', 'conventions', 'preview', 'feedback', 'plugin_events', 'wechat_watch', 'company', 'online'])
 const ASSIST_TOOL = {
   name: ASSIST,
   description: [
@@ -326,7 +327,7 @@ export function compactResult(content) {
 
 const isPlugin = connector => typeof connector === 'string' && connector.startsWith('plugin:')
 /** Tools of linxiq itself here (link_devices …): a computer's tool never goes by the same name. */
-const OWN_TOOLS = new Set(['devices', ...[PREVIEW, ASSIST, PLUGIN_EVENTS, BROWSER_PROFILES, PROXIES, CONVENTIONS, FLOWS, SECRETS, SSH, AGENT_TOOL.name, COMPANY_TOOL.name, ONLINE_TOOL.name, FEEDBACK_TOOL.name].map(name => name.slice(PREFIX.length))])
+const OWN_TOOLS = new Set(['devices', ...[PREVIEW, ASSIST, PLUGIN_EVENTS, WECHAT_WATCH.name, BROWSER_PROFILES, PROXIES, CONVENTIONS, FLOWS, SECRETS, SSH, AGENT_TOOL.name, COMPANY_TOOL.name, ONLINE_TOOL.name, FEEDBACK_TOOL.name].map(name => name.slice(PREFIX.length))])
 /** A tool of linxiq on a computer or in a browser, also one a newer linxiq there has and this one does not know. */
 const isBuiltinTool = (name, connector) => typeof name === 'string' && (Object.hasOwn(CONNECTOR_OF, name) ? CONNECTOR_OF[name] === connector
   : (connector === 'computer' || connector === 'browser') && /^[a-z][a-z0-9_]{0,63}$/.test(name) && !OWN_TOOLS.has(name))
@@ -486,12 +487,21 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   const operators = new Map()
   /** Active MCP resource subscriptions held by this Agent process: globalUri → { deviceId, connector }. */
   const subscribedResources = new Map()
+  const watching = createWechatWatch({
+    resolve: name => controller.resolve(name), resource:handleResourceRpc, busy:uri=>subscribedResources.has(uri),
+    reply: async (id, args, signal) => {
+      const device=await controller.resolve(id)
+      await authorizeDevice?.(device,signal)
+      return controller.call(id,'plugin:wechat','wechat_watch_reply',args,{signal,requestId:newRequestId()})
+    },
+  })
   const stopResourceEvents = controller.onResourceNotification?.(event => {
     if (!event || typeof event.method !== 'string') return
-    if (event.method === ENDED) { subscribedResources.delete(event.uri); return }
+    if (event.method === ENDED) { watching.ended(event.uri); subscribedResources.delete(event.uri); return }
     if (event.method === TOOLS_CHANGED) { computerChanged(event.deviceId); return }
     if (event.method === UPDATED && typeof event.uri === 'string') {
       if (!subscribedResources.has(event.uri)) return
+      watching.changed(event.uri)
       write({ jsonrpc: '2.0', method: UPDATED, params: { uri: event.uri } })
     } else if (event.method === RESOURCES_CHANGED) {
       write({ jsonrpc: '2.0', method: RESOURCES_CHANGED })
@@ -526,6 +536,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   }
   // Each logical conversation lets go of the tabs, windows and resource subscriptions it held when this process exits.
   const farewell = () => {
+    watching.close()
     stopResourceEvents?.()
     const subs = [...subscribedResources.entries()]
     subscribedResources.clear()
@@ -734,6 +745,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       ...(membership?.known() ? [COMPANY_TOOL, ONLINE_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
       ...(controller.pluginEvents ? [PLUGIN_EVENTS_TOOL] : []),
+      ...(controller.resources && controller.subscribeResource && controller.unsubscribeResource && catalog.devices.some(d=>d.describe?.connectors?.some(c=>(c.type==='plugin:wechat'||c.connector==='plugin:wechat')&&c.resources)) ? [WECHAT_WATCH] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。桌面的事做完了，或用户让你停下时，用 close: true 结束它：只收起画板（link_canvas close）不会结束预览，那台电脑上会一直显示有人在看。',
         inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' }, close: { type: 'boolean', description: 'true：结束这台电脑的预览' } }, required: ['device'], additionalProperties: false } }] : []),
       ...[catalog.tools.get('canvas') ?? { tool: LINK_CANVAS, devices: [...new Set(catalog.tools.get('note')?.devices ?? [])] }].map(({ tool, devices }) => ({
@@ -1353,6 +1365,10 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     if (name === COMPANY_TOOL.name && membership) return callCompany(args, { ...membership, workspace, companyScopes: membership.companyScopes, ownerConfirmed: membership.ownerConfirmed === true, keep: membership.desk.store, signal, next: run => `接着等下一件：调用 link_online {"after":"${run}"}，或者在后台运行 linxiq online --after ${run}。` })
     if (name === ONLINE_TOOL.name && membership) return callOnline(args, { desk: membership.desk, conversation: conversationOf(args), signal, progress })
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
+    if (name === WECHAT_WATCH.name) {
+      const response=await watching.call(args,signal)
+      return args.action==='reply' ? response : oneText(response)
+    }
     if (name === PLUGIN_EVENTS && controller.pluginEvents) {
       const { device, action = 'poll', wait_ms, limit, auto_ack, delivery_ids } = args
       if (typeof device !== 'string' || !device || device.includes('/')) {
@@ -1721,6 +1737,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     if (!parsed) throw Object.assign(new Error('Invalid plugin resource URI (expected <plugin>://<deviceId>/<path>)'), { rpcCode: -32602 })
     const target = await controller.resolve(parsed.deviceId).catch(() => ({ deviceId: parsed.deviceId, name: parsed.deviceId }))
     await authorizeDevice?.(target, signal)
+    if (method==='wechat/watchEnd' && parsed.connector==='plugin:wechat') {
+      return controller.resources(target.deviceId,parsed.connector,method,{uri,watch:params.watch},{signal})
+    }
     if (method === 'resources/read') {
       const result = await controller.resources(target.deviceId, parsed.connector, 'resources/read', { uri }, { signal })
       const contents = (result?.contents ?? []).map(part => part && typeof part === 'object'
@@ -1738,6 +1757,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       return {}
     }
     if (method === 'resources/unsubscribe') {
+      watching.ended(uri)
       const tracked = subscribedResources.get(uri)
       subscribedResources.delete(uri)
       if (controller.unsubscribeResource) {

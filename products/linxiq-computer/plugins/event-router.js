@@ -21,14 +21,28 @@ const isPeer = targetId => targetId.startsWith('peer:')
 /** An AI company of the person's account: linxiq itself fetches what is for it (index.js of company/), like a peer. */
 export const isCompany = targetId => typeof targetId === 'string' && /^company:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(targetId)
 /** What comes to fetch its events, rather than being handed them. */
-const isFetched = targetId => isPeer(targetId) || isCompany(targetId)
+export const isWake = value => typeof value === 'string' && /^wake:[\w.-]{1,128}$/.test(value)
+const clean = (value, max) => typeof value === 'string' && value.trim() && value.length <= max && !/[\p{C}\p{Zl}\p{Zp}]/u.test(value)
+export function validWake(w) {
+  return !!w && typeof w === 'object' && !Array.isArray(w) &&
+    Object.keys(w).every(k => ['agent','cwd','session','reply','access','keyword','agentName','title','pin','chatName'].includes(k)) &&
+    /^[a-z0-9][a-z0-9-]{0,59}$/.test(w.agent ?? '') && ['full','folder','read'].includes(w.access) &&
+    ['none','review','auto'].includes(w.reply) && clean(w.cwd,800) && (w.cwd === '~' || /^(?:[a-z]:\\|\/)/i.test(w.cwd)) &&
+    (!('session' in w) || /^(?:[0-9a-f]{8}|native-[a-f0-9]{64})$/.test(w.session)) && (!('keyword' in w) || clean(w.keyword,80)) &&
+    clean(w.agentName,120) && clean(w.chatName,80) && (!('title' in w) || clean(w.title,100)) && /^[\w-]{43}$/.test(w.pin ?? '')
+}
+export function wakeFingerprint(rule) {
+  const w = rule.wake
+  return hash([rule.id,rule.pluginId,rule.accountId,rule.chatId,rule.targetId,w.agent,w.cwd,w.session,w.reply,w.access,w.keyword,w.pin])
+}
+const isFetched = targetId => isPeer(targetId) || isCompany(targetId) || isWake(targetId)
 const isDrop = targetId => targetId === 'drop'
 const validTarget = value => isDrop(value) || (id(value) && (!isPeer(value) || id(value.slice(5))) && (!value.startsWith('company:') || isCompany(value)))
 const validTime = value => Number.isSafeInteger(value) && value >= 0
 // A conversation is scoped to its plugin, event, account and exact resource.
 // Group senders share a conversation; notifications to unrelated sinks do not.
 export function agentRecipient(rule, targets = []) {
-  return typeof rule?.targetId === 'string' && (isPeer(rule.targetId) || isCompany(rule.targetId) ||
+  return typeof rule?.targetId === 'string' && (isFetched(rule.targetId) ||
     targets.some(t => t.id === rule.targetId && ['codex', 'workspace-agent', 'dsh'].includes(t.type)))
 }
 export const exactAgentSource = (rule, targets) => agentRecipient(rule, targets) && id(rule.accountId) && id(rule.chatId) &&
@@ -71,6 +85,12 @@ export function normalizeRule(value) {
   if (contains !== undefined && (typeof contains !== 'string' || !contains.length || contains.length > 256)) return null
   if (fallback !== undefined && typeof fallback !== 'boolean') return null
   const rule = { id: ruleId, pluginId, name, accountId, chatId, targetId, includeText }
+  if (isWake(targetId)) {
+    if (!UUID.test(ruleId) || !validWake(value.wake) || pluginId !== 'wechat' || name !== 'message.received' ||
+        !/^wechat-account:[\w.@-]{1,160}$/.test(accountId) || !/^wechat-chat:[\w.@-]{1,160}$/.test(chatId) ||
+        !includeText || contains !== undefined || senderId !== undefined || exceptChatSuffix !== undefined || fallback) return null
+    rule.wake = Object.freeze({ ...value.wake })
+  } else if (value.wake !== undefined || targetId.startsWith('wake:')) return null
   if (contains !== undefined) rule.contains = contains
   if (senderId !== undefined) rule.senderId = senderId
   if (exceptChatSuffix !== undefined) rule.exceptChatSuffix = exceptChatSuffix
@@ -86,7 +106,8 @@ function matchesScope(rule, event) {
 }
 
 function matches(rule, event, fromPeer) {
-  return (!fromPeer || !isPeer(rule.targetId)) && matchesScope(rule, event) &&
+  return (!fromPeer || !(isPeer(rule.targetId) || isWake(rule.targetId))) && matchesScope(rule, event) &&
+    (!rule.wake || (event.text?.trim() && (!rule.wake.keyword || event.text.includes(rule.wake.keyword)))) &&
     (rule.senderId === undefined || rule.senderId === event.senderId) &&
     (rule.contains === undefined || event.text?.includes(rule.contains) === true)
 }
@@ -449,6 +470,41 @@ export function createEventRouter({
 
     /** The next event for an AI company, but for none of `except`: { deliveryId, company, event } or null. Until settled it
      *  comes again, like a peer's. */
+    // Only the source host can lease an automatic turn. An earlier delivery always
+    // blocks its own conversation, even when it is waiting for the other computer.
+    wakeDue: () => !closed && state?.pending.some(item => isWake(item.targetId) && item.availableAt <= Date.now()) === true,
+    wakeNext() {
+      return transaction((candidate, access, now, changed) => {
+        const seen = new Set()
+        for (const item of candidate.pending) {
+          if (!isWake(item.targetId) || seen.has(item.ruleKey)) continue
+          seen.add(item.ruleKey)
+          if (item.availableAt > now) continue
+          const rule = access.allowed.get(item.ruleKey)
+          if (!rule || !assigned(access, item.event, item.ruleKey)) continue
+          item.attempts++
+          item.availableAt = now + 4_000
+          changed()
+          return { deliveryId:item.deliveryId, expires:item.expiresAt, rule, event:item.event }
+        }
+        return null
+      }) ?? null
+    },
+    wakeCheck(deliveryId, finish) {
+      return transaction((candidate, access, now, changed) => {
+        const index = candidate.pending.findIndex(i => i.deliveryId === deliveryId && isWake(i.targetId) && i.attempts > 0)
+        if (index < 0) return null
+        const item = candidate.pending[index], rule = access.allowed.get(item.ruleKey)
+        if (!rule || !assigned(access,item.event,item.ruleKey) || item.expiresAt <= now) return null
+        if (finish !== undefined) {
+          candidate.pending.splice(index, 1)
+          recordOutcome(candidate, item, finish ? 'delivered' : 'failed', now)
+          changed()
+        }
+        return rule
+      }) ?? null
+    },
+
     async companyNext(except = []) {
       return transaction((candidate, access, now, changed) => {
         const { item, event } = lend(candidate, access, now, target => isCompany(target) && !except.includes(target.slice('company:'.length)), peerLeaseMs)

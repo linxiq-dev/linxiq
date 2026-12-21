@@ -86,7 +86,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
       throw Error('插件未配置')
     }
     // Which one answers: a new one knows nothing of the subscriptions the last one had (pluginBridge restore).
-    if (req.kind === 'pulse') { active.tellNotices?.(); return { instance: instanceId, ...(active.companyDue?.() && { companyDue: true }) } }
+    if (req.kind === 'pulse') { active.tellNotices?.(); return { instance: instanceId, ...(active.wakeDue?.() && { wakeDue:true }), ...(active.companyDue?.() && { companyDue: true }) } }
     // After what was sent before it (adoptSubscriptions, a subscribe), which waits for the plugins: those would come back for nobody.
     if (LETS_GO.has(req.kind)) await ready
     if (req.kind === 'peerClosed') { await active.peerClosed?.(req.peer, req.connectionId ?? ''); return { ok: true } }
@@ -130,7 +130,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
  * AI companies, to choose one for a plugin's events, and where such an event goes; take() resolves once it is safely on its
  * way, or throws, with `never` where asking again is of no use.
  */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, authorizeOwner, centralOwner = false, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, companies, beforeCompanyWechatWrite }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, authorizeOwner, centralOwner = false, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, companies, beforeCompanyWechatWrite, onWake }) {
   let ownerRevision = 0
   const scope = () => {
     const key = identity()
@@ -184,6 +184,13 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
         for (const [key, event] of [...owed]) if (hostOf(event.pluginId) === host) { owed.delete(key); void push(event).catch(() => {}) }
       }
       if (state?.companyDue) void fetchEvents()
+      if (state?.wakeDue && onWake && key === scope()) {
+        const invoke = (act, params) => {
+          if (scope() !== key || !isEnabled()) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+          return send({ kind:'companyEvents', act, params })
+        }
+        void onWake(invoke, () => key === scope() && isEnabled()).catch(() => {})
+      }
     } else if (last) { last = null; await session({ kind:'disconnect' }) }
   }
   /** Brings the companies what waits for them, one after the other. What is not settled comes again (event-router.js). One
@@ -393,7 +400,7 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
         action === 'unroute' && typeof rule === 'string' ? { id: rule, pluginId, centralAccess: true } :
         action === 'route' && !reduction && [rule, event, accountId, resourceId, targetId].every(value => typeof value === 'string') ?
           { id: targetId.startsWith('company:') ? `resident-wx-${rule}` : rule, pluginId, name: event, accountId, chatId: resourceId, targetId,
-            includeText: includeText === true, centralAccess: true, ...(replace !== undefined && { replace: [...replace] }) } : undefined
+            includeText: includeText === true, centralAccess: true, ...(operation.wake && { wake:operation.wake }), ...(replace !== undefined && { replace: [...replace] }) } : undefined
       if (!params) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
       ++ownerRevision
       const result = await send({ kind: 'admin', action, params: { ...params, ...(!reduction && typeof expectedRevision === 'string' && { expectedRevision }) } })

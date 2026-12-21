@@ -144,6 +144,7 @@ import { createControllerCompanyDisk } from './company/controller-disk.js'
 import { controllerServiceCall } from './company/service-call.js'
 import { createPluginMigrationTransfer } from './company/plugin-migration.js'
 import { createCompanyRunChannel } from './company-run-channel.js'
+import { createWechatWake } from './wechat-wake.js'
 import { createCompanyWechat, forwardCompanyWechat } from './company-wechat.js'
 import { companyWorkspace } from './company-workspace.js'
 import { createAcpRunExecutor } from './company-run-acp.js'
@@ -2016,6 +2017,17 @@ async function start() {
     sendReply: (companyId, message, signal) => companies.pluginReply(companyId, message, signal),
   })
   sessions?.onCompanyWechat(companyWechat.event)
+  const wechatWake = createWechatWake({
+    session: migrationSession, crypto: remoteCrypto, remote: residentRemote, controller: desktopController,
+    identity: () => ({ ...runtime.currentIdentity(), deviceId: hostId }),
+    programs: executionPrograms, policy: async () => (await deviceAgentPolicy()).policy,
+    runtime: (request, signal, ceiling) => control.runAgent(request, signal,
+      agentRuntime && ((params, stop) => agentRuntime.handle(params, stop, { ceiling }))),
+    review: (rule,content) => confirmStep({ kind:'plugin.action',title:'允许发送这条微信回复吗？',
+      details:['来源电脑 · ' + (settings.name || defaultName()), '原会话 · '+rule.wake.chatName,
+        '由 ' + rule.wake.agentName + ' 拟稿，仅发送这一次。' + (rule.chatId.endsWith('@chatroom') ? '群内所有人都能看到。' : '')],content }),
+    audit: result => control.audit({at:new Date().toISOString(),event:'wechat-wake-'+result}),
+  })
   const residentApprovals = createResidentApprovals({
     activeOffice: (companyId, serviceId, scope) => !!scope && scope === residents.scope() && !!runtime?.hostStatus().online &&
       !control.paused && !stopping && services?.residentActive({ slot: companyId, id: serviceId, scope }) === true,
@@ -2210,6 +2222,7 @@ async function start() {
     // normal plugin/Agent permissions.
     session: request => residents.session(request, theirs => asPerson('plugins', theirs, localPlugins)),
     beforeCompanyWechatWrite: companyWechat.beforeWrite,
+    onWake: wechatWake.pulse,
     residents: { has: residents.has, any: residents.any, enabled: () => !!runtime?.hostStatus().online && !control.paused && !stopping },
     peers: async () => pluginPeers({server:remoteServer(),hostId,token:await runtime.hostAccessToken()}),
     // Where a plugin's events may begin work (company/events.js).
@@ -2258,7 +2271,7 @@ async function start() {
       try {
         const answer = await confirmStep({ kind, signal, title: asks(who, `想用「${ask.title}」${ask.once ? '替你发送和修改东西' : '做一件要你点头的事'}`),
           technical: `工具：${ask.tool}`, details: [`这次要做的：${ask.description || ask.tool}`, `在哪台电脑：${settings.name || defaultName()}`,
-            ask.once ? '只问这一次：同意以后，它再用这个插件发送或修改不会再问你。想收回，在 Remote 的权限中心 → 插件授权。' : '这种事每次都会问你，同意只管这一次。'],
+            ask.watch ? '临时监听不会获得这个微信插件的长期写入权限。结束监听后，相关回复许可失效。' : ask.once ? '只问这一次：同意以后，它再用这个插件发送或修改不会再问你。想收回，在 Remote 的权限中心 → 插件授权。' : '这种事每次都会问你，同意只管这一次。'],
           ...(ask.content ? { content: ask.content } : {}) })
         record('allowed', { action: answer.by })
         return answer
@@ -2278,7 +2291,7 @@ async function start() {
     }
   const syncPluginAccess = createPluginAccessSync({ connection: () => runtime?.hostStatus().online && !stopping ? runtime : undefined,
     call: (method, path, body, host) => serviceSharing.change(path, method, body, () => runtime === host && !!host.hostStatus().online),
-    chooseFolder: selectAgentRoot,
+    chooseFolder: selectAgentRoot, listDestinations: wechatWake.directory,
     lookupDirectory: id => plugins.owner({ action: 'resources', params: { id, directory: true } }),
     listPrograms,
     status: () => plugins.owner({ action: 'status' }), apply: plugins.applyAccess, log: line => console.warn(line) })
@@ -3362,6 +3375,7 @@ async function start() {
           if (!kind.user) throw new RpcError('ELSEWHERE', '灵栖服务器还不支持 AI 公司')
           try {
             if (params?.op === 'resident.wechat') return await companyWechat.receive(params, kind, peer.signal)
+            if (params?.op === 'wechat.wake') return await wechatWake.receive(params, kind, peer.signal)
             if (params?.op === 'take' && kind.agent === false) control.audit({ at: new Date().toISOString(), event: 'company-take', peer: peer.deviceId, peerName: control.peerName(peer.deviceId) })
             return await companies.device(params, { user: kind.user, name: kind.name, identity: kind.identity, ...(kind.enrollTokenId ? { enrollTokenId: kind.enrollTokenId } : {}), agent: kind.agent !== false, person: kind.agent === false && kind.person === true && params?.as === 'window',
               endpoint: peer.deviceId, key: runtime?.identities.trustedPeer(peer.deviceId)?.publicKey }, peer.signal)
@@ -3688,7 +3702,11 @@ async function start() {
   const asThePerson = createAsThePerson({ service: SERVICE, desktopSession, asPerson,
     nobody: () => new RpcError('NO_PERSON', '这台电脑上还没有人登录 Windows：登录后再接入 Agent') })
   control.agentSetup = {
-    agentSetup: params => asThePerson('agents', { ...(params ?? {}), op: params?.op ?? 'list' }, agentsOperation),
+    agentSetup: async params => {
+      const result = await asThePerson('agents', { ...(params ?? {}), op: params?.op ?? 'list' }, agentsOperation)
+      if (['setup','remove'].includes(params?.op)) runChannelState?.channel.refreshPrograms()
+      return result
+    },
     jev: params => asThePerson('jev', { ...(params ?? {}), op: params?.op ?? 'status' }, jevOperation),
   }
   agentsPage = createAgentsPage({ agents: args => control.agentSetup.agentSetup(args), jev: args => control.agentSetup.jev(args), ...(agentRuntime ? { allowed: allowedAgents } : {}),

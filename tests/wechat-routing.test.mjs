@@ -1,0 +1,194 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createPluginHost } from '../products/linxiq-computer/plugins/host.js'
+import { createWechatWatch } from '../products/linxiq-computer/wechat-watch.js'
+import { createWechatWake, wakeDirectory, wakeExecutor } from '../products/linxiq-computer/wechat-wake.js'
+import { crypto } from './company-cloud.mjs'
+
+const accountId='wechat-account:local',chatId='wechat-chat:client', pluginId='wechat'
+const binding={accountId,resourceId:'wechat-chat:filehelper',receiveEvents:true}
+const event={accountId,resourceId:chatId,eventId:'m1',name:'message.received',text:'接待',senderId:'wechat-chat:client'}
+const sender={id:randomUUID(),identity:'host-source',...crypto.generateKeyPair()}
+const target={id:randomUUID(),identity:'host-target',...crypto.generateKeyPair()}
+const route=()=>({id:randomUUID(),pluginId,accountId,chatId,name:event.name,targetId:'wake:'+target.id,includeText:true,
+  wake:{pin:target.publicKey,chatName:'客户',agentName:'Codex',agent:'codex',cwd:'~',access:'read',reply:'auto'}})
+async function source(t) {
+  const directory=await mkdtemp(join(tmpdir(),'wechat-route-'))
+  const tools=[{name:'wechat_send',scope:'wechat.send',effect:'write',inputSchema:{type:'object',properties:{chat_id:{type:'string'}}}}]
+  const manifest={manifestVersion:2,id:pluginId,title:'微信',version:'1.7.4',resources:true,settings:true,tools,events:[event.name]}
+  let send, host, count=0
+  const writes=[]
+  const restart=async()=>{
+    await host?.close()
+    host=createPluginHost({directory,deviceId:()=>sender.id,makeStore:()=>({list:()=>[manifest],resolve:()=>({entry:'testing',publisher:'a'.repeat(64),usesLegacyPaths:false})}),
+      makeRunner({onEvent}) {
+        send=onEvent
+        return { start:async()=>tools, close:async()=>{}, resourceCapabilities:()=>({subscribe:true}),
+          resources:async()=>({accounts:[{id:accountId,label:'测试账号',resources:[{id:chatId,label:'客户'}]}]}),
+          subscribeResource:async()=>{count++},unsubscribeResource:async()=>{count--},
+          call:async(name,args,opts)=>{opts.onSend?.();writes.push({name,args});return {content:[{type:'text',text:'{"status":"verified"}'}]}} }
+      }})
+    await host.start()
+  }
+  t.after(async()=>{await host?.close();await rm(directory,{recursive:true,force:true})})
+  await writeFile(join(directory,'policy.json'),JSON.stringify({enabled:[pluginId],bindings:{wechat:[binding]}}))
+  await restart()
+  return {get host(){return host},get count(){return count},restart,writes,send:extra=>send({...event,timestamp:new Date().toISOString(),...extra}),
+    apply:async(rule)=>host.admin('route',{...rule,centralAccess:true,expectedRevision:(await host.admin('status')).accessRevision}),
+    invoke:(act,p)=>host.companyEvents(act,p)}
+}
+const programs=async()=>[{id:'codex',name:'Codex',connected:true,full:true,folder:false}]
+const policy=async()=>({remote:true,access:'full',programs:{}})
+test('自动接管 · 同一会话排队、队列恢复、重复通知只写一次、原会话核对和换绑',async t=>{
+  const h=await source(t),rule=route()
+  await h.apply(rule)
+  await h.send()
+  await h.send()
+  await h.send({eventId:'m2'})
+  await h.restart()
+  const first=await h.invoke('wakeNext')
+  assert.equal(first?.event.eventId,'m1')
+  assert.equal(await h.invoke('wakeNext'),null)
+  const end={deliveryId:first.deliveryId,text:'收到',ok:true}
+  assert.equal((await h.invoke('wakeFinish',end)).state,'verified')
+  assert.equal((await h.invoke('wakeFinish',end)).state,'stopped')
+  assert.equal(h.writes.length,1)
+  assert.equal(h.writes[0].args.chat_id,'client')
+  const second=await h.invoke('wakeNext')
+  assert.equal(second.event.eventId,'m2')
+  await h.apply({...route(),replace:[rule.id]})
+  assert.equal((await h.invoke('wakeFinish',{...end,deliveryId:second.deliveryId})).state,'stopped')
+  assert.equal(h.writes.length,1)
+})
+test('自动接管 · 跨设备封装，错误身份拒绝，确认前收回后原文不发送', async t=>{
+  const h=await source(t),rule=route()
+  rule.wake.reply='review'
+  await h.apply(rule)
+  await h.send()
+  const job=await h.invoke('wakeNext')
+  assert.ok(job)
+  let running, launches=0, denied=0, reviews=0
+  const runtime=async p=>{
+    if(p.action==='sessions')return {sessions:running?[running]:[]}
+    if(p.action==='wait')return {session:running}
+    launches++
+    assert.match(p.task,/接待/)
+    running={id:'cafebabe',agent:'codex',access:'read',ref:p.ref,state:'idle',requests:[{id:p.requestId,turn:1}],last:{turn:1,reply:'{"reply":"好的"}',stopReason:'end_turn'}}
+    return {session:running}
+  }
+  const options={crypto,policy,programs,runtime,
+    session:(signal)=>({signal,current:()=>!signal.aborted}),remote:async()=>({source:{id:sender.id,identity:sender.identity,key:sender.publicKey},target:{id:target.id,identity:target.identity,key:target.publicKey}})}
+  const receiver=createWechatWake({...options,identity:()=>({...target,deviceId:target.id})})
+  const wake=createWechatWake({...options,identity:()=>({...sender,deviceId:sender.id}),
+    controller:async()=>({connect:async()=>({target:{deviceId:target.id,publicKey:target.publicKey},client:{rpc:async(_,msg,signal)=>{
+      assert.ok(!JSON.stringify(msg).includes('接待'))
+      await assert.rejects(receiver.receive(msg,{identity:'other',agent:false},signal))
+      denied++
+      return receiver.receive(msg,{identity:sender.identity,agent:false},signal)
+    }}})}),
+    review:async()=>{reviews++;await h.host.admin('unroute',{id:rule.id,pluginId})}})
+  const invoke=(act,p)=>act==='wakeNext'?job:h.invoke(act,p)
+  await wake.pulse(invoke,()=>true)
+  await wake.pulse(invoke,()=>true)
+  assert.deepEqual([launches,reviews,denied,h.writes.length],[1,1,2,0])
+})
+test('临时监听 · 只报告新入站消息、过滤发件人、先询问、结束释放',async()=>{
+  const messages=[{id:'old',direction:'inbound',sender_username:'alice'}]
+  const calls=[]
+  const w=createWechatWatch({resolve:async()=>({deviceId:'test'}),busy:()=>false,resource:async method=>{
+    calls.push(method)
+    if(method==='resources/read')return {contents:[{text:JSON.stringify({account_id:accountId,chat_id:chatId,messages})}]}
+  },reply:async(_device,p)=>p.text})
+  const {watch,ask}=await w.call({action:'start',device:'test',account_id:accountId,chat_id:chatId,sender_username:'alice'})
+  assert.ok(ask)
+  messages.unshift({id:'sent',direction:'outbound',sender_username:'alice'},{id:'unknown',direction:'inbound',sender_username:'bob'},{id:'new',direction:'inbound',sender_username:'alice'})
+  assert.deepEqual((await w.call({action:'next',watch,wait_ms:0})).messages.map(m=>m.id),['new'])
+  assert.deepEqual((await w.call({action:'next',watch,wait_ms:0})).messages,[])
+  const send={watch,action:'reply',text:'ok',message_id:'new'}
+  await assert.rejects(w.call(send))
+  await w.call({action:'mode',watch,reply_mode:'review'})
+  assert.equal(await w.call(send),'ok')
+  await assert.rejects(w.call(send))
+  await w.call({watch,action:'stop'})
+  assert.equal(calls.at(-1),'resources/unsubscribe')
+  await assert.rejects(w.call(send))
+})
+test('接管旧对话遇到忙碌、超出权限及会话丢失都不能误开新对话',async()=>{
+  const rule=route()
+  rule.wake.session='aaaaaaaa'
+  const existing={id:rule.wake.session,agent:'codex',access:'read',state:'running'}
+  let sessions=[existing],calls=0
+  const go=wakeExecutor({policy,programs,runtime:async p=>{
+    if(p.action==='sessions') return {sessions}
+    calls++
+    return {}
+  }})
+  const run=()=>go({rule,event,deliveryId:randomUUID()},()=>true,new AbortController().signal)
+  assert.equal((await run()).state,'waiting')
+  existing.access='full'
+  assert.equal((await run()).state,'failed')
+  sessions=[]
+  assert.equal((await run()).state,'failed')
+  assert.equal(calls,0)
+})
+test('临时回复 · 同一个会话只确认本次监听，结束后失效，不授予通用写权限',async t=>{
+  const h=await source(t)
+  const uri='wechat://'+sender.id+'/'+accountId+'/chats/'+chatId+'/messages'
+  const rpc=(method,params,approval)=>h.host.rpc('owner','plugin:wechat',{jsonrpc:'2.0',method,id:'call',params},{connectionId:'link1',approval})
+  const watch=randomUUID(),until=Date.now()+180000
+  const send=(text,mode='auto')=>({name:'wechat_watch_reply',arguments:{uri,watch,until,text,mode},_meta:{'linxiq.com/requestId':randomUUID()}})
+  const result=await rpc('resources/subscribe',{uri})
+  assert.deepEqual(result.result,{})
+  const first=send('第一条')
+  const ask=(await rpc('tools/call',first)).ask
+  assert.equal(ask?.once,false)
+  assert.ok(ask?.watch)
+  await rpc('tools/call',first,ask.token)
+  assert.equal(h.writes.length,1)
+  await rpc('tools/call',send('第二条'))
+  assert.equal(h.writes.length,2)
+  assert.deepEqual((await h.host.admin('status')).writers,[])
+  const review=send('拟稿','review')
+  const ask2=(await rpc('tools/call',review)).ask
+  assert.ok(ask2)
+  await rpc('resources/unsubscribe',{uri})
+  await rpc('tools/call',review,ask2.token)
+  assert.equal(h.writes.length,2)
+  await rpc('resources/subscribe',{uri})
+  assert.ok((await rpc('tools/call',send('第三条'))).ask)
+  await h.apply(route())
+  assert.equal((await rpc('tools/call',send('长期接管优先'))).result.isError,true)
+  assert.equal(h.writes.length,2)
+})
+
+test('历史对话仅按需列出，不能把原生句柄或正文交给网页，首次执行重新核对', async t => {
+  const cwd=await mkdtemp(join(tmpdir(),'wechat-thread-'))
+  t.after(()=>rm(cwd,{recursive:true,force:true}))
+  const active=()=>true,signal=new AbortController().signal
+  const raw=randomUUID()
+  let available=true,history=0,launch
+  const runtime=async p=>{
+    if(p.action==='sessions' && !p.history) return {sessions:[]}
+    if(p.history) {history++;return {history:available?[{resume:raw,title:'个人资料',cwd,private:'history body'}]:[]}}
+    launch=p
+    return {session:{state:'running'}}
+  }
+  const config={runtime,policy,programs}
+  assert.equal((await wakeDirectory(config)).sessions.length,0)
+  assert.equal(history,0)
+  const choices=await wakeDirectory(config,'codex')
+  assert.ok(!JSON.stringify(choices).includes(raw) && !JSON.stringify(choices).includes('history body'))
+  const rule=route(),execute=wakeExecutor(config)
+  Object.assign(rule.wake,{session:choices.sessions[0].id,cwd,access:'full'})
+  const job={rule,event:{...event,pluginId,chatId},deliveryId:randomUUID()}
+  available=false
+  assert.deepEqual(await execute(job,active,signal),{state:'failed'})
+  assert.equal(launch,undefined)
+  available=true
+  assert.deepEqual(await execute(job,active,signal),{state:'waiting'})
+  assert.equal(launch.resume,raw)
+})

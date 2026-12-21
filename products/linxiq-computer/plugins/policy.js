@@ -16,11 +16,11 @@
  */
 import { createHash } from 'node:crypto'
 import { isAbsolute } from 'node:path'
-import { isCompany, normalizeRule } from './event-router.js'
+import { isCompany, isWake, normalizeRule } from './event-router.js'
 
 const RESERVED = ['events', 'computer', 'browser', 'command', 'files', 'services', 'devices', 'assist', 'conventions', 'preview', 'feedback', 'show']
 const TARGET_TYPES = ['codex', 'workspace-agent', 'webhook', 'dsh', 'mcp-events']
-const RULE_FIELDS = ['id', 'pluginId', 'name', 'accountId', 'chatId', 'targetId', 'includeText', 'contains', 'senderId', 'exceptChatSuffix', 'fallback']
+const RULE_FIELDS = ['id', 'pluginId', 'name', 'accountId', 'chatId', 'targetId', 'includeText', 'contains', 'senderId', 'exceptChatSuffix', 'fallback', 'wake']
 const LIMIT = 512
 
 export const isId = value => typeof value === 'string' && /^[^\s\p{C}]{1,256}$/u.test(value)
@@ -78,7 +78,7 @@ export function checkPluginPolicy(input) {
   policy.rules = policy.rules.map(value => {
     check(isObject(value) && Object.keys(value).every(field => RULE_FIELDS.includes(field)), '事件规则含不支持的过滤条件')
     const rule = normalizeRule(value)
-    check(rule && isPluginId(rule.pluginId) && (rule.targetId === 'drop' || targets.has(rule.targetId) || rule.targetId.startsWith('peer:') || isCompany(rule.targetId)), '事件范围无效或目标未配置')
+    check(rule && isPluginId(rule.pluginId) && (rule.targetId === 'drop' || targets.has(rule.targetId) || rule.targetId.startsWith('peer:') || isCompany(rule.targetId) || isWake(rule.targetId)), '事件范围无效或目标未配置')
     return rule
   })
   check(new Set(policy.rules.map(rule => rule.id)).size === policy.rules.length &&

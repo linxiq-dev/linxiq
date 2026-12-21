@@ -50,7 +50,7 @@ export function companyRunCodec(crypto, identity) {
 export function createCompanyRunChannel({ call, crypto, identity, current, lifetime, file, target, residentReady, residentCall, executor, listPrograms, now = Date.now }) {
   const codec = companyRunCodec(crypto, identity), leases = new Map(), pending = new Map(), serving = new Map(), starts = new Map()
   const own = new AbortController(), signal = AbortSignal.any([own.signal, lifetime])
-  let closed = false, polling = false, readyAt = 0, programsAt = 0, programs
+  let closed = false, polling = false, readyAt = 0, programsAt = 0, programs, generation = 0
   const live = () => !signal.aborted && !closed && current()
   const send = (payload, local = signal) => {
     if (!live() || local.aborted) throw unavailable()
@@ -167,13 +167,20 @@ export function createCompanyRunChannel({ call, crypto, identity, current, lifet
     polling = true
     try {
       if (receiver?.methods.length && at >= readyAt) {
+        const currentScan = generation
         if (listPrograms && at >= programsAt) {
-          programsAt = at + 24_000
-          void Promise.resolve().then(listPrograms).then(list => { programs = list }, () => { programs = undefined })
+          // Do not advertise an empty directory while discovery is still in progress.
+          // A refresh during this scan wins. A failed scan is retried promptly.
+          let fresh
+          try { fresh = await listPrograms() } catch { /* keep the previous report only until its lease expires */ }
+          if (!live() || currentScan !== generation) return
+          programs = fresh
+          programsAt = fresh ? now() + 24_000 : 0
+          if (!fresh) { readyAt = now() + 1500; return }
         }
         try { await send({ op: 'ready', ...(programs && { programs }) }) }
         catch (e) { if (!programs || e?.code !== 'INVALID_MESSAGE') throw e; await send({ op: 'ready' }) }
-        readyAt = now() + 8000
+        if (currentScan === generation) readyAt = now() + 8000
       }
       const { items } = await send({ op: 'inbox' })
       if (!live() || !Array.isArray(items)) return
@@ -228,7 +235,7 @@ export function createCompanyRunChannel({ call, crypto, identity, current, lifet
   }
 
   return { poll,
-    refreshPrograms() { programs = undefined; programsAt = 0; readyAt = 0 },
+    refreshPrograms() { generation++; programsAt = 0; readyAt = 0 },
     async probe({ companyId, serviceId, reach }, caller = signal) {
       if (!live() || caller.aborted || reach?.by !== 'computer' || !residentReady(companyId, serviceId)) return false
       const local = AbortSignal.any([caller, signal, AbortSignal.timeout(life)])

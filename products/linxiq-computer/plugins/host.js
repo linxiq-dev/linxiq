@@ -19,7 +19,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { createPluginStore, createPluginRunner, shortFolder } from './runner.js'
 import { createDestinations } from './destinations.js'
-import { exactAgentSource, isCompany, sourceKey } from './event-router.js'
+import { exactAgentSource, isCompany, isWake, sourceKey, validWake } from './event-router.js'
 import { pluginOwnerError, pluginOwnerHint, pluginResourceDiagnostics } from './hints.js'
 import { createPluginLog } from './log.js'
 import { createWrites, writeName } from './writes.js'
@@ -510,6 +510,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   function removeSubscriber(key, localUri, sKey) {
     const byUri = subscriptions.get(key), entry = byUri?.get(localUri)
     if (!entry?.peers.delete(sKey)) return false
+    if (entry.reply?.subscriber === sKey) delete entry.reply
     totalSubscriptions--
     const index = subscriberIndex.get(sKey)
     index?.delete(subKeyOf(key, localUri))
@@ -548,6 +549,49 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     placing.done.catch(() => {})
     return placing.done
   }
+  // A scoped reply never adds a persistent plugin writer. Bind the receipt to the
+  // connection, subscription, exact text, term and recipient, even while mail is pending.
+  async function watchReply(item, peer, connectionId, input, requestId, approval, onWrite) {
+    const {uri, watch, until, mode, text, sender} = input
+    const local = toLocalUri(uri,'wechat',deviceId?.())
+    const match = /^wechat:\/\/\/(wechat-account:[\w.@-]{1,160})\/chats\/(wechat-chat:[\w.@-]{1,160})\/messages$/.exec(local)
+    check(match && ['auto','review'].includes(mode) && /^[a-f0-9-]{36}$/.test(watch) &&
+      Number.isSafeInteger(until) && until>now() && until<=now()+86_460_000 && typeof text==='string' && text.trim() && Buffer.byteLength(text)<=4096,denied)
+    const [,accountId,chatId]=match, subscriber=subscriberKeyOf(peer,connectionId)
+    const entry=subscriptionTo('wechat',local)
+    const valid=()=> entry?.peers.has(subscriber) && entry.on===item.run && entry===subscriptionTo('wechat',local) &&
+      !policy.rules.some(r=>exactAgentSource(r,policy.targets) && sameChat(r,{accountId,chatId}))
+    check(valid(),'请先停止该会话的长期接管，或仅监听。')
+    const args={action:'text',account_id:accountId,chat_id:chatId.slice('wechat-chat:'.length),text}
+    const admitted=admit(item,peer,'wechat_send',args)
+    check(admitted?.tool?.effect==='write' && !admitted.tool.approval,denied)
+    const subject=digest([subscriber,watch,until,mode,accountId,chatId,sender])
+    if (entry.reply?.watch===watch && entry.reply.subscriber===subscriber && mode==='review') delete entry.reply
+    if (entry.reply?.until<=now()) delete entry.reply
+    if (entry.reply && entry.reply.subject!==subject)
+      throw new Error('已有另一个监听者负责回复。')
+    if (mode!=='auto' || entry.reply?.subject!==subject) {
+      sweep()
+      const key=digest([subject,requestId,text])
+      if (!approval) {
+        const found=await discover('wechat')
+        const account=found.accounts?.find(a=>a.id===accountId), chat=account?.resources?.find(c=>c.id===chatId)
+        const label=chatId==='wechat-chat:filehelper'?'文件传输助手':chat?.label
+        check(valid() && label && label!==chatId && !/^(?:wxid_|wechat-chat:)/.test(label) && asks.size<128,denied)
+        const token=randomUUID()
+        asks.set(token,{digest:key,entry,watch,subscriber,until:Math.min(until,now()+ASK_MS)})
+        return {ask:{pluginId:'wechat',title:'微信',tool:'wechat_send',once:false,token,watch:true,
+          description:'回复「'+visible(label)+'」'+ (chatId.endsWith('@chatroom')?'（群内所有人可见）':'') +
+          (mode==='auto'?'，允许本次监听持续回复这个会话，最长到 '+new Date(until).toLocaleString('zh-CN'):'，只允许下面这一条'),content:visible(text)}}
+      }
+      const kept=asks.get(approval)
+      asks.delete(approval)
+      check(kept?.entry===entry && kept.digest===key && valid() && (!entry.reply || entry.reply.subject===subject),denied)
+      if (mode==='auto') entry.reply={subject,watch,until,subscriber}
+    }
+    return write(item,peer,admitted,args,requestId,onWrite)
+  }
+
   /** The plugin runs (again): what was subscribed to before is subscribed again, and reported once, for what nobody heard of meanwhile. */
   async function restoreSubscriptions(item, wait = RESTORE_MS[0]) {
     const { run } = item, key = item.manifest.id
@@ -699,6 +743,38 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const named = (key, accountId, chatId) => ({ title: displayText(instances.get(key)?.manifest.title, 60) || key, of: [accountId, chatId].includes('*') ? undefined : digest([accountId, chatId]).slice(0, 24),
       label: displayText(bindingFor(policy, key, accountId, chatId)?.label, 80) || undefined })
     switch (act) {
+      // This private queue is reachable only from the signed-in host's bridge. Never take
+      // a caller-supplied chat, account, tool, or policy as authority to send a reply.
+      case 'wakeNext': return destinations?.wakeNext?.() ?? null
+      case 'wakeCheck': return destinations?.wakeCheck?.(params.deliveryId) ?? null
+      case 'wakeFinish': {
+        const { deliveryId, text } = params
+        const rule = destinations?.wakeCheck?.(deliveryId)
+        if (!rule) return { state: 'stopped' }
+        if (text === undefined) {
+          destinations.wakeCheck(deliveryId, params.ok === true)
+          return { state: params.ok ? 'done' : 'failed' }
+        }
+        check(rule.wake.reply === 'auto' || (rule.wake.reply === 'review' && params.reviewed === true), denied)
+        check(typeof text === 'string' && text.trim() && Buffer.byteLength(text) <= 4096, denied)
+        const item = instances.get('wechat'), peer = 'wake:' + rule.id
+        const binding = bindingsOf(policy, 'wechat').find(b => b.accountId === rule.accountId)
+        const args = { action:'text', account_id:rule.accountId, chat_id:rule.chatId.slice('wechat-chat:'.length), text }
+        const admitted = admit(item, peer, 'wechat_send', args)
+        check(binding?.receiveEvents && !binding.readOnly && admitted?.tool?.effect === 'write' && !admitted.tool.approval, denied)
+        const requestId = 'wx:' + digest([rule.id, deliveryId])
+        // Commit before handing a real message to WeChat. Losing its receipt must not send twice.
+        if (!destinations.wakeCheck(deliveryId, true)) return { state: 'stopped' }
+        const sent = await (repeated(peer, 'wechat', { name:'wechat_send', arguments:args }, requestId)
+          ?? write(item, peer, admitted, args, requestId))
+        let verified = false
+        try {
+          const value = JSON.parse(sent.content[0].text)
+          verified = !sent.isError && (value.result ?? value).status === 'verified'
+        } catch { /* no proof of delivery */ }
+        audit(verified ? 'reply.verified' : 'reply.unknown', { pluginId:'wechat', peer:digest(peer) })
+        return { state: verified ? 'verified' : 'unknown' }
+      }
       case 'residentWechat': {
         const { op, companyId, serviceId, approvedBindingId, subscriptionId } = params
         check(typeof onResidentWechat === 'function' && isCompany(`company:${companyId}`) && id(serviceId), denied)
@@ -909,8 +985,13 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       throw cause
     } finally { endTransition() }
   }
-  function preparePolicy(value) {
+  function preparePolicy(value, approvedWake) {
     const next = checkPluginPolicy(value)
+    // Configuration files and plugin settings sync may keep existing routes but may
+    // never mint an automatic execution grant. Only an approved exact edit does so.
+    for (const rule of next.rules.filter(r=>r.wake)) {
+      check(rule.id===approvedWake || policy.rules.some(old=>isDeepStrictEqual(old,rule)),denied)
+    }
     for (const rule of next.rules.filter(r => exactAgentSource(r, next.targets))) {
       const peers = next.rules.filter(r => sameSource(r, rule, next.targets))
       if (peers.length < 2) continue
@@ -927,7 +1008,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         return binding.receiveEvents ? { ...plain, receiveSince: before?.receiveEvents ? before.receiveSince ?? now() : now() } : plain
       })
     }
-    next.rules = next.rules.filter(rule => receives(next, instances.get(rule.pluginId), rule))
+    next.rules = next.rules.filter(rule => receives(next, instances.get(rule.pluginId), rule) &&
+      (!rule.wake || bindingsOf(next,'wechat').some(b=>b.accountId===rule.accountId && b.receiveEvents && !b.readOnly)))
     return next
   }
   function persist(settings) { writeFileAtomic(file, JSON.stringify(settings, null, 2) + '\n') }
@@ -949,8 +1031,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       throw cause
     }
   }
-  async function switchPolicy(value, bindingItem) {
-    const next = preparePolicy(value)
+  async function switchPolicy(value, bindingItem, approvedWake) {
+    const next = preparePolicy(value, approvedWake)
     const previous = policy
     if (isDeepStrictEqual(next, previous)) return
     const oldPlan = destinationPlan(previous), newPlan = destinationPlan(next)
@@ -1049,6 +1131,13 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       catch { return { jsonrpc: '2.0', id: rpcId, error: { code: -32602, message: unfinished } } }
     }
     check(item && item.state === 'ready' && (offeredTools(item).length || item.resourceCapabilities), denied)
+    if (key==='wechat' && method==='wechat/watchEnd') {
+      const entry=subscriptionTo(key,toLocalUri(params.uri,key,deviceId?.()))
+      const subscriber=subscriberKeyOf(peerId,connectionId)
+      if (entry?.reply?.subscriber===subscriber && entry.reply.watch===params.watch) delete entry.reply
+      for (const [id,ask] of asks) if (entry && ask.entry===entry && ask.subscriber===subscriber && ask.watch===params.watch) asks.delete(id)
+      return response(rpcId,{})
+    }
     if (method === 'tools/list') return response(rpcId, { tools: offeredTools(item).map(({name, description, inputSchema, effect}) => ({name, description, inputSchema, ...(effect ? { annotations: { readOnlyHint: effect === 'read' } } : {})})) })
     if (method === 'initialize') return response(rpcId, { protocolVersion: '2025-06-18', capabilities:{ tools:{}, ...(item.resourceCapabilities ? { resources: item.resourceCapabilities } : {}) }, serverInfo:{name:key,version:item.manifest.version} })
     if (['resources/list', 'resources/templates/list', 'resources/read', 'resources/subscribe'].includes(method)) {
@@ -1097,7 +1186,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     }
     check(method === 'tools/call' && typeof params.name === 'string', denied)
     try {
-      const result = await invoke(item, peerId, params.name, params.arguments ?? {}, requestId ?? randomUUID(), approval, onWrite)
+      const result = key==='wechat' && params.name==='wechat_watch_reply' && requestId ?
+        await watchReply(item,peerId,connectionId,params.arguments??{},requestId,approval,onWrite) :
+        await invoke(item, peerId, params.name, params.arguments ?? {}, requestId ?? randomUUID(), approval, onWrite)
       return result.ask ? { ask: result.ask } : response(rpcId, result)
     } catch (cause) {
       audit('tool.refused', { pluginId:key, peer:digest(peerId), ...(cause.code && { code: cause.code }) })
@@ -1106,7 +1197,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   async function status() {
     const plugins = [...instances.values()].map(({manifest,state,problem}) => ({
-      id:manifest.id, ...(manifest.id === 'wechat' && { wechatBatch: true }), managed:isManaged(manifest), accessRevision:policyStamp(), version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id), settings:true,
+      id:manifest.id, ...(manifest.id === 'wechat' && { wechatBatch: true, wakeAgent:true }), managed:isManaged(manifest), accessRevision:policyStamp(), version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id), settings:true,
       ...(isV2(manifest) && { manifestVersion:2, title:displayText(manifest.title, 160) || manifest.id, resources:hasResources(manifest) }),
       ...(problem && { problem:pluginOwnerHint(problem) }), ...(manifest.resident && { resident:true }),
       tools:manifest.tools.map(({name,scope,effect,prepares,approval}) => ({name,scope,effect,...(prepares && {prepares}),...(approval && {approval})})), events:manifest.events,
@@ -1337,6 +1428,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (action === 'unroute' && params.centralAccess === true) {
       check(!next.rules.some(rule => rule.id === params.id && rule.pluginId !== params.pluginId), '没有这项插件转发')
     }
+    if (action === 'route' && isWake(params.targetId)) check(params.centralAccess === true && validWake(params.wake), denied)
     if (action === 'route' && params.id.startsWith('resident-wx-')) check(params.centralAccess === true && residentRoute(params), denied)
     if (action === 'route' && params.centralAccess === true) check(!next.rules.some(rule => rule.id === params.id), '已有同编号的转发')
     next.rules = next.rules.filter(r => r.id !== params.id)
@@ -1345,9 +1437,12 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       check(item?.manifest.events.includes(params.name),'未声明的事件')
       if (!receives(policy, item, params)) throw pluginOwnerError('PLUGIN_RECEIVE_FIRST')
       if (params.centralAccess === true) {
-        check(params.targetId === 'drop' || residentRoute(params) || /^peer:[^\s]{1,251}$/.test(params.targetId) || next.targets.some(t => t.id === params.targetId), '没有这个接收方')
+        check(params.targetId === 'drop' || residentRoute(params) || (isWake(params.targetId) && validWake(params.wake)) || /^peer:[^\s]{1,251}$/.test(params.targetId) || next.targets.some(t => t.id === params.targetId), '没有这个接收方')
         const { centralAccess: _internal, id, pluginId, name, accountId, chatId, targetId, includeText } = params
-        next.rules.push({ id, pluginId, name, accountId, chatId, targetId, includeText })
+        if (isWake(targetId)) {
+          check(bindingsOf(policy,'wechat').some(b => b.accountId === accountId && b.receiveEvents && !b.readOnly), '请先开启微信新消息报告')
+        }
+        next.rules.push({ id, pluginId, name, accountId, chatId, targetId, includeText, ...(params.wake && { wake:params.wake }) })
       } else next.rules.push(params)
     }
   }
@@ -1466,7 +1561,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         default: throw new Error(denied)
       }
       if (action === 'enable' || action === 'disable') await save(next)
-      else await switchPolicy(next, bindingItem)
+      else await switchPolicy(next, bindingItem, action==='route' && params.centralAccess===true && params.wake ? params.id : undefined)
       audit('plugin.' + action, { pluginId:key })
       return { ok:true, ...(key && {id:key}) }
     })
@@ -1483,6 +1578,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     },
     tell: (key, name, params) => running(key)?.tell(name, params) === true,
     /** Something waits for a company now (bridge.js looks with every pulse, in case it was not told). */
+    wakeDue: () => available() && destinations?.wakeDue?.() === true,
     companyDue: () => available() && destinations?.companyDue?.() === true, companyEvents,
     rpc, peerClosed, revokePeerSubscriptions, unsubscribe, adoptSubscriptions, tellNotices, description, status, policyStamp,
     subscriptionCount: () => totalSubscriptions,
