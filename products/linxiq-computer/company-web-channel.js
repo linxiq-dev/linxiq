@@ -62,7 +62,7 @@ export function startCompanyWebChannel({ call, gatewayPort, setKey, log = () => 
         }
       } catch {
         if (signal.aborted) break
-        if (!failures++) log('公司工作台的杭州直连暂不可用，正在重连')
+        if (!failures++) log('公司工作台连接暂不可用，正在重连')
         await pause(Math.min(1500 * failures, 30_000), undefined, { signal }).catch(() => {})
       }
     }

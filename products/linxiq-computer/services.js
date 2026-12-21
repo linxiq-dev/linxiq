@@ -496,7 +496,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : reach() !== 'none' ? 'online' : 'connecting'
     return { key: item.key, name: item.name, target: item.target, ...(item.entry ? { entry: item.entry } : {}), ...(item.resident ? { resident: true } : {}),
       ...(item.authorization ? { authorization: true } : {}),
-      ...(item.command ? { mcp: 'stdio', command: item.command, ...(item.cwd ? { cwd: item.cwd } : {}), sessions: bridges.get(item.key)?.service.status().sessions ?? 0 } : {}), ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
+      ...(item.command ? { mcp: 'stdio', command: item.command, ...(item.cwd ? { cwd: item.cwd } : {}), sessions: bridges.get(item.key)?.service.status().sessions ?? 0 } : {}), ...(item.url ? { url: item.url } : {}), ...(typeof found?.openUrl === 'string' && { openUrl: found.openUrl }), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
       ...(item.by ? { by: item.by } : {}) }
   }
 
@@ -531,7 +531,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
      * The 打开 button: a one-use link (POST /api/v1/workbench/open) that lets this computer's browser into the service
      * without the web sign-in; undefined when the Server gave something else.
      */
-    async openLink(url) {
+    async openLink(url, { autoRoute = true } = {}) {
       // The page asked for (/app?tab=1): the link lands there; a Server without pages takes the hostname alone.
       const address = new URL(url), asked = address.pathname + address.search + address.hash
       const { url: link } = asked === '/' ? await call('POST', '/api/v1/workbench/open', { host: address.hostname })
@@ -543,6 +543,9 @@ export function createServices({ home, server, account, token, log = () => {}, f
       try { page = new URL(link) } catch { page = undefined }
       if (page && (page.protocol === 'https:' || page.origin === new URL(server()).origin) && page.pathname === '/app/service-open'
         && /^#[A-Za-z0-9_-]{43}$/.test(page.hash)) return page.href
+      if (autoRoute && page?.protocol === 'https:' && !page.username && !page.password && !page.hash && page.pathname === '/app/service-route' &&
+          page.searchParams.get('host') === address.hostname && (page.searchParams.get('page') ?? '/') === asked)
+        return page.href
       log(`services: open link: the Server answered something else`)
       return undefined
     },
@@ -559,7 +562,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
         const hosts = [...(list.items ?? []), ...(list.shared ?? [])].flatMap(item => { try { return [new URL(item.url).hostname] } catch { return [] } })
         accountHosts = { at: Date.now(), hosts: new Set(hosts) }
       }
-      return accountHosts.hosts.has(address.hostname) ? this.openLink(address.href) : undefined
+      return accountHosts.hosts.has(address.hostname) ? this.openLink(address.href, { autoRoute: false }) : undefined
     },
     list() {
       load()

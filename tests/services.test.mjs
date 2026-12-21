@@ -283,6 +283,14 @@ test('服务模块的一次性打开链接：认服务器公网地址上的 /app
   assert.deepEqual(calls[0], ['POST', '/api/v1/workbench/open', { host: 'opengame-x-dev.linxiq.test' }])
   // A service's own page goes along, to land on.
   assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/app?tab=2#top'), reply.url)
+  const choose = new URL('https://dev.example/app/service-route')
+  choose.searchParams.set('host','opengame-x-dev.linxiq.test')
+  choose.searchParams.set('page','/app?tab=2#top')
+  reply = { url: choose.href }
+  assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/app?tab=2#top'), choose.href)
+  choose.searchParams.set('host','untrusted.example')
+  reply = { url: choose.href }
+  assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/app?tab=2#top'), undefined)
   assert.deepEqual(calls[1], ['POST', '/api/v1/workbench/open', { host: 'opengame-x-dev.linxiq.test', page: '/app?tab=2#top' }])
   for (const url of ['https://dev.example/phish#' + 't'.repeat(43), 'https://dev.example/app/service-open#short', 'http://dev.example/app/service-open#' + 't'.repeat(43), 'javascript:alert(1)', 42]) {
     reply = { url }

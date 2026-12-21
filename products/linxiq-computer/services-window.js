@@ -61,6 +61,9 @@ export function createServicesPage({ list, publish, remove, pause, protocol, wor
       if (m?.type === 'refresh') { await refresh(true); return }
       // Only a page of this workbench or of a published service: the view sends what it was given.
       if (m?.type === 'open' && typeof m.url === 'string' && /^https:\/\//.test(m.url)) {
+        const routes = [...(accountServices?.items ?? []), ...(accountServices?.shared ?? []), ...(data.items ?? [])]
+        const known = routes.find(item => item.url === m.url && typeof item.openUrl === 'string')
+        if (known?.openUrl.startsWith('https://')) { open(known.openUrl); return }
         // A service opens through a one-use link that signs this computer's browser in to it (no web sign-in); the plain
         // address when the Server has none (an older one) or says no. The workbench page opens as it is.
         if (!openLink || m.url === workbench()) { open(m.url); return }

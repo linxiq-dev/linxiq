@@ -290,6 +290,7 @@ impl Services {
         let colors = Palette::get(ui);
         let id = card.id();
         let url = card.get("url").as_str().map(str::to_owned);
+        let auto_url = card.get("openUrl").as_str();
         let state = card.get("status").as_str().unwrap_or("").to_owned();
         let openable = url.is_some() && !matches!(state.as_str(), "paused" | "disabled" | "offline");
         panel::card(ui, false, |ui| {
@@ -305,8 +306,10 @@ impl Services {
                             panel::chip(ui, "本机", Tone::Accent);
                         }
                     });
-                    if let Some(url) = &url {
-                        ui.label(RichText::new(host_of(url)).color(colors.accent).size(12.5)).on_hover_text(url);
+                    if auto_url.is_none() {
+                        if let Some(url) = &url {
+                            ui.label(RichText::new(host_of(url)).color(colors.accent).size(12.5)).on_hover_text(url);
+                        }
                     }
                 });
             });
@@ -314,7 +317,9 @@ impl Services {
             let target = card.get("target").as_str().unwrap_or("");
             let entry = card.get("entry").as_str().unwrap_or("");
             let device = card.owned.as_ref().map_or("这台电脑", |owned| text(owned, "device"));
-            if target.starts_with("stdio://") {
+            if auto_url.is_some() {
+                ui.label(RichText::new(format!("运行电脑 · {device}")).weak().size(12.0));
+            } else if target.starts_with("stdio://") {
                 // A stdio MCP server: its command is known only on the computer that publishes it.
                 let command = card.local.as_ref().and_then(|local| local["command"].as_str());
                 let line = command.map_or_else(|| format!("{device} → MCP 服务（stdio 命令）"), |command| format!("{device} → MCP 命令：{command}"));
@@ -360,7 +365,7 @@ impl Services {
                     if action(ui, "打开", ActionTone::Primary, openable).clicked() {
                         *send = Some(json!({ "type": "open", "url": url }));
                     }
-                    copy(ui, "复制地址", url, colors.muted);
+                    copy(ui, "复制地址", auto_url.unwrap_or(url), colors.muted);
                 }
                 if card.owned.is_some() {
                     let open = self.expanded.as_deref() == Some(id.as_str());
@@ -470,6 +475,7 @@ impl Services {
     fn shared_card(ui: &mut egui::Ui, service: &Value, send: &mut Option<Value>) {
         let colors = Palette::get(ui);
         let state = text(service, "status");
+        let auto_url = service["openUrl"].as_str();
         panel::card(ui, false, |ui| {
             ui.horizontal_top(|ui| {
                 panel::tile(ui, Icon::Browser, state == "online");
@@ -480,8 +486,10 @@ impl Services {
                         let (label, tone) = status(state);
                         panel::chip(ui, label, tone);
                     });
-                    if let Some(url) = service["url"].as_str() {
-                        ui.label(RichText::new(host_of(url)).color(colors.accent).size(12.5)).on_hover_text(url);
+                    if auto_url.is_none() {
+                        if let Some(url) = service["url"].as_str() {
+                            ui.label(RichText::new(host_of(url)).color(colors.accent).size(12.5)).on_hover_text(url);
+                        }
                     }
                 });
             });
@@ -499,7 +507,7 @@ impl Services {
                     if action(ui, "打开", ActionTone::Primary, openable).clicked() {
                         *send = Some(json!({ "type": "open", "url": url }));
                     }
-                    copy(ui, "复制地址", url, colors.muted);
+                    copy(ui, "复制地址", auto_url.unwrap_or(url), colors.muted);
                 });
             }
         });
