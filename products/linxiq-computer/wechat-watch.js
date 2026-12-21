@@ -23,12 +23,19 @@ const fail = message => { throw new Error(message) }
 // conversation through the lifetime of the watch, even on a busy channel.
 const replyKey = (id, text) => createHash('sha256')
   .update(JSON.stringify([id,text.trim().normalize('NFC').replace(/\r\n?/g,'\n')])).digest('hex')
-function verified(response) {
-  if (response?.isError) return false
+function deliveryState(response) {
+  if (response?.isError) return
   try {
     const data = response?.structuredContent ?? JSON.parse(response.content[0].text)
-    return (data?.result ?? data)?.status === 'verified'
-  } catch { return false }
+    const result = data?.result ?? data
+    if (result?.status === 'verified') return 'sent'
+    // WeChat stops the remainder of a multi-bubble reply when new input
+    // arrives. Only a definitive partial receipt may unblock the next task.
+    if (result?.status === 'interrupted_by_inbound' && result.no_resend === true &&
+        Number.isSafeInteger(result.sent_segments) && result.sent_segments > 0 &&
+        Number.isSafeInteger(result.total_segments) && result.sent_segments < result.total_segments &&
+        (!result.receipt || ['partial','verified'].includes(result.receipt.status))) return 'interrupted'
+  } catch { /* no proof of delivery */ }
 }
 export function createWechatWatch({ resolve, resource, reply, busy, now=Date.now }) {
   const watching = new Map()
@@ -97,7 +104,9 @@ export function createWechatWatch({ resolve, resource, reply, busy, now=Date.now
       w.paused=true
       try {
         const result=await reply(w.device,{uri:w.uri,mode:w.mode,watch:w.id,until:w.until,text:p.text,sender:w.sender},signal)
-        if (verified(result)) w.paused=false
+        const state=deliveryState(result)
+        if (state==='interrupted') w.received.delete(p.message_id)
+        if (state) w.paused=false
         return result
       } finally { w.sending=false }
     }

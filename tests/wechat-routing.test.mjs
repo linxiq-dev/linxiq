@@ -150,8 +150,33 @@ test('临时监听 · 一个任务持续回报，同一内容不重复，不能�
   assert.deepEqual(sent.map(p=>p.text),['收到','正在处理','已完成'])
   assert.ok(sent.every(p=>p.device==='home' && p.sender==='alice' && p.uri===sent[0].uri && p.watch===watch))
 })
+test('临时监听 · 汇报时收到新指令，已发部分不补发，新指令可以独立回复',async t=>{
+  const messages=[],sent=[]
+  let interrupt
+  const w=createWechatWatch({resolve:async()=>({deviceId:'home'}),busy:()=>false,
+    resource:async()=>({contents:[{text:JSON.stringify({account_id:accountId,chat_id:chatId,messages})}]}),
+    reply:async(_,p)=>{
+      sent.push(p.text)
+      if(sent.length===2) return new Promise(resolve=>{interrupt=resolve})
+      return {structuredContent:{status:'verified'}}
+    }})
+  t.after(()=>w.close())
+  const {watch}=await w.call({action:'start',device:'home',account_id:accountId,chat_id:chatId,sender_username:'alice',reply_mode:'auto'})
+  const add=async id=>{messages.unshift({id,direction:'inbound',sender_username:'alice'});await w.call({action:'next',watch,wait_ms:0})}
+  const send=(message_id,text)=>w.call({action:'reply',watch,message_id,text})
+  await add('one')
+  await send('one','收到')
+  const report=send('one','完成第一项。还有第二项。')
+  await add('two')
+  interrupt({content:[{type:'text',text:JSON.stringify({status:'interrupted_by_inbound',no_resend:true,
+    sent_segments:1,total_segments:2,receipt:{status:'partial',gateway_status:'partial'},unsent_text:'还有第二项。'})}]})
+  await report
+  await assert.rejects(send('one','还有第二项。'))
+  await send('two','新任务已收到')
+  assert.deepEqual(sent,['收到','完成第一项。还有第二项。','新任务已收到'])
+})
 test('临时监听 · 被拒、限流及结果不明时暂停发送，仍能收消息',async()=>{
-  for(const outcome of [undefined,{isError:true},{content:[{type:'text',text:'{"status":"unknown"}'}]},{structuredContent:{status:'rate_limited'}},Error('连接中断')]){
+  for(const outcome of [undefined,{isError:true},{structuredContent:{status:'interrupted_by_inbound',no_resend:true,sent_segments:1,total_segments:2,receipt:{status:'unknown'}}},{content:[{type:'text',text:'{"status":"unknown"}'}]},{structuredContent:{status:'rate_limited'}},Error('连接中断')]){
     let n=0
     const messages=[]
     const w=createWechatWatch({resolve:async()=>({deviceId:'pc'}),busy:()=>false,
