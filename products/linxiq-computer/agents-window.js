@@ -8,6 +8,7 @@
  *   actions { type: 'refresh' } | { type: 'later' } | { type: 'setup', id? } | { type: 'remove', id } | { type: 'shared' } | { type: 'disallow', agent }
  *           | { type: 'jev', op: 'on' | 'off' | 'auto' | 'test' | 'key' | 'clearKey' | 'proxy', key?, mode?, url? }
  */
+import { ACCESS } from './agent-runtime/catalog.js'
 import { checkProblem } from './agent-jev.js'
 
 /** The words to paste to an AI on this computer so that it sets itself up; `command` runs this linxiq. */
@@ -51,11 +52,62 @@ export function createAgentsPage({ agents, jev, command, allowed, listPrograms, 
           listPrograms ? Promise.resolve().then(listPrograms).catch(() => null) : undefined,
           devicePolicy ? devicePolicy().catch(() => null) : undefined])
         const limit = programs?.limit
-        const dispatch = Array.isArray(programs?.agents) ? programs.agents.map(item => ({
-          id: item.id, name: item.name, full: limit === 'full' && item.full === true,
-          folder: ['edit', 'folder', 'full'].includes(limit) && item.folder === true,
-        })) : null
-        data = { dispatch, sharing, workspace: programs?.root, agents: list.agents, shared: list.shared, skill: Boolean(list.skill), config, prompt: setupPrompt(command()), jev: jevState, allowed: allowed?.list() ?? [] }
+        const diagnostics = Array.isArray(programs?.diagnostics) ? programs.diagnostics : []
+        const diagById = new Map(diagnostics.map(item => [item.id, item]))
+        const limitLabel = limit && ACCESS[limit] ? ACCESS[limit].name : limit
+        const dispatch = Array.isArray(programs?.agents) ? programs.agents.map(item => {
+          const full = limit === 'full' && item.full === true
+          const folder = ['edit', 'folder', 'full'].includes(limit) && item.folder === true
+          const diag = diagById.get(item.id)
+          const permissionReason = item.id === 'muse' && limit && limit !== 'full'
+            ? `可按需启动 · 当前电脑权限上限为「${limitLabel}」，如需完全访问请在本页调高权限`
+            : undefined
+          return {
+            id: item.id, name: item.name, full, folder,
+            ...(item.source ? { source: item.source } : {}),
+            ...(item.pluginVersion ? { pluginVersion: item.pluginVersion } : {}),
+            ...(diag?.pluginState ? { pluginState: diag.pluginState } : {}),
+            ...(permissionReason ? { reason: permissionReason } : {}),
+          }
+        }) : null
+        const dispatchIds = new Set((dispatch ?? []).map(item => item.id))
+        const pluginAgentRows = []
+        for (const diag of diagnostics) {
+          if (dispatchIds.has(diag.id)) {
+            if (!list.agents.some(agent => agent.id === diag.id)) {
+              pluginAgentRows.push({
+                id: diag.id, name: diag.name, detected: true, plugin: true,
+                state: 'ready', lacks: [], mcp: { state: 'ours' }, skills: [],
+                source: diag.source, pluginState: diag.pluginState,
+                ...(diag.pluginVersion ? { pluginVersion: diag.pluginVersion } : {}),
+              })
+            }
+            continue
+          }
+          // Surface installed-but-not-ready plugin agents (disabled, account unconfigured, integrity failed, needs upgrade).
+          if (diag.pluginState && diag.pluginState !== 'uninstalled') {
+            if (dispatch) {
+              dispatch.push({
+                id: diag.id, name: diag.name, full: false, folder: false,
+                source: diag.source, pluginState: diag.pluginState,
+                ...(diag.pluginVersion ? { pluginVersion: diag.pluginVersion } : {}),
+                ...(diag.reason ? { reason: diag.reason } : {}),
+              })
+            }
+            if (!list.agents.some(agent => agent.id === diag.id)) {
+              pluginAgentRows.push({
+                id: diag.id, name: diag.name, detected: true, plugin: true,
+                state: diag.pluginState === 'disabled' ? 'disabled' : 'partial',
+                lacks: [], mcp: { state: 'missing' }, skills: [],
+                source: diag.source, pluginState: diag.pluginState,
+                ...(diag.pluginVersion ? { pluginVersion: diag.pluginVersion } : {}),
+                ...(diag.reason ? { reason: diag.reason } : {}),
+              })
+            }
+          }
+        }
+        const mergedAgents = [...list.agents, ...pluginAgentRows]
+        data = { dispatch, sharing, workspace: programs?.root, agents: mergedAgents, shared: list.shared, skill: Boolean(list.skill), config, prompt: setupPrompt(command()), jev: jevState, allowed: allowed?.list() ?? [] }
         publish()
       } catch (problem) {
         log(`agents page: ${problem.message}`)

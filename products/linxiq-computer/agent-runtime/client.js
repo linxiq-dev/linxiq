@@ -33,7 +33,7 @@ const memory = () => { const agents = new Set(); return { has: agent => agents.h
  *   log?(line: string): void, record?(line: object): void, ask?: typeof askKeeper, launch?(home: string): void }} options
  *   home: whose Agents they are: in a Windows service install the person's signed in now, and it throws while nobody is
  */
-export function createAgentRuntime({ home: where, keeperFile, version, limit = () => undefined, confirm, allowed = memory(), each = () => false, trusting = () => false, device = hostname(), log = () => {}, record, ask = askKeeper,
+export function createAgentRuntime({ home: where, keeperFile, version, limit = () => undefined, pluginContext = () => undefined, confirm, allowed = memory(), each = () => false, trusting = () => false, device = hostname(), log = () => {}, record, ask = askKeeper,
   launch = home => spawn(process.execPath, [keeperFile, home], { detached: true, stdio: 'ignore', windowsHide: true }).unref() }) {
   const homeNow = typeof where === 'function' ? where : () => where
   let starting, watching, closed = false
@@ -158,10 +158,16 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
   }
 
   // Only local requests, the account's own peers, and operations prepared by the share guard reach the keeper.
-  async function execute({ action, person, challenge: ignored, caller, ...params } = {}, signal, elsewhere = false, challenge, company = false, ceiling) {
+  async function execute({ action, person, challenge: ignored, caller, pluginScope: _ignoredScope, builtinKeys: _ignoredKeys, ...params } = {}, signal, elsewhere = false, challenge, company = false, ceiling) {
     if (!elsewhere) params.caller = caller
     if (action === 'depth') return ask(homeNow(), 'depth', params).catch(() => ({ depth: 0 }))
     if (!ACTIONS.has(action)) throw failure(`Unknown action ${String(action).slice(0, 40)}`, 'INVALID')
+    // Only the trusted host process can supply the signed-in account's plugin scope & builtin keys.
+    if (['agents', 'start', 'sessions'].includes(action)) {
+      const ctx = pluginContext?.()
+      if (ctx?.pluginScope) params.pluginScope = ctx.pluginScope
+      if (ctx?.builtinKeys && typeof ctx.builtinKeys === 'object') params.builtinKeys = ctx.builtinKeys
+    }
     // Only the in-process executor that verifies a target-owner grant can enter
     // this branch. No RPC field can opt a normal command into a company grant.
     const configured = limit()
@@ -176,7 +182,7 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
       } else delete params.companyGrant
       params.access ??= accessWithin('edit', most) ? 'edit' : most
       if (!ACCESS[params.access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
-      if (!accessWithin(params.access, most)) throw failure(`On this computer an Agent run by linxiq may have at most "${most}" (${ACCESS[most].name}); the person can change it`, 'ACCESS_LIMIT')
+      if (!accessWithin(params.access, most)) throw failure(`当前电脑对 Agent 的权限上限为「${ACCESS[most].name}」(at most "${most}")，不足以执行「${ACCESS[params.access].name}」。请前往灵栖「设置 → Agent 接入」调整权限，不会绕过你的权限设置。`, 'ACCESS_LIMIT')
     }
     let result
     try { result = await call(action, challenge ? { ...params, person: true, challenge } : params, signal) } finally {

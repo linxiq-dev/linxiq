@@ -26,17 +26,20 @@ fn shown(agent: &Value) -> bool {
         || agent["skills"].as_array().is_some_and(|skills| skills.iter().any(|skill| skill["state"] != "missing"))
 }
 
-fn dispatch_status(programs: &Value, agent: &Value) -> &'static str {
+fn dispatch_status(programs: &Value, agent: &Value) -> String {
     let Some(rows) = programs.as_array() else {
-        return "还未读到程序状态。请在登录联网后刷新。";
+        return "还未读到程序状态。请在登录联网后刷新。".into();
     };
     let program = rows.iter().find(|item| item["id"].is_string() && item["id"] == agent["id"]);
+    if let Some(reason) = program.and_then(|item| item["reason"].as_str()).filter(|text| !text.is_empty()) {
+        return reason.to_owned();
+    }
     match program {
-        Some(item) if item["full"] == true && item["folder"] == true => "可按需启动 · 支持只读、限工作区或完全访问",
-        Some(item) if item["full"] == true => "可按需启动 · 支持只读或完全访问",
-        Some(item) if item["folder"] == true => "可按需启动 · 支持只读或限工作区",
-        Some(_) => "可按需启动 · 当前仅支持只读",
-        None => "只能调用灵栖工具。要自动接活，请安装支持启动的程序。",
+        Some(item) if item["full"] == true && item["folder"] == true => "可按需启动 · 支持只读、限工作区或完全访问".into(),
+        Some(item) if item["full"] == true => "可按需启动 · 支持只读或完全访问".into(),
+        Some(item) if item["folder"] == true => "可按需启动 · 支持只读或限工作区".into(),
+        Some(_) => "可按需启动 · 当前仅支持只读".into(),
+        None => "只能调用灵栖工具。要自动接活，请安装支持启动的程序。".into(),
     }
 }
 
@@ -197,16 +200,27 @@ impl Agents {
                     line(ui, 40.0, |ui| {
                         panel::tile(ui, Icon::Agent, ready);
                         ui.label(RichText::new(agent["name"].as_str().unwrap_or("")).color(colors.ink).strong());
+                        let plugin_backed = agent["plugin"] == true;
                         match how {
-                            "ready" => panel::chip(ui, "已接入", Tone::Success),
-                            "partial" => panel::chip(ui, if lacks("mcp") { "还差 MCP" } else { "还差技能" }, Tone::Warning),
+                            "ready" => panel::chip(ui, if plugin_backed { "插件已就绪" } else { "已接入" }, Tone::Success),
+                            "disabled" => panel::chip(ui, "插件已停用", Tone::Neutral),
+                            "partial" => panel::chip(ui, if plugin_backed {
+                                match agent["pluginState"].as_str() {
+                                    Some("account_unconfigured") | Some("account_needs_login") => "待配置账号",
+                                    Some("upgrade_required") => "插件需升级",
+                                    Some("integrity_failed") | Some("untrusted") | Some("invalid_policy") => "校验未通过",
+                                    _ => "待配置插件",
+                                }
+                            } else if lacks("mcp") { "还差 MCP" } else { "还差技能" }, Tone::Warning),
                             "stale" => panel::chip(ui, "需要更新", Tone::Warning),
                             "foreign" => panel::chip(ui, "里面有同名的别的东西", Tone::Warning),
                             "invalid" => panel::chip(ui, "它的设置读不出来", Tone::Warning),
                             _ => panel::chip(ui, "未接入", Tone::Neutral),
                         };
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ready {
+                            if plugin_backed {
+                                ui.weak("由插件中心管理");
+                            } else if ready {
                                 if panel::link_action(ui, "移除", ActionTone::Destructive, !busy).clicked() {
                                     send = Some(json!({ "type": "remove", "id": id }));
                                 }

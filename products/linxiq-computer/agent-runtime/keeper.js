@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync,
 import { homedir } from 'node:os'
 import { extname, isAbsolute, join } from 'node:path'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
-import { ACCESS, installedAgents, keepsToFolder } from './catalog.js'
+import { ACCESS, inspectAgents, installedAgents, keepsToFolder } from './catalog.js'
 import { connectAgent, failure } from './connection.js'
 import { createJournal } from './journal.js'
 import { ancestors } from './processes.js'
@@ -86,20 +86,45 @@ function imageBlocks(paths = []) {
  * @param {{ home: string, version?: string, environment(): Promise<Record<string, string>>, adapter(name: string): Promise<string>,
  *   agents?: (env: object) => object[], connect?: typeof connectAgent, log?(line: string): void, parkMs?: number, stopMs?: number, now?: () => number, platform?: string }} options
  */
-export function createKeeper({ home, version, environment, adapter, agents = env => installedAgents({ env }), connect = connectAgent, log = () => {}, parkMs = PARK_MS, stopMs, now = Date.now, platform = process.platform }) {
+export function createKeeper({ home, version, builtinKeys = {}, environment, adapter, agents, connect = connectAgent, log = () => {}, parkMs = PARK_MS, stopMs, now = Date.now, platform = process.platform }) {
   const root = join(home, 'agent-sessions')
   const sessions = new Map()   // id → AgentSession
   const requests = new Map()   // requestId → the promise of what it did: the same request again does nothing new
   const followers = new Set()  // asks(): woken when any session changes
+  let activePluginContext = {}
   let closing = false
   mkdirSync(root, { recursive: true, mode: 0o700 })
 
-  const known = async () => agents(await environment())
-  async function agentOf(id) {
-    const list = await known()
-    const agent = list.find(item => item.id === id)
-    if (!agent) throw failure(`${id} is not installed on this computer${list.length ? `; installed: ${list.map(item => item.id).join(', ')}` : ''}`, 'AGENT_NOT_INSTALLED')
-    return agent
+  function rememberPluginContext(pluginScope, keys) {
+    if (typeof pluginScope === 'string' && /^[0-9a-f]{64}$/.test(pluginScope)) {
+      activePluginContext = { ...activePluginContext, pluginScope }
+    }
+    if (keys && typeof keys === 'object' && !Array.isArray(keys)) {
+      activePluginContext = { ...activePluginContext, builtinKeys: { ...(activePluginContext.builtinKeys ?? {}), ...keys } }
+    }
+  }
+
+  async function inspect(context = {}) {
+    const mergedScope = context.pluginScope ?? activePluginContext.pluginScope
+    const mergedKeys = { ...builtinKeys, ...(activePluginContext.builtinKeys ?? {}), ...(context.builtinKeys ?? {}) }
+    const env = await environment()
+    if (typeof agents === 'function') {
+      const list = await agents(env, { linxiqHome: home, pluginScope: mergedScope, builtinKeys: mergedKeys, cwd: context.cwd })
+      return { installed: Array.isArray(list) ? list : [], diagnostics: [] }
+    }
+    return inspectAgents({ env, linxiqHome: home, platform, pluginScope: mergedScope, builtinKeys: mergedKeys, cwd: context.cwd })
+  }
+  const known = async context => (await inspect(context)).installed
+  async function agentOf(id, context = {}) {
+    const { installed, diagnostics } = await inspect(context)
+    const agent = installed.find(item => item.id === id)
+    if (agent) {
+      if (agent.ready === false) throw failure(agent.reason || `${agent.name} 尚未配置完成，请前往插件中心检查。`, agent.code || 'AGENT_NOT_READY')
+      return agent
+    }
+    const diag = diagnostics.find(item => item.id === id)
+    if (diag?.reason) throw failure(diag.reason, diag.code || 'AGENT_NOT_INSTALLED')
+    throw failure(`${id} is not installed on this computer${installed.length ? `; installed: ${installed.map(item => item.id).join(', ')}` : ''}`, 'AGENT_NOT_INSTALLED')
   }
 
   /** What holds an Agent in its folder here; one without it is not started at that level. */
@@ -119,8 +144,9 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       save: value => { writeFileAtomic(join(folder, 'session.json'), JSON.stringify(value, null, 2) + '\n'); for (const wake of [...followers]) wake() },
       async launch() {
         // Where it is now: it may have been updated or moved since the session began.
-        const current = await agentOf(record.agent)
+        const current = await agentOf(record.agent, { cwd: record.cwd })
         let env = await environment(), nodeArgs = []
+        if (current.extraEnv) env = { ...env, ...current.extraEnv }
         if (record.access === 'folder') ({ env = env, nodeArgs = nodeArgs } = await sandboxed(current).ready({ command: current.command, env, cwd: record.cwd, home, temp: join(folder, 'tmp') }) ?? {})
         if (!current.adapter) return { command: current.command, args: current.args, env }
         return { command: process.execPath, args: [...nodeArgs, await adapter(current.adapter)], env: { ...env, [current.commandEnv]: current.command } }
@@ -183,8 +209,19 @@ export function createKeeper({ home, version, environment, adapter, agents = env
      */
     async depth({ caller }) { const { depth = 0, ref, work } = (await commanderOf(caller))?.record ?? {}; return { depth, ...(ref ? { ref } : {}), ...(work ? { work } : {}) } },
 
-    async agents() {
-      return { agents: (await known()).map(agent => ({ id: agent.id, name: agent.name, ...(keepsToFolder(agent, platform) ? { folder: true } : {}) })), access: Object.entries(ACCESS).map(([id, { name }]) => ({ id, name })) }
+    async agents({ pluginScope, builtinKeys: keys } = {}) {
+      rememberPluginContext(pluginScope, keys)
+      const { installed, diagnostics } = await inspect({ pluginScope, builtinKeys: keys })
+      return {
+        agents: installed.filter(agent => agent.ready !== false).map(agent => ({
+          id: agent.id, name: agent.name,
+          ...(keepsToFolder(agent, platform) ? { folder: true } : {}),
+          ...(agent.source ? { source: agent.source } : {}),
+          ...(agent.pluginVersion ? { pluginVersion: agent.pluginVersion } : {}),
+        })),
+        ...(diagnostics.length ? { diagnostics } : {}),
+        access: Object.entries(ACCESS).map(([id, { name }]) => ({ id, name })),
+      }
     },
 
     /**
@@ -192,14 +229,15 @@ export function createKeeper({ home, version, environment, adapter, agents = env
      * `request`: only those that took one whose number begins so. With `history` an Agent's own earlier conversations (to
      * take up with start { resume }).
      */
-    async sessions({ agent, request, history, cwd }) {
+    async sessions({ agent, request, history, cwd, pluginScope, builtinKeys: keys }) {
+      rememberPluginContext(pluginScope, keys)
       if (!history) {
         const all = [...sessions.values()].map(session => session.info()).filter(info => (!agent || info.agent === agent) && (!request || info.requests?.some(one => one.id.startsWith(request))))
         return { sessions: all.map(info => info.last?.reply?.length > MAX_LISTED ? { ...info, last: { ...info.last, reply: info.last.reply.slice(-MAX_LISTED) } } : info).sort((a, b) => b.updatedAt - a.updatedAt) }
       }
-      const entry = await agentOf(agent)
+      const entry = await agentOf(agent, { pluginScope, builtinKeys: keys, cwd })
       if (cwd !== undefined) cwd = folderHere(cwd)
-      const env = await environment()
+      const env = { ...(await environment()), ...(entry.extraEnv ?? {}) }
       const link = await connect({ cwd: cwd ?? home, version, onRequest: () => { throw failure('Not now') },
         ...(entry.adapter ? { command: process.execPath, args: [await adapter(entry.adapter)], env: { ...env, [entry.commandEnv]: entry.command } } : { command: entry.command, args: entry.args, env }) })
       try {
@@ -209,8 +247,9 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       } finally { void link.stop() }
     },
 
-    async start({ agent: id, cwd, task, title, companyGrant, diskAccess, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps, work, requestId }) {
-      const agent = await agentOf(id)
+    async start({ agent: id, cwd, task, title, companyGrant, diskAccess, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps, work, requestId, pluginScope, builtinKeys: keys }) {
+      rememberPluginContext(pluginScope, keys)
+      const agent = await agentOf(id, { pluginScope, builtinKeys: keys, cwd })
       if (!ACCESS[access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
       if (access === 'folder') sandboxed(agent)
       const limits = checkedLimits({ maxMs, maxSteps })

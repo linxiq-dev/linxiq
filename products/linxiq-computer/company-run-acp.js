@@ -151,8 +151,24 @@ export function createAcpRunExecutor({ runtime, deviceId, prepareWorkspace, open
     return stops.get(spec.fence)
   }
 
+  async function explainUnsupported(scope, signal) {
+    try {
+      const { agents = [], diagnostics = [], limit = 'edit' } = await call({ action: 'agents' }, signal)
+      if (!accessWithin(scope.access, limit)) {
+        return `当前电脑的 Agent 权限上限为「${limit}」，不足以执行「${scope.access}」任务，请在「设置 → Agent 接入」调整权限（不会自动绕过权限设置）`
+      }
+      const diag = Array.isArray(diagnostics) ? diagnostics.find(item => item?.id === scope.agent) : undefined
+      if (diag?.reason) return diag.reason
+      if (!agents.some(item => item?.id === scope.agent)) {
+        return `当前电脑未发现可用的 ${scope.agent} 程序`
+      }
+    } catch { /* fall through to generic message */ }
+    return '当前 Agent 或工作区不符合本轮派活权限'
+  }
+
   async function start(spec, order, signal) {
-    if (signal?.aborted || cancelled.has(spec.fence) || !await prove(spec, signal)) throw failure('当前 Agent 或工作区不符合本轮派活权限')
+    if (signal?.aborted || cancelled.has(spec.fence)) throw failure('当前 Agent 或工作区不符合本轮派活权限')
+    if (!await prove(spec, signal)) throw failure(await explainUnsupported(spec.scope, signal))
     if (active.has(spec.fence) || starting.has(spec.fence)) throw failure('这一轮已经在执行')
     const cancel = new AbortController(), combined = AbortSignal.any([signal ?? new AbortController().signal, cancel.signal])
     let settle

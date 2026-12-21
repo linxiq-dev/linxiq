@@ -457,7 +457,7 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
     if (pinLegacy && state.legacyPublisher === undefined) {
       writeFileAtomic(stateFile(id), JSON.stringify({ ...state, legacyPublisher }))
     }
-    return { manifest, entry: join(root, manifest.entry), publisher, usesLegacyPaths: legacyPublisher === publisher }
+    return { manifest, root, entry: join(root, manifest.entry), publisher, usesLegacyPaths: legacyPublisher === publisher }
   }
 
   function resolvePlugin(id, { pinLegacy = false } = {}) {

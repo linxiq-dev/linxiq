@@ -69,6 +69,7 @@ import * as remoteCrypto from '@local/remote-crypto'
 import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, assistGuestsAre, grantedTool, peerGrant } from './peer-grant.js'
 import { createConnectors } from './connectors.js'
 import { pluginBridge, userPluginSession } from './plugins/bridge.js'
+import { createDistribution } from './plugins/catalog.js'
 import { createPluginAccessSync } from './plugin-access-sync.js'
 import { pluginPeers } from './plugins/peers.js'
 import { createResidents, privateFolder } from './plugins/residents.js'
@@ -1388,8 +1389,17 @@ async function start() {
   // The Agents linxiq runs on this computer for another Agent, a script or a workbench (agent-runtime/): kept by a process
   // of their own, as the person (a service install starts it in their session, with their sign-ins; it ends with linxiq there).
   const keeperFile = join(dirname(process.argv[1]), 'linxiq-agent-keeper.mjs')
+  const pluginBuiltinKeys = createDistribution().builtinKeys
   const allowedAgents = createAllowedAgents({ home, audit: entry => control.audit(entry) })
   const agentRuntime = !existsSync(keeperFile) ? null : createAgentRuntime({ version: VERSION, keeperFile, allowed: allowedAgents, each: () => devicePolicy.value('command.each') === 'confirm', trusting: () => settings.connectors?.computer?.exec === true,
+    pluginContext: () => {
+      const account = settings.account ?? runtime?.hostStatus().account
+      if (!settings.server || !account || !hostId || !runtime || runtime.hostStatus().accountRequired) return undefined
+      return {
+        pluginScope: createHash('sha256').update(JSON.stringify([settings.server, account, hostId])).digest('hex'),
+        builtinKeys: pluginBuiltinKeys,
+      }
+    },
     home: !SERVICE ? baseHome : () => {
       const person = desktopSession()?.localAppData
       if (!person) throw Object.assign(new Error('现在没有人登录这台 Windows，不能启动 Agent'), { code: 'NO_PERSON' })
@@ -1946,10 +1956,10 @@ async function start() {
     const session = migrationSession()
     const status = runtime?.hostStatus()
     if (!agentRuntime || !(settings.account ?? status?.account) || status?.guest || status?.accountRequired || !session.current()) return undefined
-    const { agents, limit } = await companyAgent({ action: 'agents' }, AbortSignal.timeout(5000))
+    const { agents, diagnostics, limit } = await companyAgent({ action: 'agents' }, AbortSignal.timeout(5000))
     const root = await companyFolders.root().catch(() => undefined)
     if (!session.current() || runtime.hostStatus().account !== status?.account) return undefined
-    return { agents, root, limit }
+    return { agents, ...(Array.isArray(diagnostics) && diagnostics.length ? { diagnostics } : {}), root, limit }
   }
   const executionPrograms = async () => {
     const [{ agents, limit, root } = { agents: [] }, installed] = await Promise.all([
@@ -1959,7 +1969,7 @@ async function start() {
     return agents.filter(a => /^[a-z0-9-]{1,60}$/.test(a.id)).slice(0, 64).map(a => ({
       id: a.id, name: (a.name || a.id).slice(0, 120), full: limit === 'full' && a.full === true,
       folder: ['folder', 'edit', 'full'].includes(limit) && a.folder === true,
-      connected: connected.has(a.id), ...(root && { root }),
+      connected: connected.has(a.id) || a.source === 'plugin' || a.id === 'muse', ...(root && { root }),
     }))
   }
   async function companyRuns() {
@@ -2286,7 +2296,7 @@ async function start() {
       try { control.check({deviceId:id}); return agentScopes.allows(id,'plugins') } catch { return false }
     },
     freshAllows: id => agentScopes.freshVerdict(id,'plugins'),
-    onToolsChanged: () => announceTools('plugins'),
+    onToolsChanged: () => { announceTools('plugins'); runChannelState?.channel?.refreshPrograms() },
     onSubscriptionsEnded: items => {
       for (const { peer, connectionId, connector, uri } of items) {
         const sender = peerSenders.get(connectionId)
@@ -2308,7 +2318,12 @@ async function start() {
       } catch (error) { record('refused'); throw error }
     },
   })
-  control.plugins = request => plugins.owner(request)
+  const pluginMutates = new Set(['install', 'installCatalog', 'enable', 'disable', 'uninstall', 'remove', 'rollback', 'configure', 'settingsSet'])
+  control.plugins = async request => {
+    const result = await plugins.owner(request)
+    if (pluginMutates.has(request?.action)) runChannelState?.channel?.refreshPrograms()
+    return result
+  }
   const selectAgentRoot = async () => {
       const valid = () => {
         const screen = connectors.screens?.status('local', 'desktop')
@@ -2344,7 +2359,11 @@ async function start() {
   setInterval(() => void syncPluginAccess(), 15_000).unref()
   setTimeout(() => { void syncPluginAccess(); void watchPluginAccess() }, 1200).unref()
   const pluginsPage = createPluginsPage({
-    invoke: (action, params) => plugins.owner({ action, params }),
+    invoke: async (action, params) => {
+      const result = await plugins.owner({ action, params })
+      if (pluginMutates.has(action)) runChannelState?.channel?.refreshPrograms()
+      return result
+    },
     scope: () => {
       const status = runtime?.hostStatus()
       if (!runtime || !settings.server || status?.accountRequired || !(settings.account ?? status?.account)) {
@@ -2353,7 +2372,7 @@ async function start() {
       return JSON.stringify([settings.server, settings.account ?? status.account, hostId])
     },
   })
-  control.pluginsChanged = () => plugins.pulse().catch(() => {})
+  control.pluginsChanged = () => { runChannelState?.channel?.refreshPrograms(); return plugins.pulse().catch(() => {}) }
   void agentRuntime?.resume()
   // The account's notices on this screen (notices.js): a new device signed in, a step waiting for the person.
   const notices = createNotices({ onHosted: count => companies.hosted(count), server: () => runtime && settings.server && !runtime.hostStatus().accountRequired ? remoteServer() : undefined,

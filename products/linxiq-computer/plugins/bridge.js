@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { createPluginHost, UNKNOWN_END } from './host.js'
 import { pluginOwnerError, pluginOwnerHint } from './hints.js'
 import { createDistribution } from './catalog.js'
+import { resolveAccountFolder } from './paths.js'
 import { digest } from './policy.js'
 
 const forbidden = () => Object.assign(Error('当前身份没有有效的插件授权'), {code:'PERMISSION_DENIED'})
@@ -20,6 +21,8 @@ const COMPANY_EVENT = 'linxiq/company-event'
  * The folder of one account's plugins. Earlier versions named it by the whole hash, so long that on some Windows
  * computers nothing could be installed in it: such a folder without a plugin goes on under the short name.
  */
+export { resolveAccountFolder }
+
 function accountFolder(home, scope) {
   const short = join(home, 'plugins', scope.slice(0, 20)), long = join(home, 'plugins', scope)
   if (existsSync(short) || !existsSync(long)) return short

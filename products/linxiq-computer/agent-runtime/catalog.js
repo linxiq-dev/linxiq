@@ -16,6 +16,7 @@ import { accessSync, constants, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { codexFolder, codexGiveBack, FOLDER_MODE } from './codex-folder.js'
+import { PLUGIN_ACP_SPECS, resolvePluginAgent } from './plugin-agents.js'
 
 export const AGENTS = [
   { id: 'claude-code', name: 'Claude Code', command: 'claude', adapter: 'claude-agent-acp', commandEnv: 'CLAUDE_CODE_EXECUTABLE',
@@ -87,12 +88,64 @@ export function findCommand(command, { env = process.env, platform = process.pla
   return apps?.[platform] ? inApp(apps[platform], { env, platform }) : undefined
 }
 
+/**
+ * Inspect all Agents here: both launchable (`installed`) and plugin-backed diagnostics (`diagnostics`),
+ * preserving standalone PATH installations alongside verified enabled plugin entrypoints.
+ */
+export function inspectAgents(options = {}) {
+  const installed = []
+  const diagnostics = []
+  for (const agent of options.agents ?? AGENTS) {
+    const standalone = findCommand(agent.command, { ...options, apps: agent.apps })
+    if (Object.hasOwn(PLUGIN_ACP_SPECS, agent.id)) {
+      const resolved = resolvePluginAgent(agent, {
+        home: options.linxiqHome,
+        pluginScope: options.pluginScope,
+        builtinKeys: options.builtinKeys,
+        env: options.env,
+        platform: options.platform,
+        userHome: options.home || options.env?.USERPROFILE || options.env?.HOME || homedir(),
+        execPath: options.execPath,
+        standaloneCommand: standalone,
+        cwd: options.cwd,
+      })
+      if (resolved) {
+        diagnostics.push({
+          id: agent.id,
+          name: agent.name,
+          available: resolved.available,
+          ready: resolved.available && resolved.ready !== false,
+          source: resolved.source,
+          pluginState: resolved.pluginState,
+          ...(resolved.pluginVersion ? { pluginVersion: resolved.pluginVersion } : {}),
+          ...(resolved.code ? { code: resolved.code } : {}),
+          ...(resolved.reason ? { reason: resolved.reason } : {}),
+        })
+        if (resolved.available) {
+          installed.push({
+            ...agent,
+            command: resolved.command,
+            args: resolved.args ?? agent.args ?? [],
+            ...(resolved.extraEnv ? { extraEnv: resolved.extraEnv } : {}),
+            source: resolved.source,
+            pluginState: resolved.pluginState,
+            ...(resolved.pluginVersion ? { pluginVersion: resolved.pluginVersion } : {}),
+            ready: resolved.ready !== false,
+            ...(resolved.code ? { code: resolved.code } : {}),
+            ...(resolved.reason ? { reason: resolved.reason } : {}),
+          })
+        }
+        continue
+      }
+    }
+    if (standalone) installed.push({ ...agent, command: standalone, source: 'standalone', ready: true })
+  }
+  return { installed, diagnostics }
+}
+
 /** The Agents installed here: [{ id, name, command }]. */
 export function installedAgents(options = {}) {
-  return (options.agents ?? AGENTS).flatMap(agent => {
-    const command = findCommand(agent.command, { ...options, apps: agent.apps })
-    return command ? [{ ...agent, command }] : []
-  })
+  return inspectAgents(options).installed
 }
 
 const versionOf = text => /(\d+)\.(\d+)\.(\d+)/.exec(text ?? '')?.slice(1).map(Number)

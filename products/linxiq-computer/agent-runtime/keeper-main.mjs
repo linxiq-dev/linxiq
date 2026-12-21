@@ -10,6 +10,7 @@
 import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createAdapters } from './adapters.js'
+import { createDistribution } from '../plugins/catalog.js'
 import { createEnvironment } from './environment.js'
 import { createKeeper } from './keeper.js'
 import { isServed, keeperPath, servePipe } from './pipe.js'
@@ -25,7 +26,8 @@ const path = keeperPath(home)
 if (await isServed(path)) process.exit(0)
 
 const adapters = createAdapters({ bundled: join(dirname(process.argv[1]), 'adapters'), home })
-const keeper = createKeeper({ home, version: VERSION, environment: createEnvironment(), adapter: adapters.path, log: line => console.error(line) })
+const builtinKeys = createDistribution().builtinKeys
+const keeper = createKeeper({ home, version: VERSION, builtinKeys, environment: createEnvironment(), adapter: adapters.path, log: line => console.error(line) })
 let last = Date.now(), open = 0
 
 const server = await servePipe(path, async (method, params, signal) => {

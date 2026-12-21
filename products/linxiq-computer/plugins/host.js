@@ -17,7 +17,8 @@ import { mkdirSync, readFileSync, existsSync, appendFileSync, statSync, lstatSyn
 import { join, isAbsolute } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { createPluginStore, createPluginRunner, shortFolder } from './runner.js'
+import { createPluginStore, createPluginRunner } from './runner.js'
+import { pluginStorage } from './paths.js'
 import { createDestinations } from './destinations.js'
 import { exactAgentSource, isCompany, isWake, sourceKey, validWake } from './event-router.js'
 import { pluginOwnerError, pluginOwnerHint, pluginResourceDiagnostics } from './hints.js'
@@ -55,46 +56,7 @@ const fault = code => Object.assign(new Error(agentMessages[code]), { code })
 const refusal = code => ({ isError: true, content: [{ type: 'text', text: agentMessages[code] }] })
 const unfinished = '插件未完成操作。请检查目标和权限；写操作不确定有没有做成时，先核对再决定要不要重做。'
 
-function pluginStorage(directory, key, { publisher, usesLegacyPaths }, explicitConfig) {
-  if (typeof publisher !== 'string' || !/^[0-9a-f]{64}$/.test(publisher) || typeof usesLegacyPaths !== 'boolean') {
-    throw pluginOwnerError('PLUGIN_INTEGRITY')
-  }
-  if (usesLegacyPaths) return { home: join(directory, 'data', key), configFile: explicitConfig ?? join(directory, 'config', key + '.json') }
-
-  const shortPub = publisher.slice(0, 20)
-  const legacyProfile = join(directory, 'publishers', publisher, key)
-  const shortProfile = join(directory, 'publishers', shortPub, key)
-  const useLegacyPub = existsSync(legacyProfile) && !existsSync(shortProfile)
-  const pubSegment = useLegacyPub ? publisher : shortPub
-
-  let profile = directory
-  if (process.platform === 'win32' && !useLegacyPub && join(directory, 'publishers', pubSegment, key, 'data').length > 220) {
-    const shortBase = shortFolder('dat', directory, publisher, key)
-    if (shortBase.length + 20 < join(directory, 'publishers', pubSegment, key).length) {
-      mkdirSync(shortBase, { recursive: true, mode: 0o700 })
-      if (!lstatSync(shortBase).isDirectory()) throw pluginOwnerError('PLUGIN_INTEGRITY')
-      profile = shortBase
-    }
-  }
-  if (profile === directory) {
-    for (const part of ['publishers', pubSegment, key]) {
-      profile = join(profile, part)
-      try { mkdirSync(profile, { mode: 0o700 }) } catch (error) { if (error.code !== 'EEXIST') throw error }
-      if (!lstatSync(profile).isDirectory()) throw pluginOwnerError('PLUGIN_INTEGRITY')
-    }
-  }
-  const home = join(profile, 'data'), configFile = explicitConfig ?? join(profile, 'config.json')
-  try {
-    if (!lstatSync(home).isDirectory()) throw pluginOwnerError('PLUGIN_INTEGRITY')
-  } catch (error) { if (error.code !== 'ENOENT') throw error }
-  if (!explicitConfig) {
-    try {
-      const config = lstatSync(configFile)
-      if (!config.isFile() || config.nlink !== 1) throw pluginOwnerError('PLUGIN_INTEGRITY')
-    } catch (error) { if (error.code !== 'ENOENT') throw error }
-  }
-  return { home, configFile }
-}
+export { pluginStorage }
 
 const isV2 = manifest => manifest?.manifestVersion === 2
 const hasResources = manifest => isV2(manifest) && manifest.resources === true

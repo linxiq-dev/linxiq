@@ -130,7 +130,8 @@ await build({
 // next to it what Codex needs to speak ACP (codex-acp, Apache-2.0; it drives the Codex installed on the computer).
 await build({
   absWorkingDir: root, entryPoints: [join(here, 'agent-runtime/keeper-main.mjs')], outfile: join(beside, 'linxiq-agent-keeper.mjs'),
-  bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof', logLevel: 'warning', define: { __LINXIQ_VERSION__: JSON.stringify(version) },
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof', logLevel: 'warning',
+  define: { __LINXIQ_VERSION__: JSON.stringify(version), __LINXIQ_PLUGIN_CATALOG__: JSON.stringify(pluginCatalog) },
   banner: { js: `// linxiq agent keeper (linxiq). Built file; source: products/linxiq-computer/agent-runtime/keeper-main.mjs.` },
 })
 // AI companies on this computer (company/): the program one company runs in, and the pages of their window.
