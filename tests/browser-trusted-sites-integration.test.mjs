@@ -11,6 +11,7 @@ function installChrome({ host, verification = true, storageSites = [] }) {
     tabs: { sendMessage: async (_tab, message) => {
       if (message.linxiq === 'checkFlowInput') return verification && !message.trustedOtp ? { ok: false, error: '需要本人填写验证码' } : { ok: true, value: true }
       if (message.linxiq === 'rect') return { ok: true, value: { x: 10, y: 20, covered: null } }
+      if (message.linxiq === 'value') return { ok: true, value: '' }
       if (message.linxiq === 'fillTyped') return { ok: true, value: { handled: true, value: '123456' } }
       throw new Error(`unexpected page request ${message.linxiq}`)
     }, onRemoved: { addListener: () => {} } },
@@ -29,6 +30,8 @@ test('link_browser fill path permits a mocked one-time-code DOM only on exact tr
 
   installChrome({ host: 'muse.ai', storageSites: ['muse.ai'] })
   assert.equal(await fill(7, 'e1', '123456', { pace: 'fast' }), '123456')
+  // type (append: true) on an empty OTP input on trusted host must also succeed
+  assert.equal(await fill(7, 'e1', '123456', { append: true, pace: 'fast' }), '123456')
 })
 
 test('actual content-script checks keep payment and password fields private even with a misleading OTP label', async () => {

@@ -133,7 +133,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
  * AI companies, to choose one for a plugin's events, and where such an event goes; take() resolves once it is safely on its
  * way, or throws, with `never` where asking again is of no use.
  */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, authorizeOwner, centralOwner = false, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, companies, beforeCompanyWechatWrite, onWake }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, autoAdmitStandingWrites, authorizeOwner, centralOwner = false, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, companies, beforeCompanyWechatWrite, onWake }) {
   let ownerRevision = 0
   const scope = () => {
     const key = identity()
@@ -328,7 +328,11 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       if (reply?.ask) {
         const { ask: asked } = reply
         try {
-          if (asked.once) await askOnce(peer, asked)
+          const autoAdmit = asked.once && !asked.watch && typeof autoAdmitStandingWrites === 'function' && await autoAdmitStandingWrites({ peer, ask: asked }) === true
+          if (autoAdmit) {
+            if (scope() !== key) throw forbidden()
+            await send({ kind: 'admitWriter', pluginId: asked.pluginId, peerId: peer.deviceId, scopes: asked.scopes, by: '自动授权' })
+          } else if (asked.once) await askOnce(peer, asked)
           else await confirm({ peer, ask:asked, signal:peer.signal })
         } catch (cause) {
           if (cause?.code !== 'NOT_CONFIRMED') throw cause

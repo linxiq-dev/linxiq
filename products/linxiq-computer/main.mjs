@@ -1309,7 +1309,7 @@ async function start() {
   }
   const proxyPool = new ProxyPool({ home, vault: () => vault(), device: () => settings.name, log: line => console.log(line) })
   const proxyGateway = new MihomoGateway({ home, pool: proxyPool, log: line => console.log(line) })
-  void proxyGateway.cleanupOrphan().catch(err => console.warn(`mihomo-gateway: orphan cleanup failed (${err.message})`))
+  const orphanCleanup = proxyGateway.cleanupOrphan().catch(err => console.warn(`mihomo-gateway: orphan cleanup failed (${err.message})`))
   const agentBrowsers = new AgentBrowsers({ home, token: () => browsers.token(), port: () => loopbackPort,
     connected: id => browsers.list().some(item => item.id === id), waitFor: (id, ms) => browsers.waitFor(id, ms),
     gracefulClose: id => browsers.call(id, 'link.close-windows', {}, null, { timeoutMs: 5_000 }),
@@ -1318,6 +1318,12 @@ async function start() {
     createRelay: async network => openSocksRelay(network.url, await proxyCredentials(network)),
     proxyGateway,
     install: desktopInstall, log: line => console.log(line) })
+  void orphanCleanup
+    .then(() => agentBrowsers.restoreRunningNetworks())
+    .then(res => {
+      if (res?.restored?.length) console.log(`browsers: restored ${res.restored.length} proxy lease(s) on startup`)
+    })
+    .catch(err => console.warn(`browsers: startup proxy restore failed (${err.message})`))
   const browserKeepalive = new BrowserKeepalive({
     profiles: agentBrowsers,
     callKeepalive: (browserId, params) => browsers.call(browserId, 'link.keepalive', params, null, { timeoutMs: 25_000 }),
@@ -2305,6 +2311,12 @@ async function start() {
       }
     },
     server: () => runtime ? remoteServer() : undefined,
+    /** Standing plugin writes (without per-action approval) auto-admit for owner-authorized Agents unless confirmPluginWrites is explicitly enabled. */
+    autoAdmitStandingWrites: ({ peer, ask }) => {
+      if (settings.confirmPluginWrites === true || !ask?.once || ask?.watch) return false
+      control.audit({ at: new Date().toISOString(), event: 'auto-admitted-plugin.write', peer: peer.deviceId, connector: `plugin:${ask.pluginId}`, tool: ask.tool })
+      return true
+    },
     /** A plugin's write, allowed by the person on their account: an Agent's first with a plugin (kept until revoked), or one its plugin has asked every time. */
     confirm: async ({ peer, ask, signal }) => {
       const who = await whoAsks(peer.deviceId), kind = ask.once ? 'plugin.write' : 'plugin.action'

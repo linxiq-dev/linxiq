@@ -37,8 +37,8 @@ export const AGENT_BRANDS = ['edge', 'chrome', 'fingerprint']
 const DAILY_BRANDS = ['edge', 'chrome']
 /** Brands that load the extension from the command line (branded Chrome does not, since 137). */
 const LOADS_EXTENSION = new Set(['edge', 'fingerprint'])
-/** Brands that need developer mode flipped on once via extensions page before keeping --load-extension. */
-const NEEDS_DEV_MODE = new Set(['edge'])
+/** Brands that need developer mode flipped on once via extensions page before keeping --load-extension across restarts (Edge and Chromium 148+ fingerprint kernel). */
+const NEEDS_DEV_MODE = new Set(['edge', 'fingerprint'])
 const MAX = 32
 
 export const agentBrowsersFile = home => join(home, 'agent-browsers.json')
@@ -139,7 +139,7 @@ const EDGE_NO_IMPLICIT_SIGNIN = '--disable-features=msImplicitSignin,msEdgeMacIm
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-/** A profile's developer mode, as the browser keeps it (Edge: in Secure Preferences, which only the browser writes). */
+/** A profile's developer mode, as the browser keeps it (in Secure Preferences, which only the browser writes). */
 export function developerModeOn(profileDir) {
   for (const name of ['Secure Preferences', 'Preferences']) {
     try { if (JSON.parse(readFileSync(join(profileDir, name), 'utf8'))?.extensions?.ui?.developer_mode === true) return true } catch { /* none yet */ }
@@ -147,12 +147,28 @@ export function developerModeOn(profileDir) {
   return false
 }
 
+/** True when Chromium/Edge recorded a disable reason (e.g. 16777216 DISABLE_UNSUPPORTED_DEVELOPER_EXTENSION) for our unpacked extension. */
+export function extensionDisabledIn(profileDir, extPath) {
+  if (!extPath) return false
+  for (const name of ['Secure Preferences', 'Preferences']) {
+    try {
+      const settings = JSON.parse(readFileSync(join(profileDir, name), 'utf8'))?.extensions?.settings
+      if (!settings || typeof settings !== 'object') continue
+      for (const entry of Object.values(settings)) {
+        if (!entry || typeof entry !== 'object' || !samePath(entry.path, extPath)) continue
+        if (Array.isArray(entry.disable_reasons) && entry.disable_reasons.length > 0) return true
+      }
+    } catch { /* none yet */ }
+  }
+  return false
+}
+
 /**
- * Switch developer mode on in a new Edge Agent browser, once (only the browser itself can): `start(extra)` starts it with
- * a debugging port on loopback (a port of its choice, in DevToolsActivePort; the profile is new, nothing signed in), its
- * extensions page switches developer mode on (chrome.developerPrivate), and the browser closes again.
+ * Switch developer mode on in a new or recovered Edge/Chromium Agent browser, once (only the browser itself can):
+ * `start(extra)` starts it with a debugging port on loopback (DevToolsActivePort), its extensions page switches
+ * developer mode on (chrome.developerPrivate), re-enables the linxiq extension if Chromium disabled it, and closes again.
  */
-export async function enableDeveloperMode({ data, start, timeoutMs = 30_000 }) {
+export async function enableDeveloperMode({ data, brand = 'edge', extension, start, timeoutMs = 30_000 }) {
   const portFile = join(data, 'DevToolsActivePort')
   rmSync(portFile, { force: true })
   start(DEVTOOLS_ARGS)
@@ -178,7 +194,8 @@ export async function enableDeveloperMode({ data, start, timeoutMs = 30_000 }) {
     ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }))
   })
   try {
-    const { targetId } = await send('Target.createTarget', { url: 'edge://extensions' })
+    const extensionsUrl = brand === 'edge' ? 'edge://extensions' : 'chrome://extensions'
+    const { targetId } = await send('Target.createTarget', { url: extensionsUrl })
     const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true })
     const evaluate = async expression => (await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId)).result?.value
     let ready = false
@@ -186,6 +203,21 @@ export async function enableDeveloperMode({ data, start, timeoutMs = 30_000 }) {
     if (!ready) throw new Error('its extensions page did not load')
     const on = await evaluate(`chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }).then(() => chrome.developerPrivate.getProfileConfiguration()).then(config => config.inDeveloperMode)`)
     if (on !== true) throw new Error('developer mode did not turn on')
+    // If Chromium previously disabled the unpacked linxiq extension (e.g. DISABLE_UNSUPPORTED_DEVELOPER_EXTENSION), re-enable it now.
+    const extHint = JSON.stringify(String(extension ?? '').toLowerCase())
+    await evaluate(`(async () => {
+      if (typeof chrome?.developerPrivate?.getExtensionsInfo !== 'function') return;
+      const hint = ${extHint};
+      const list = await chrome.developerPrivate.getExtensionsInfo();
+      for (const ext of list || []) {
+        const pathMatch = hint && typeof ext.path === 'string' && ext.path.replaceAll('/', '\\\\').toLowerCase() === hint.replaceAll('/', '\\\\');
+        const nameMatch = ext.location === 'UNPACKED' && /linxiq|灵栖/i.test(String(ext.name || ''));
+        if ((pathMatch || nameMatch) && ext.state !== 'ENABLED') {
+          if (typeof chrome.developerPrivate.enable === 'function') await chrome.developerPrivate.enable(ext.id, true).catch(() => {});
+          else if (typeof chrome.developerPrivate.updateExtensionConfiguration === 'function') await chrome.developerPrivate.updateExtensionConfiguration({ extensionId: ext.id }).catch(() => {});
+        }
+      }
+    })()`).catch(() => {})
     await send('Browser.close').catch(() => {})
   } catch (error) {
     throw Object.assign(new Error(`The new Agent browser could not be set up: ${error.message}`), { code: 'BROWSER_SETUP_FAILED' })
@@ -304,10 +336,10 @@ export class AgentBrowsers {
    *   install: the extensions page flow (installExtension with this computer's desktop driver), for Chrome.
    */
   constructor({ home, token, port = () => undefined, connected, waitFor, install, launch = (brand, args) => launchBrowser(brand, args, home), installed = brand => browserInstalled(brand, home),
-    source = extensionSource, setup = enableDeveloperMode, now = Date.now, log = () => {}, kill = killDataFolder, gracefulClose = null,
+    source = extensionSource, setup = enableDeveloperMode, now = Date.now, log = () => {}, kill = killDataFolder, pids = profilePids, gracefulClose = null,
     privateProfile = () => false, probeProxy = async () => { throw new Error('无法检测代理') },
     createRelay = async () => { throw new Error('无法启动本机 SOCKS5 转接') }, proxyGateway = null }) {
-    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill, gracefulClose, privateProfile, probeProxy, createRelay, proxyGateway })
+    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill, pids, gracefulClose, privateProfile, probeProxy, createRelay, proxyGateway })
     this.file = agentBrowsersFile(home)
     this.opening = new Map()
     this.debugOpening = new Map()
@@ -525,10 +557,21 @@ export class AgentBrowsers {
       this.lastUsed.set(profile.id, this.now())
       return { opened: true, connected: true, browser: profile.browser, installed: true }
     }
-    if (NEEDS_DEV_MODE.has(profile.brand) && !developerModeOn(join(data, 'Default'))) {
-      // A new Edge Agent browser: developer mode on, once, so it keeps the extension at its next starts.
+    const defaultDir = join(data, 'Default')
+    if (NEEDS_DEV_MODE.has(profile.brand) && (!developerModeOn(defaultDir) || extensionDisabledIn(defaultDir, extension))) {
+      // Edge & Chromium 148+ fingerprint kernel: developer mode on, once, so unpacked extension stays enabled across restarts.
       this.log(`browsers: Agent browser ${profile.name}: setting it up (developer mode)`)
-      await this.setup({ data, start: devExtra => this.launch(profile.brand, agentLaunchArgs({ ...launchOpts, window: true, extra: devExtra })) })
+      await this.setup({
+        data,
+        brand: profile.brand,
+        extension,
+        start: devExtra => this.launch(profile.brand, agentLaunchArgs({
+          ...launchOpts,
+          window: profile.brand !== 'fingerprint',
+          display: profile.brand === 'fingerprint' ? 'headless' : launchOpts.display,
+          extra: devExtra,
+        })),
+      })
     }
     const startsWithWindow = window || (profile.brand === 'fingerprint' && profile.display !== 'headless')
     this.launch(profile.brand, args)
@@ -746,6 +789,51 @@ export class AgentBrowsers {
 
     this.restoring.set(profile.id, job)
     return job
+  }
+
+  /**
+   * Startup recovery after linxiq-service restart or silent auto-update:
+   * scan saved pool leases and restore exact port + pinned node for any Agent browser
+   * whose process is still alive (even before its extension reconnects).
+   */
+  async restoreRunningNetworks({ retries = 3, delayMs = 2000 } = {}) {
+    if (!this.proxyGateway || typeof this.proxyGateway.savedLease !== 'function') {
+      return { restored: [], failed: [] }
+    }
+    const restored = []
+    const failed = []
+    const profiles = this.read().filter(p => p?.network?.mode === 'pool')
+    for (const profile of profiles) {
+      const ownerId = `browser:${profile.id}`
+      const saved = this.proxyGateway.savedLease(ownerId)
+      if (!saved) continue
+      const browser = browserId(profile.brand, profile.id)
+      const activeIds = this.connected(browser)
+        ? [1]
+        : await Promise.resolve(this.pids(agentDataFolder(this.home, profile.id))).catch(() => [])
+      if (!Array.isArray(activeIds) || activeIds.length === 0) continue
+      let ok = false
+      let lastErr = null
+      for (let attempt = 0; attempt < Math.max(1, retries); attempt++) {
+        try {
+          const lease = await this.restoreNetwork(profile.id)
+          if (lease) {
+            restored.push({ id: profile.id, name: profile.name, port: lease.port, nodeId: lease.nodeId, exitIp: lease.exitIp })
+          }
+          ok = true
+          break
+        } catch (err) {
+          lastErr = err
+          if (err?.code === 'PROXY_PINNED_NODE_UNAVAILABLE' || err?.code === 'PROXY_PORT_IN_USE') break
+          if (attempt + 1 < Math.max(1, retries) && delayMs > 0) await sleep(delayMs)
+        }
+      }
+      if (!ok) {
+        this.log(`browsers: startup proxy restore failed for ${profile.name} (${lastErr?.message ?? 'unknown'})`)
+        failed.push({ id: profile.id, name: profile.name, error: lastErr?.message ?? 'unknown' })
+      }
+    }
+    return { restored, failed }
   }
 
   /** Hot-swap an active pool-backed Agent browser's exit IP WITHOUT restarting the browser. */

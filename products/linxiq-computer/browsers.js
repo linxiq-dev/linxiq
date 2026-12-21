@@ -46,6 +46,22 @@ export class BrowserError extends Error {
   constructor(code, message) { super(message); this.code = code }
 }
 
+const MAX_TRUSTED_SITES = 256
+function normalizeTrustedHost(value) {
+  const raw = String(value ?? '').trim().toLowerCase()
+  if (!raw || raw.includes('*') || (raw.includes(':') && !/^https?:\/\//i.test(raw)) || (raw.includes('/') && !/^https?:\/\//i.test(raw))) return ''
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`)
+    if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash || parsed.port) return ''
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '')
+    return host && !host.includes('..') && /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(host) ? host : ''
+  } catch { return '' }
+}
+function sanitizeTrustedSites(value) {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.map(normalizeTrustedHost).filter(Boolean))].sort().slice(0, MAX_TRUSTED_SITES)
+}
+
 export class BrowserHub {
   /**
    * @param {{ file: string, log?: (line: string) => void, onChange?: () => void, onEvent?: (id: string, event: object) => void, onConnect?: (entry: object) => void, computer?: () => object | null }} options
@@ -69,17 +85,59 @@ export class BrowserHub {
     this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE })
   }
 
+  /** Read persisted browsers.json config safely. */
+  readStore() {
+    try {
+      const parsed = JSON.parse(readFileSync(this.file, 'utf8'))
+      return parsed && typeof parsed === 'object' ? parsed : {}
+    } catch { return {} }
+  }
+
+  writeStore(data) {
+    mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
+    writeFileAtomic(this.file, JSON.stringify(data, null, 2) + '\n', 0o600)
+  }
+
   /** The secret linxiq writes into the extension folders it installs (created once, kept in `file`). */
   token() {
     if (this.secret) return this.secret
-    let saved = {}
-    try { saved = JSON.parse(readFileSync(this.file, 'utf8')) } catch {}
+    let saved = this.readStore()
     if (typeof saved.token !== 'string' || saved.token.length < 32) {
       saved = { ...saved, version: 1, token: randomBytes(32).toString('base64url') }
-      mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
-      writeFileAtomic(this.file, JSON.stringify(saved, null, 2) + '\n', 0o600)
+      this.writeStore(saved)
     }
     return (this.secret = saved.token)
+  }
+
+  /** Computer-wide trusted OTP hosts synced across all browsers on this host (including new Agent browsers). */
+  trustedSites() {
+    return sanitizeTrustedSites(this.readStore().trustedSites)
+  }
+
+  /** Whether Agent-dedicated browsers automatically allow filling verified 4-8 digit OTP inputs on HTTPS pages (default true; passwords/cards remain blocked). */
+  agentBrowserAutoOtp() {
+    return this.readStore().agentBrowserAutoOtp !== false
+  }
+
+  setTrustedSites(sites) {
+    const next = sanitizeTrustedSites(sites)
+    const saved = { ...this.readStore(), version: 1, token: this.token(), trustedSites: next }
+    this.writeStore(saved)
+    this.broadcastTrustedPolicy()
+    return next
+  }
+
+  setAgentBrowserAutoOtp(enabled) {
+    const flag = enabled !== false
+    const saved = { ...this.readStore(), version: 1, token: this.token(), agentBrowserAutoOtp: flag }
+    this.writeStore(saved)
+    this.broadcastTrustedPolicy()
+    return flag
+  }
+
+  broadcastTrustedPolicy() {
+    const payload = { type: 'trustedSites.sync', sites: this.trustedSites(), agentBrowserAutoOtp: this.agentBrowserAutoOtp() }
+    for (const entry of this.browsers.values()) this.send(entry, payload)
   }
 
   /** An HTTP upgrade on the loopback server: true when it was this socket's (handled), false otherwise. */
@@ -124,7 +182,13 @@ export class BrowserHub {
       build: typeof hello.build === 'string' ? hello.build.slice(0, 64) : undefined, socket: ws, pending: new Map(), connectedAt: Date.now() }
     entry.ping = setInterval(() => this.send(entry, { type: 'ping' }), PING_MS)
     this.browsers.set(id, entry)
-    this.send(entry, { type: 'welcome', id, computer: this.computer() })
+    this.send(entry, {
+      type: 'welcome',
+      id,
+      computer: this.computer(),
+      trustedSites: this.trustedSites(),
+      agentBrowserAutoOtp: this.agentBrowserAutoOtp(),
+    })
     this.log(`browsers: ${this.name(entry)} connected (${id}, ${entry.version ?? '?'})`)
     this.onChange()
     try { this.onConnect(entry) } catch (error) { this.log(`browsers: ${error.message}`) }
@@ -166,6 +230,12 @@ export class BrowserHub {
     if (message?.type === 'window.bounds') {
       if (isAgentProfile(entry.profile) && message.bounds && typeof message.bounds === 'object') {
         try { this.onWindowBounds?.(entry.id, message.bounds) } catch { /* ignore */ }
+      }
+      return
+    }
+    if (message?.type === 'trustedSites.set') {
+      if (Array.isArray(message.sites)) {
+        try { this.setTrustedSites(message.sites) } catch { /* ignore */ }
       }
       return
     }

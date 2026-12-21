@@ -422,11 +422,17 @@ export class MihomoGateway {
     }
     const blockedIps = new Set([...this.activeExitIps(), ...excludeIps.map(String)])
     const blockedIds = new Set(excludeNodeIds)
+    const looksDatacenterName = name => /(?:^|[\s_-])(?:bgp|idc|dc|datacenter|cloud|vps)(?:$|[\s_-])/i.test(String(name ?? ''))
     const score = node => {
       let s = 0
       if (node.status === 'healthy') s += 100
-      if (preferResidential && node.ipRisk === 'residential') s += 60
-      else if (node.ipRisk === 'datacenter') s -= 30
+      if (preferResidential) {
+        if (node.ipRisk === 'residential') s += 140
+        else if (node.ipRisk === 'datacenter') s -= 160
+        else if (looksDatacenterName(node.name)) s -= 45
+      } else if (node.ipRisk === 'datacenter') {
+        s -= 30
+      }
       if (preferIpv4 && node.hasIpv6Drift) s -= 40
       if (node.exitIp && blockedIps.has(node.exitIp)) s -= 200
       if (blockedIds.has(node.id)) s -= 500
@@ -567,8 +573,9 @@ export class MihomoGateway {
       }
       if (existing) this.leases.delete(existing.leaseId)
 
-      const { chosen, backups } = await this.pickCandidate({ nodeId, country, bucket, preferResidential, preferIpv4, excludeIps, excludeNodeIds })
-      const leaseId = `lease_${randomBytes(4).toString('hex')}`
+      const maxResidentialTries = (!nodeId && preferResidential && probe) ? 4 : 1
+      const skippedDcIds = []
+      let fallbackDc = null
       let port
       if (existing && (!requestedPort || existing.port === requestedPort)) {
         port = existing.port
@@ -585,36 +592,92 @@ export class MihomoGateway {
       } else {
         port = await findFreePort(this.nextPort++)
       }
-      const clashName = chosen.dynamicSession ? `${leaseId}_${chosen.id}` : chosen.id
-      const entry = {
-        leaseId,
-        ownerId: ownerId || leaseId,
-        port,
-        group: `SLOT_${leaseId}`,
-        nodeId: chosen.id,
-        pinNode: Boolean(pinNode),
-        clashName,
-        node: chosen,
-        backups,
-        exit: null,
-        createdAt: Date.now(),
-      }
-      this.leases.set(leaseId, entry)
-      try {
-        await this.applyConfig(resolvedBin)
-        if (probe) {
-          const exit = await this.probe(port)
-          if (!exit?.ok) throw Object.assign(new Error(`所选代理节点 ${chosen.name} 不可达`), { code: 'PROXY_UNREACHABLE' })
-          entry.exit = exit
-          await this.pool.recordProbe(chosen.id, exit).catch(() => {})
+
+      for (let attempt = 0; attempt < maxResidentialTries; attempt++) {
+        let picked
+        try {
+          picked = await this.pickCandidate({
+            nodeId,
+            country,
+            bucket,
+            preferResidential,
+            preferIpv4,
+            excludeIps,
+            excludeNodeIds: [...excludeNodeIds, ...skippedDcIds],
+          })
+        } catch (err) {
+          if (fallbackDc) break
+          throw err
         }
+        const { chosen, backups } = picked
+        if (attempt > 0 && chosen.ipRisk === 'datacenter' && fallbackDc) break
+        const leaseId = `lease_${randomBytes(4).toString('hex')}`
+        const clashName = chosen.dynamicSession ? `${leaseId}_${chosen.id}` : chosen.id
+        const entry = {
+          leaseId,
+          ownerId: ownerId || leaseId,
+          port,
+          group: `SLOT_${leaseId}`,
+          nodeId: chosen.id,
+          pinNode: Boolean(pinNode),
+          clashName,
+          node: chosen,
+          backups,
+          exit: null,
+          createdAt: Date.now(),
+        }
+        this.leases.set(leaseId, entry)
+        try {
+          await this.applyConfig(resolvedBin)
+          if (probe) {
+            const exit = await this.probe(port)
+            if (!exit?.ok) throw Object.assign(new Error(`所选代理节点 ${chosen.name} 不可达`), { code: 'PROXY_UNREACHABLE' })
+            entry.exit = exit
+            await this.pool.recordProbe(chosen.id, exit).catch(() => {})
+            const probedRisk = exit.ipRisk || (await this.pool.rawNodes({ includeDead: true }).then(list => list.find(n => n.id === chosen.id)?.ipRisk).catch(() => undefined))
+            if (maxResidentialTries > 1 && attempt + 1 < maxResidentialTries && probedRisk === 'datacenter') {
+              if (!fallbackDc) fallbackDc = { chosen, backups, exit }
+              skippedDcIds.push(chosen.id)
+              this.leases.delete(leaseId)
+              continue
+            }
+          }
+          this.saveLeaseRecord(entry)
+          return this.formatLease(entry)
+        } catch (error) {
+          this.leases.delete(leaseId)
+          if (attempt + 1 < maxResidentialTries && error?.code === 'PROXY_UNREACHABLE') {
+            skippedDcIds.push(chosen.id)
+            continue
+          }
+          await this.applyConfig(resolvedBin).catch(() => {})
+          if (fallbackDc) break
+          throw error
+        }
+      }
+
+      if (fallbackDc) {
+        const leaseId = `lease_${randomBytes(4).toString('hex')}`
+        const clashName = fallbackDc.chosen.dynamicSession ? `${leaseId}_${fallbackDc.chosen.id}` : fallbackDc.chosen.id
+        const entry = {
+          leaseId,
+          ownerId: ownerId || leaseId,
+          port,
+          group: `SLOT_${leaseId}`,
+          nodeId: fallbackDc.chosen.id,
+          pinNode: Boolean(pinNode),
+          clashName,
+          node: fallbackDc.chosen,
+          backups: fallbackDc.backups,
+          exit: fallbackDc.exit,
+          createdAt: Date.now(),
+        }
+        this.leases.set(leaseId, entry)
+        await this.applyConfig(resolvedBin)
         this.saveLeaseRecord(entry)
         return this.formatLease(entry)
-      } catch (error) {
-        this.leases.delete(leaseId)
-        await this.applyConfig(resolvedBin).catch(() => {})
-        throw error
       }
+      throw Object.assign(new Error('代理池中没有匹配的可用节点，请先在「代理池」添加并同步代理源'), { code: 'PROXY_NO_NODE' })
     })
   }
 

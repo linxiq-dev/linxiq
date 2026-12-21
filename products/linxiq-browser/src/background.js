@@ -10,7 +10,7 @@
  */
 import { device, pressHud } from './device.js'
 import { list as operatedTabs } from './hud.js'
-import { startLink, connect, isAgentBrowser, linkStatus, peerName, proxyCredentials, send } from './link.js'
+import { startLink, connect, hostTrustedSites, isAgentBrowser, linkStatus, peerName, proxyCredentials, send } from './link.js'
 import { discardIdleTabs } from './tabs.js'
 import { noteUserActivity } from './keepalive.js'
 import { screens } from './screen.js'
@@ -84,10 +84,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     switch (message?.type) {
       case 'status': return linkStatus()
       case 'reconnect': return connect()
-      case 'trusted-sites-get': return getTrustedSites()
-      case 'trusted-sites-set':
+      case 'trusted-sites-get': return [...new Set([...await getTrustedSites(), ...hostTrustedSites()])].sort()
+      case 'trusted-sites-set': {
         if (sender.url !== chrome.runtime.getURL('popup.html')) throw new Error('请在灵栖扩展设置页操作')
-        return setTrustedSites(message.sites)
+        const saved = await setTrustedSites(message.sites)
+        send({ type: 'trustedSites.set', sites: saved })
+        return saved
+      }
       // The popup: the tabs an assistant operates, and the person's buttons for one of them.
       case 'operated': return operatedTabs()
       case 'press': return pressHud(Number(message.tabId), String(message.action))

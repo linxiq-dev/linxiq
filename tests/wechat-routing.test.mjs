@@ -117,6 +117,20 @@ test('临时监听 · 只报告新入站消息、过滤发件人、先询问、�
   assert.equal(calls.at(-1),'resources/unsubscribe')
   await assert.rejects(w.call(send))
 })
+test('临时监听 · 兼容插件返回不带 wechat-chat: 前缀的 chat_id 并支持原生 chat_id 入参',async()=>{
+  const rawId='wxid_peer_raw_123'
+  const messages=[{id:'old',direction:'inbound',sender_username:rawId}]
+  const uris=[]
+  const w=createWechatWatch({resolve:async()=>({deviceId:'test'}),busy:()=>false,resource:async(method,params)=>{
+    if(params?.uri) uris.push(`${method}:${params.uri}`)
+    if(method==='resources/read') return {contents:[{text:JSON.stringify({account_id:accountId,chat_id:rawId,messages})}]}
+  },reply:async(_device,p)=>p.text})
+  const {watch}=await w.call({action:'start',device:'test',account_id:accountId,chat_id:rawId})
+  assert.ok(uris.includes(`resources/subscribe:wechat://test/${accountId}/chats/wechat-chat:${rawId}/messages`))
+  messages.unshift({id:'fresh',direction:'inbound',sender_username:rawId,text:'hi'})
+  assert.deepEqual((await w.call({action:'next',watch,wait_ms:0})).messages.map(m=>m.id),['fresh'])
+  await w.call({action:'stop',watch})
+})
 test('接管旧对话遇到忙碌、超出权限及会话丢失都不能误开新对话',async()=>{
   const rule=route()
   rule.wake.session='aaaaaaaa'

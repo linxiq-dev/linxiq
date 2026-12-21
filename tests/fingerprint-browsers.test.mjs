@@ -114,7 +114,7 @@ test('AgentBrowsers integrates MihomoGateway pool lease, hot-swap switchIp, cold
 
     const opened = await browsers.open(fp.id)
     assert.equal(opened.connected, true)
-    assert.equal(devSetupCalled, 0) // fingerprint kernel skips Edge dev-mode CDP ceremony
+    assert.equal(devSetupCalled, 1) // Chromium 148+ fingerprint kernel runs one-time developer-mode setup to prevent DISABLE_UNSUPPORTED_DEVELOPER_EXTENSION on restart
     assert.ok(launched[0].args.includes(`--fingerprint=${fp.fingerprint.seed}`))
     assert.ok(launched[0].args.includes('--timezone=Asia/Taipei'))
     assert.ok(launched[0].args.includes('--headless=new'))
@@ -166,6 +166,7 @@ test('A3: visible fingerprint browser starts directly with window (no --no-start
       waitFor: async (id, ms) => { waitTimeouts.push(ms); return running.has(id) },
       installed: brand => brand === 'fingerprint',
       source: () => extSrc,
+      setup: async () => {},
       launch: (brand, args) => {
         launched.push({ brand, args })
         const id = browsers.list().find(p => args.some(a => a.includes(p.id)))?.browser
@@ -280,6 +281,7 @@ test('A4 & A2: AgentBrowsers saves/restores windowBounds on graceful stop and re
       waitFor: async id => running.has(id),
       installed: brand => brand === 'fingerprint',
       source: () => extSrc,
+      setup: async () => {},
       launch: (brand, args) => {
         launched.push({ brand, args })
         const id = browsers1.list().find(p => args.some(a => a.includes(p.id)))?.browser
@@ -357,6 +359,7 @@ test('Fixed IP pinning: each pinned profile gets an exclusive node, aligns timez
       waitFor: async id => running.has(id),
       installed: brand => brand === 'fingerprint',
       source: () => extSrc,
+      setup: async () => {},
       launch: (brand, args) => {
         launched.push({ brand, args })
         const id = browsers.list().find(p => args.some(a => a.includes(p.id)))?.browser

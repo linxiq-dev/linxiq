@@ -24,6 +24,7 @@ export class RpcError extends Error {
 }
 
 const state = { connected: false, id: null, computer: null, error: null, since: null }
+const hostPolicy = { trustedSites: [], agentBrowserAutoOtp: false }
 const peerNames = new Map() // controller device ID → its name, as linxiq says with each call
 const flowChecks = new Map()
 const flowRuns = new Map()
@@ -36,6 +37,10 @@ let socket = null, connecting = null, device = null, retry = 1_000, config, ping
 export const linkStatus = () => ({ ...state, brand: config?.brand, profile: config?.profile, profileName: config?.profileName, ...(config?.agent === true ? { agent: true } : {}), version: chrome.runtime.getManifest().version })
 /** This browser is an Agent browser linxiq keeps for Agents (agent-browsers.js; link.json says agent: true). */
 export const isAgentBrowser = () => config?.agent === true
+/** Computer-wide trusted OTP sites synced from linxiq-service (shared across all browsers on this host). */
+export const hostTrustedSites = () => [...hostPolicy.trustedSites]
+/** True when this is an Agent-dedicated browser and the host enables autonomous OTP filling on HTTPS pages. */
+export const agentBrowserAutoOtpEnabled = () => isAgentBrowser() && hostPolicy.agentBrowserAutoOtp === true
 export const peerName = deviceId => peerNames.get(deviceId) ?? String(deviceId ?? '').slice(0, 8)
 
 async function readConfig() {
@@ -186,12 +191,21 @@ export function connect() {
       const ws = opened.ws
       socket = ws
       Object.assign(state, { connected: true, id: opened.welcome.id ?? null, computer: opened.welcome.computer ?? null, error: null, since: Date.now() })
+      if (Array.isArray(opened.welcome.trustedSites)) {
+        hostPolicy.trustedSites = opened.welcome.trustedSites.filter(s => typeof s === 'string' && s.trim())
+      }
+      hostPolicy.agentBrowserAutoOtp = opened.welcome.agentBrowserAutoOtp !== false
       retry = 1_000
       socket.onmessage = event => {
         let message
         try { message = JSON.parse(event.data) } catch { return }
         if (message?.type === 'ping') { send({ type: 'pong' }); return }
         if (message?.type === 'pong') return
+        if (message?.type === 'trustedSites.sync') {
+          if (Array.isArray(message.sites)) hostPolicy.trustedSites = message.sites.filter(s => typeof s === 'string' && s.trim())
+          if (typeof message.agentBrowserAutoOtp === 'boolean') hostPolicy.agentBrowserAutoOtp = message.agentBrowserAutoOtp
+          return
+        }
         if (message?.type === 'proxy.answer') {
           proxyChecks.get(message.id)?.(message.credentials)
           return

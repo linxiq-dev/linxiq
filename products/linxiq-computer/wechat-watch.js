@@ -13,6 +13,11 @@ export const WECHAT_WATCH = {
   },additionalProperties:false,required:['action']},
 }
 const mode = value => ['notify','review','auto'].includes(value)
+const rawChat = value => typeof value === 'string' ? value.trim().replace(/^wechat-chat:/, '') : ''
+const canonicalChat = value => {
+  const raw = rawChat(value)
+  return /^[\w.@-]{1,160}$/.test(raw) ? `wechat-chat:${raw}` : ''
+}
 const fail = message => { throw new Error(message) }
 export function createWechatWatch({ resolve, resource, reply, busy, now=Date.now }) {
   const watching = new Map()
@@ -33,14 +38,15 @@ export function createWechatWatch({ resolve, resource, reply, busy, now=Date.now
     const result=await resource('resources/read',{uri:w.uri},signal)
     const content=result.contents?.find(c=>typeof c.text==='string')
     const data=content && JSON.parse(content.text)
-    if (!Array.isArray(data?.messages) || data.account_id!==w.account || data.chat_id!==w.chat)
+    if (!Array.isArray(data?.messages) || data.account_id!==w.account || !rawChat(data.chat_id) || rawChat(data.chat_id)!==rawChat(w.chat))
       fail('暂时无法核对微信会话，请检查来源电脑上的账号。')
     return data
   }
   async function call(p,signal) {
     if (p.action==='start') {
-      const {account_id:account,chat_id:chat,minutes=60,sender_username:sender}=p
-      if (typeof p.device!=='string' || !/^wechat-account:[\w.@-]{1,160}$/.test(account) || !/^wechat-chat:[\w.@-]{1,160}$/.test(chat) ||
+      const {account_id:account,minutes=60,sender_username:sender}=p
+      const chat=canonicalChat(p.chat_id)
+      if (typeof p.device!=='string' || !/^wechat-account:[\w.@-]{1,160}$/.test(account) || !chat ||
           !Number.isInteger(minutes) || minutes<1 || minutes>1440 || sender!==undefined && !/^[\w.@-]{1,160}$/.test(sender) ||
           p.reply_mode!==undefined && !mode(p.reply_mode)) fail('请先从微信插件核对账号和会话，再开始监听。')
       const target=await resolve(p.device), id=randomUUID()

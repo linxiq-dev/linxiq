@@ -9,6 +9,7 @@
 import { withDebugger, nextEvent, DialogUnseen } from './cdp.js'
 import * as human from './human.js'
 import { getTrustedSites, trustedSiteFor } from './trusted-sites.js'
+import { agentBrowserAutoOtpEnabled, hostTrustedSites } from './link.js'
 
 /**
  * Pace of input: "human" (the default) moves, presses and types as a person does (human.js) so that sites watching
@@ -814,12 +815,26 @@ export async function fill(tabId, ref, text, { append = false, perKey = false, p
   // The owner's explicit handoff and vault fill have already checked their own target.
   if (!allowPrivate) {
     let trustedOtp = false
-    if (!append && /^\d{6}$/.test(text)) {
-      const sites = await getTrustedSites()
-      if (sites.length) {
-        const [top, field] = await Promise.all([0, frameId].map(id => chrome.webNavigation.getFrame({ tabId, frameId: id })))
-        trustedOtp = trustedSiteFor(top?.url, sites) && trustedSiteFor(field?.url, sites)
-          && new URL(top.url).origin === new URL(field.url).origin
+    const codeText = String(text ?? '').trim()
+    if (/^\d{4,8}$/.test(codeText)) {
+      const emptyOrReplace = !append || !String(await ask(tabId, frameId, { linxiq: 'value', ref: local }).catch(() => '') ?? '').trim()
+      if (emptyOrReplace) {
+        const autoAgentOtp = agentBrowserAutoOtpEnabled()
+        const sites = [...new Set([...await getTrustedSites(), ...hostTrustedSites()])]
+        if (autoAgentOtp || sites.length) {
+          const [top, field] = await Promise.all([0, frameId].map(id => chrome.webNavigation.getFrame({ tabId, frameId: id })))
+          const sameHttpsOrigin = (() => {
+            try {
+              const a = new URL(String(top?.url ?? '')), b = new URL(String(field?.url ?? ''))
+              return a.protocol === 'https:' && b.protocol === 'https:' && a.origin === b.origin
+            } catch { return false }
+          })()
+          if (autoAgentOtp) {
+            trustedOtp = sameHttpsOrigin
+          } else {
+            trustedOtp = sameHttpsOrigin && trustedSiteFor(top?.url, sites) && trustedSiteFor(field?.url, sites)
+          }
+        }
       }
     }
     await ask(tabId, frameId, { linxiq: 'checkFlowInput', ref: local, trustedOtp })
