@@ -131,10 +131,11 @@ test('discovers verified enabled Muse plugin without PATH and launches via bundl
   t.after(() => keeper.close())
 
   const listed = await keeper.handle('agents', { pluginScope: envFixture.scope })
-  assert.equal(listed.agents.length, 1)
-  assert.equal(listed.agents[0].id, 'muse')
-  assert.equal(listed.agents[0].source, 'plugin')
-  assert.equal(listed.agents[0].pluginVersion, '1.3.0')
+  // The keeper also discovers app bundles and well-known install paths on a real desktop.
+  const muses = listed.agents.filter(a => a.id === 'muse')
+  assert.equal(muses.length, 1)
+  assert.equal(muses[0].source, 'plugin')
+  assert.equal(muses[0].pluginVersion, '1.3.0')
 
   const started = await keeper.handle('start', {
     agent: 'muse',
@@ -156,7 +157,7 @@ test('discovers verified enabled Muse plugin without PATH and launches via bundl
   envFixture.store.install(pkg131)
 
   const upgradedList = await keeper.handle('agents', { pluginScope: envFixture.scope })
-  assert.equal(upgradedList.agents[0].pluginVersion, '1.3.1')
+  assert.deepEqual(upgradedList.agents.filter(a => a.id === 'muse').map(a => a.pluginVersion), ['1.3.1'])
 
   const started2 = await keeper.handle('start', {
     agent: 'muse',
@@ -227,7 +228,7 @@ test('handles disabled, uninstalled, tampered signature, old version, unconfigur
   })
   t.after(() => keeper.close())
   const listed = await keeper.handle('agents', { pluginScope: noAccFx.scope })
-  assert.equal(listed.agents.length, 0)
+  assert.equal(listed.agents.some(a => a.id === 'muse'), false)
   assert.equal(listed.diagnostics[0].pluginState, 'account_unconfigured')
   assert.match(listed.diagnostics[0].reason, /尚未配置可用账号/)
   await assert.rejects(

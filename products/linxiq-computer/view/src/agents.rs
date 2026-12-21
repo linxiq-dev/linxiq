@@ -28,7 +28,7 @@ fn shown(agent: &Value) -> bool {
 
 fn dispatch_status(programs: &Value, agent: &Value) -> String {
     let Some(rows) = programs.as_array() else {
-        return "还未读到程序状态。请在登录联网后刷新。".into();
+        return "暂未核对可用程序，请登录并联网后刷新。".into();
     };
     let program = rows.iter().find(|item| item["id"].is_string() && item["id"] == agent["id"]);
     if let Some(reason) = program.and_then(|item| item["reason"].as_str()).filter(|text| !text.is_empty()) {
@@ -39,7 +39,7 @@ fn dispatch_status(programs: &Value, agent: &Value) -> String {
         Some(item) if item["full"] == true => "可按需启动 · 支持只读或完全访问".into(),
         Some(item) if item["folder"] == true => "可按需启动 · 支持只读或限工作区".into(),
         Some(_) => "可按需启动 · 当前仅支持只读".into(),
-        None => "只能调用灵栖工具。要自动接活，请安装支持启动的程序。".into(),
+        None => "暂未检测到可启动的程序。请确认已安装并刷新列表。".into(),
     }
 }
 
@@ -422,6 +422,8 @@ mod tests {
     #[test]
     fn company_dispatch_is_distinct_from_tool_setup() {
         let installed = json!({"id":"editor", "state":"ready"});
+        let unavailable = json!([{"id":"muse","reason":"请先登录 Muse"}]);
+        assert_eq!(dispatch_status(&unavailable, &json!({"id":"muse"})), "请先登录 Muse");
         let programs = json!([{"id":"writer", "full":true, "folder":false}]);
         assert!(dispatch_status(&programs, &installed).contains("暂未检测到"));
         assert!(dispatch_status(&Value::Null, &installed).contains("暂未核对"));
