@@ -144,6 +144,7 @@ import { createControllerCompanyDisk } from './company/controller-disk.js'
 import { controllerServiceCall } from './company/service-call.js'
 import { createPluginMigrationTransfer } from './company/plugin-migration.js'
 import { createCompanyRunChannel } from './company-run-channel.js'
+import { COMPANY_PLUGIN_VERSION } from './plugins/company-version.js'
 import { createWechatWake } from './wechat-wake.js'
 import { createCompanyWechat, forwardCompanyWechat } from './company-wechat.js'
 import { companyWorkspace } from './company-workspace.js'
@@ -2560,7 +2561,7 @@ async function start() {
       now.screen?.holder !== 'human' && !screenHost.views().length && !viewer.list().length &&
       !['installing','restarting','downloading'].includes(now.update?.state)
   }
-  const updateCompany = () => void residents.updateCompany('0.1.14', canUpdateCompany)
+  const updateCompany = () => void residents.updateCompany(COMPANY_PLUGIN_VERSION, canUpdateCompany)
     .catch(() => console.warn('公司插件尚未完成配套更新，请在插件中心查看版本。'))
   setTimeout(updateCompany, 35_000).unref()
   setInterval(updateCompany, 5 * 60_000).unref()

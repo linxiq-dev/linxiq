@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { COMPANY_PLUGIN_VERSION } from '../products/linxiq-computer/plugins/company-version.js'
 import { pluginBridge, userPluginSession } from '../products/linxiq-computer/plugins/bridge.js'
 import { createDistribution } from '../products/linxiq-computer/plugins/catalog.js'
 import { memoryOf, tasklistBytes, treeBytes } from '../products/linxiq-computer/plugins/memory.js'
@@ -331,4 +332,15 @@ test('同一发布者的公司插件只在已启用、空闲和准确配套版�
   await f.owner('rollback', { id })
   await attempt()
   assert.equal((await installed()).version, '0.1.11')
+})
+
+test('联合验收核对客户端指定的公司插件版本与待发布包', () => {
+  assert.match(COMPANY_PLUGIN_VERSION, /^\d+\.\d+\.\d+$/)
+  const company = process.env.LINXIQ_COMPANY_CHECKOUT
+  if (company) {
+    for (const file of ['package.json','plugin.json']) {
+      const { version } = JSON.parse(readFileSync(join(company,file),'utf8'))
+      assert.equal(version, COMPANY_PLUGIN_VERSION, '公司插件版本已变，请同步客户端配套版本')
+    }
+  }
 })
