@@ -38,6 +38,8 @@ const NAMES = { control: '操作桌面', command: '执行命令', files: '读写
 
 /** The ability a controller's call needs here, or null for one that needs none (listing tools, ending a session). */
 export function abilityOf(method, params) {
+  if (method.startsWith('storage.')) return 'files'
+  if (method === 'service.direct') return 'services'
   if (method === 'link.end' || method === 'link.conventions' || method === 'link.flows') return null
   // A company decides itself what each of its members may (company/here.js); it is not this computer that is used.
   if (method === 'link.company') return null
@@ -54,7 +56,7 @@ export function abilityOf(method, params) {
     if (connector.startsWith('browser:')) return params?.message?.method === 'tools/call' ? 'browser' : null
     if (params?.message?.method !== 'tools/call') return null
     const tool = params.message.params?.name
-    return tool === 'command' ? 'command' : tool === 'files' ? 'files' : tool === 'services' ? 'services' : 'control'
+    return tool === 'command' ? 'command' : ['files','storage'].includes(tool) ? 'files' : tool === 'services' ? 'services' : 'control'
   }
   return 'control'
 }

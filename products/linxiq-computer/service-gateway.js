@@ -7,6 +7,7 @@
  *
  *   route(serviceId) → { target: URL, host, version, active, authorization? } | { handle(req, res), host, version, active } | undefined
  */
+import { duplexPair } from 'node:stream'
 import { createPublicKey, verify } from 'node:crypto'
 import { createServer, request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
@@ -107,7 +108,18 @@ export function createGateway({ edgeKey, companyKey = () => undefined, route, lo
     set.add(entry)
     return () => { set.delete(entry); if (!set.size) open.delete(id) }
   }
+  // Only sockets created here and handed to the authenticated peer transport can
+  // carry an account identity. No HTTP header switches the public gateway to this path.
+  const peers = new WeakMap()
   const check = req => {
+    const claims = peers.get(req.socket)
+    if (claims) {
+      const service = route(claims.s)
+      if (!service?.active || service.host !== claims.h || service.version !== claims.v ||
+          service.userIds && !service.userIds.includes(claims.u)) return { refused: 'revoked' }
+      delete req.headers['linxiq-assertion']
+      return { service, claims }
+    }
     const publicKey = currentKey()
     if (!publicKey) return { refused: 'no edge key' }
     const proof = req.headers['linxiq-assertion']
@@ -189,7 +201,22 @@ export function createGateway({ edgeKey, companyKey = () => undefined, route, lo
     throw new Error('The services gateway found no port')
   }
 
+  const internal = createServer(handle)
+  internal.on('upgrade',upgrade)
+  internal.on('clientError',(_error,socket)=>socket.destroy())
   return {
+    peer({id,host,version,user},device) {
+      const service=route(id)
+      if (!service?.active || service.host!==host || service.version!==version ||
+          service.userIds && !service.userIds.includes(user)) throw Error('服务已停用或不再允许访问')
+      const [inside,outside]=duplexPair()
+      peers.set(inside,{s:id,h:host,v:version,u:user,k:'device',g:'device:'+device})
+      inside.on('error',()=>outside.destroy())
+      outside.on('close',()=>inside.destroy())
+      inside.on('close',()=>outside.destroy())
+      internal.emit('connection',inside)
+      return outside
+    },
     listen,
     get port() { return port },
     /** Ends the connections a service let in before `version` (all of them when it stops). */

@@ -134,12 +134,16 @@ await build({
   define: { __LINXIQ_VERSION__: JSON.stringify(version), __LINXIQ_PLUGIN_CATALOG__: JSON.stringify(pluginCatalog) },
   banner: { js: `// linxiq agent keeper (linxiq). Built file; source: products/linxiq-computer/agent-runtime/keeper-main.mjs.` },
 })
+// Windows service keeps file access in the signed-in person's session.
+await build({absWorkingDir:root,entryPoints:[join(here,'storage/desktop.mjs')],outfile:join(beside,'linxiq-storage-user.mjs'),
+  bundle:true,format:'esm',platform:'node',target:'node22',legalComments:'eof',logLevel:'warning'})
 // AI companies on this computer (company/): the program one company runs in, and the pages of their window.
 await build({
   absWorkingDir: root, entryPoints: [join(here, 'company/program.mjs')], outfile: join(beside, 'company/program.mjs'),
   bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof', logLevel: 'warning',
   banner: { js: `// linxiq company (linxiq). Built file; source: products/linxiq-computer/company/program.mjs.` },
 })
+cpSync(join(here, 'company/history.html'), join(beside, 'company/index.html'))
 const codexAcp = dirname(dirname(fileURLToPath(import.meta.resolve('@agentclientprotocol/codex-acp'))))
 rmSync(join(beside, 'adapters'), { recursive: true, force: true })
 mkdirSync(join(beside, 'adapters'), { recursive: true })

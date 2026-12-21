@@ -2,8 +2,8 @@
  * Calling the account's published services from this computer, without a browser (linxiq docs/design/
  * identity-and-access.md, section 8): this computer's linxiq trades its own credential for a token to one service
  * (POST /oauth/token, token exchange: 15 minutes, nothing to confirm — signing in here was the consent) and sends it in
- * Linxiq-Token, so a service's own Authorization header goes through untouched. Every call goes the way a browser's
- * does: Cloudflare → the linxiq-edge Worker → the service's computer.
+ * Linxiq-Token for external access. An eligible same-account service uses the direct device path first.
+ * The decision is made before forwarding any body; failed writes are never replayed on the other transport.
  *
  *   accessToken(target)   a token for scripts (`linxiq token <服务>`): the caller holds it a few minutes
  *   connect(target, port) a local entry http://127.0.0.1:<port> that this linxiq keeps (across restarts): programs
@@ -16,7 +16,8 @@
  */
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { createServer, request as localRequest } from 'node:http'
+import { connect as localConnect } from 'node:net'
 import { request as httpsRequest } from 'node:https'
 import { connect as tlsConnect } from 'node:tls'
 import { join } from 'node:path'
@@ -45,7 +46,7 @@ const fail = (message, code) => Object.assign(new Error(message), { code })
  * @param {{ home: string, server: () => string | undefined, account: () => string | undefined, token: () => Promise<string>,
  *   fetch?: typeof fetch, log?: (line: string) => void, upstream?: { request: typeof httpsRequest, connect: typeof tlsConnect } }} options
  */
-export function createServiceAccess({ home, server, account, token, fetch: request = globalThis.fetch, log = () => {},
+export function createServiceAccess({ home, direct, server, account, token, fetch: request = globalThis.fetch, log = () => {},
   upstream = { request: httpsRequest, connect: tlsConnect } }) {
   const tokens = new Map(), pending = new Map(), listening = new Map()
   let catalog, entries = [], loadedFrom
@@ -164,7 +165,7 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
     const out = {}
     for (const [name, value] of Object.entries(headers)) if (value !== undefined && !HOP.has(name) && !name.startsWith('linxiq-')) out[name] = value
     out.host = host
-    out['linxiq-token'] = access
+    if (access) out['linxiq-token'] = access
     return out
   }
 
@@ -175,11 +176,22 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
       res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ error: { code: error.code ?? 'SERVICE_UNREACHABLE', message: error.message } }))
     }
+    async function route(req) {
+      const local = direct && await direct('https://'+entry.host+'/').catch(()=>undefined)
+      if (local) {
+        const target = new URL(local)
+        const headers = outgoing(req.headers,target.host)
+        if (headers.origin === 'http://127.0.0.1:'+entry.port) headers.origin = target.origin
+        return { local:true, address:{host:target.hostname,port:Number(target.port)}, headers, path:target.pathname.slice(0,-1)+req.url }
+      }
+      const access = (await tokenFor(entry.host,entry.actor)).token
+      return { address:{host:entry.host,port:443,servername:entry.host}, headers:outgoing(req.headers,entry.host,access), path:req.url }
+    }
     const proxy = createServer(async (req, res) => {
-      let access
-      try { access = (await tokenFor(entry.host, entry.actor)).token } catch (error) { failed(res, error); return }
-      const out = upstream.request({ host: entry.host, port: 443, servername: entry.host, method: req.method, path: req.url,
-        headers: outgoing(req.headers, entry.host, access) }, answer => {
+      let via
+      try { via = await route(req) } catch (error) { failed(res,error);return }
+      const send = via.local ? localRequest : upstream.request
+      const out = send({ ...via.address, method:req.method, path:via.path, headers:via.headers }, answer => {
         const headers = { ...answer.headers }
         delete headers.connection; delete headers['keep-alive']; delete headers['transfer-encoding']
         res.writeHead(answer.statusCode ?? 502, headers)
@@ -190,11 +202,12 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
       req.pipe(out)
     })
     proxy.on('upgrade', async (req, socket, head) => {
-      let access
-      try { access = (await tokenFor(entry.host, entry.actor)).token } catch { socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n'); return }
-      const remote = upstream.connect({ host: entry.host, port: 443, servername: entry.host, ALPNProtocols: ['http/1.1'] }, () => {
-        const headers = { ...outgoing(req.headers, entry.host, access), connection: 'Upgrade', upgrade: req.headers.upgrade }
-        remote.write(`${req.method} ${req.url} HTTP/1.1\r\n${Object.entries(headers).map(([name, value]) => `${name}: ${value}`).join('\r\n')}\r\n\r\n`)
+      let via
+      try { via = await route(req) } catch { socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n'); return }
+      const connect = via.local ? localConnect : upstream.connect
+      const remote = connect({ ...via.address, ALPNProtocols:['http/1.1'] }, () => {
+        const headers = { ...via.headers, connection:'Upgrade', upgrade:req.headers.upgrade }
+        remote.write(`${req.method} ${via.path} HTTP/1.1\r\n${Object.entries(headers).map(([name, value]) => `${name}: ${value}`).join('\r\n')}\r\n\r\n`)
         if (head?.length) remote.write(head)
         remote.pipe(socket); socket.pipe(remote)
       })
@@ -261,12 +274,13 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
     /** One request to a service (the Agents' link_services call): its answer, the body cut at 64 KB. */
     async call({ target, method = 'GET', path, headers = {}, body, actor, signal }) {
       const found = await resolve(target)
-      const issued = await tokenFor(found.host, typeof actor === 'string' && actor ? actor : undefined)
+      const local = direct && await direct('https://'+found.host+'/').catch(()=>undefined)
+      const issued = local ? null : await tokenFor(found.host, typeof actor === 'string' && actor ? actor : undefined)
       const at = typeof path === 'string' && path.startsWith('/') ? path : found.path
       const payload = body === undefined || body === null ? undefined : typeof body === 'string' ? body : JSON.stringify(body)
-      const response = await request(`https://${found.host}${at}`, {
+      const response = await request(local ? local.slice(0,-1)+at : `https://${found.host}${at}`, {
         method: String(method).toUpperCase(), redirect: 'manual', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
-        headers: { ...(payload && typeof body !== 'string' ? { 'content-type': 'application/json' } : {}), ...headers, 'linxiq-token': issued.token },
+        headers: { ...(payload && typeof body !== 'string' ? { 'content-type': 'application/json' } : {}), ...headers, ...(issued ? { 'linxiq-token': issued.token } : {}) },
         ...(payload ? { body: payload } : {}),
       })
       const text = await response.text()

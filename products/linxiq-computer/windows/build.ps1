@@ -84,6 +84,7 @@ if ($pluginFile) {
 $keeper = Join-Path (Split-Path -Parent $Runtime) 'linxiq-agent-keeper.mjs'
 if (-not (Test-Path $keeper)) { throw "No linxiq-agent-keeper.mjs next to $Runtime (products/linxiq-computer/build.mjs writes it)" }
 Copy-Item $keeper $stage
+Copy-Item (Join-Path (Split-Path -Parent $Runtime) 'linxiq-storage-user.mjs') $stage
 # Beside the runtime (build.mjs writes them there): the live preview page of an Agent's `linxiq mcp` and the linxiq
 # skill `linxiq agent setup` installs into Agents; the program of an AI company and its pages.
 foreach ($name in 'preview', 'skills', 'adapters', 'company', 'canvas', 'terminal') {
@@ -185,6 +186,18 @@ if ($AppLocalCrt) {
 }
 $msvc = Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory | Sort-Object Name -Descending | Select-Object -First 1
 $bin = Join-Path $msvc.FullName 'bin\Hostx64\x64'
+Step 'Cloud Files provider'
+$vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+$provider = Join-Path $link 'windows\storage-provider.cpp'
+$buildProvider = Join-Path $work 'storage-provider.cmd'
+Set-Content -Path $buildProvider -Encoding ASCII -Value @"
+@echo off
+call "$vcvars"
+if errorlevel 1 exit /b 1
+cl /nologo /EHsc /std:c++17 /utf-8 /MT /O2 "$provider" /Fo:"$work\storage-provider.obj" /Fe:"$stage\linxiq-storage.exe"
+"@
+& $buildProvider
+if ($LASTEXITCODE -ne 0) { throw 'Cloud Files provider build failed' }
 $libs = Join-Path $work 'lib'
 New-Item -ItemType Directory -Force $libs | Out-Null
 $deps = [ordered]@{ GLIB_2_0 = 'glib-2.0'; GOBJECT_2_0 = 'gobject-2.0'; GIO_2_0 = 'gio-2.0'; GSTREAMER_1_0 = 'gstreamer-1.0'; GSTREAMER_BASE_1_0 = 'gstbase-1.0'

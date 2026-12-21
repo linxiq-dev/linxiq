@@ -90,7 +90,7 @@ function keyFor(name, taken) {
   for (let i = 1; ; i++) { const key = i === 1 ? base : `${base}-${i}`; if (!taken.has(key)) return key }
 }
 
-export function createServices({ home, server, account, token, log = () => {}, fetch: request = globalThis.fetch,
+export function createServices({ home, direct, server, account, token, log = () => {}, fetch: request = globalThis.fetch,
   protocol = () => DEFAULT_TUNNEL_PROTOCOL, setProtocol = () => {}, Tunnel, WebSocketImpl,
   transport = () => process.env.LINXIQ_SERVICE_TRANSPORT || 'auto', timing = {}, stdio = createStdioService,
   /** Each visitor's request let in: the service's name and who called (the Worker's assertion), for the activity. */
@@ -507,6 +507,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
       if (items.length) void ensure().catch(error => log(`services: ${error.message}`))
     },
     publish,
+    peer: gateway.peer,
     residentActive({ slot, id, scope }) {
       for (const item of items) {
         const found = remote.get(item.key), resident = item.resident && activeResident(item)
@@ -562,7 +563,9 @@ export function createServices({ home, server, account, token, log = () => {}, f
         const hosts = [...(list.items ?? []), ...(list.shared ?? [])].flatMap(item => { try { return [new URL(item.url).hostname] } catch { return [] } })
         accountHosts = { at: Date.now(), hosts: new Set(hosts) }
       }
-      return accountHosts.hosts.has(address.hostname) ? this.openLink(address.href, { autoRoute: false }) : undefined
+      if (!accountHosts.hosts.has(address.hostname)) return undefined
+      const local = direct && await direct(address.href).catch(()=>undefined)
+      return local ?? this.openLink(address.href, { autoRoute: false })
     },
     list() {
       load()

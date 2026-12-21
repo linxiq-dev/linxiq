@@ -49,7 +49,7 @@ export function createCompanyWindow({ pages, file, where, sign, connected, home,
     /** Opens it, or brings it to the front; `to`: where in it, '/c/<company>/inbox'. */
     async show(to) {
       const known = pages.isOpen(ID)
-      await pages.open({ id: ID, kind: 'company', title: 'AI 公司', file: file(), heard: message => void heard(message), closed: leave })
+      await pages.open({ id: ID, kind: 'company', title: '历史资料', file: file(), heard: message => void heard(message), closed: leave })
       if (to) pages.send(ID, { go: `#${to}` })
       return { opened: !known }
     },

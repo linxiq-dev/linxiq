@@ -267,6 +267,10 @@ hidden there (`.env`, `.git`): linxiq runs outside your sandbox and must not rea
 file the answer gives the same copy as a command, `linxiq files send|get …`, to run in your own shell — also the way to
 copy a big file in the background. To move or delete a file, use `link_command`.
 
+## link_storage
+
+只访问用户指定的共享项目。使用 `tree` 获取当前文件路径和版本，`read` 读取小型文本，`write` 传 `path`、`text`、`baseRev`。新建时版本填 0。收到冲突副本时告诉用户两份文件的位置。移动和复制用 `move`、`copy`，传 `to` 和基础版本。删除前确认范围。不可索取、复制或发布本机凭据、存储令牌或桶配置。若用户限制文件权限，尊重拒绝。
+
 ## link_services
 
 The web services that computer publishes through linxiq's service workbench: an app running there

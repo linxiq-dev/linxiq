@@ -71,6 +71,8 @@ Section "linxiq"
   !insertmacro NewAgentProgram
   File "${STAGE}\linxiq-pet.exe"
   File "${STAGE}\linxiq-pages.exe"
+  File "${STAGE}\linxiq-storage.exe"
+  File "${STAGE}\linxiq-storage-user.mjs"
   File "${STAGE}\linxiq.mjs"
   !ifdef APP_LOCAL_CRT
     ; Those an Agent's linxiq-mcp has loaded cannot be written, and are the same ones.
@@ -171,6 +173,8 @@ Section "linxiq"
   !insertmacro PrivateFolder "${HOME}\updates"
   !insertmacro PrivateFolder "${HOME}\agents"
   ; The service workbench keeps this computer's tunnel token there (services.js): made now so it is private from the start.
+  CreateDirectory "${HOME}\storage"
+  !insertmacro PrivateFolder "${HOME}\storage"
   CreateDirectory "${HOME}\services"
   !insertmacro PrivateFolder "${HOME}\services"
   !insertmacro PrivateFile "${HOME}\settings.json"

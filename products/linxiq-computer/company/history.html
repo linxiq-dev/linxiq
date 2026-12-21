@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>历史资料</title>
+<style>body{font:15px/1.7 system-ui;color:#203840;max-width:840px;padding:28px;margin:auto}select,input,button{font:inherit;color:inherit;border-radius:8px;border:1px solid #cad7da;background:white;padding:6px 10px;margin:3px}button{cursor:pointer}article{padding:12px 0;border-bottom:1px solid #e2ebed;overflow-wrap:anywhere}small{color:#607381}</style>
+<h1>历史资料</h1><small>原公司盘仍按原成员权限读取。新项目请在客户端打开「共享存储」。</small>
+<p><select id="companies" aria-label="公司"></select><button id="tasks">历史任务</button></p>
+<input id="path" placeholder="公司盘内的目录" value="共享/"><button id="files">查看文件</button>
+<main id="list"></main>
+<script>
+const $=id=>document.getElementById(id), waiting=new Map()
+let n=0
+window.linxiq={receive({n,result,error,go}){
+  if (go) {
+    const id=go.split('/')[2]
+    if([...$('companies').options].some(x=>x.value===id)){$('companies').value=id;refresh()}
+    return
+  }
+  const pair=waiting.get(n)
+  if(!pair)return
+  waiting.delete(n)
+  if(error)pair.reject(Error(error.message));else pair.resolve(result)
+}}
+function call(op,args={}){
+  return new Promise((resolve,reject)=>{
+    waiting.set(++n,{resolve,reject})
+    window.ipc.postMessage(JSON.stringify({n,op,args}))
+  })
+}
+async function refresh(files=false) {
+  const company=$('companies').value
+  $('list').replaceChildren()
+  if(!company){$('list').textContent='没有可查看的历史资料';return}
+  try{
+    const reply=files?await call('home.disk.list',{company,path:$('path').value}):
+      await call('request',{company,action:'task.list',params:{}})
+    const items=files?reply.items:reply.tasks
+    for(const item of items){
+      const row=document.createElement('article')
+      row.textContent=files?item.path+' · '+item.size+' 字节':item.title
+      $('list').append(row)
+    }
+    if(!items.length)$('list').textContent='这里暂时没有内容'
+  }catch(e){$('list').textContent=e.message}
+}
+$('companies').onchange=$('tasks').onclick=()=>refresh()
+$('files').onclick=()=>refresh(true)
+call('home.companies').then(({items})=>{
+  for(const item of items)$('companies').add(new Option(item.name+' · '+item.place.name,item.id))
+  return refresh()
+}).catch(e=>{$('list').textContent=e.message})
+</script></html>

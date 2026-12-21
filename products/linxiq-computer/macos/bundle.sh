@@ -207,6 +207,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSAppleEventsUsageDescription</key><string>在终端里登录 Remote 账号。</string>
 </dict></plist>
 PLIST
+bash "$root/products/linxiq-computer/macos/storage-provider.sh" "$app" "$version"
 identity=${LINXIQ_MACOS_SIGN_IDENTITY:-}
 keychain=()
 if [ -n "$identity" ] && [ -n "${LINXIQ_MACOS_KEYCHAIN:-}" ]; then keychain=(--keychain "$LINXIQ_MACOS_KEYCHAIN"); fi

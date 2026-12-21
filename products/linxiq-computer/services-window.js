@@ -16,7 +16,7 @@ import { callsView } from './activity-text.js'
  *   workbench: () => string | undefined, open: (url: string) => void, openLink?: (url: string) => Promise<string | undefined>, log?: (line: string) => void,
  *   sharing?: ReturnType<import('./service-sharing.js').createServiceSharing>, canShare?: () => boolean, now?: () => number }} options
  */
-export function createServicesPage({ list, publish, remove, pause, protocol, workbench, open, openLink, log = () => {}, sharing, canShare = () => false, now = Date.now }) {
+export function createServicesPage({ list, publish, remove, pause, protocol, workbench, open, openLink, direct, log = () => {}, sharing, canShare = () => false, now = Date.now }) {
   let busy = null, notice, error
 
   /** The account's services, each of mine with who called it lately in words (callsView: 3 分钟前 as of now). */
@@ -62,6 +62,10 @@ export function createServicesPage({ list, publish, remove, pause, protocol, wor
       // Only a page of this workbench or of a published service: the view sends what it was given.
       if (m?.type === 'open' && typeof m.url === 'string' && /^https:\/\//.test(m.url)) {
         const routes = [...(accountServices?.items ?? []), ...(accountServices?.shared ?? []), ...(data.items ?? [])]
+        if (direct && m.url !== workbench()) {
+          const local = await direct(m.url).catch(() => undefined)
+          if (local) { open(local); return }
+        }
         const known = routes.find(item => item.url === m.url && typeof item.openUrl === 'string')
         if (known?.openUrl.startsWith('https://')) { open(known.openUrl); return }
         // A service opens through a one-use link that signs this computer's browser in to it (no web sign-in); the plain

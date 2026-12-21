@@ -138,6 +138,8 @@ import { sshOperation } from './ssh-deploy.js'
 import { createSshPage } from './ssh-window.js'
 import { createAddPage } from './add-window.js'
 import { awaitDeviceApproval } from './access-receipt.js'
+import { pathToFileURL } from 'node:url'
+import { sharedStorage } from './storage/index.js'
 import { createServices } from './services.js'
 import { createResidentApprovals } from './resident-service.js'
 import { createCompanyDiskDevice, companyDiskIntentText } from './company/plugin-disk.js'
@@ -2209,6 +2211,7 @@ async function start() {
     onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}),
     // What such a program may ask of linxiq (linxiq/<name> requests; docs/design/plugin-runner.md).
     methods: {
+      sharedStorage: async () => ({ available: true }),
       companyApproval: residentApprovals.approve,
       companyStorage: residentApprovals.storage,
       companyBackup: (params, context) => companies.pluginCopies(params, context, () =>
@@ -2455,7 +2458,7 @@ async function start() {
     }
   }
   // The service workbench (services.js): web services of this computer, opened from anywhere signed in to linxiq.
-  services = createServices({ resident: {
+  services = createServices({ direct: url => storage.direct(url), resident: {
     available: (id, scope) => scope === residents.scope() && residents.running(id) && !!runtime?.hostStatus().online && !control.paused && !stopping,
     request: residentApprovals.request,
   }, onCall: (name, claims) => serviceCalls.count(name, claims), onTurn: (turned, told) => companies.events.turned(turned, told), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
@@ -2509,6 +2512,21 @@ async function start() {
       })
     } finally { await source?.close() }
   }
+  const storage = sharedStorage({
+    home, server: remoteServer, token: () => runtime.hostAccessToken(), controller: desktopController, device: () => hostId,
+    system: SERVICE, enabled: () => Boolean(runtime && settings.server && !settings.pendingLogout && !stopping && !control.paused &&
+      !runtime.hostStatus().accountRequired && !settings.addedBy && !guest && hostId),
+    files: () => settings.connectors?.computer?.files === true,
+    check(peer, ability) {
+      ownerAllows(peer)
+      return !peerGrant(peer) && !agentScopes.limited(peer.deviceId) && !agentScopes.companyOnly(peer.deviceId) &&
+        agentScopes.allows(peer.deviceId,ability)
+    },
+    open: url => openInBrowser(url), service: services.peer,
+    openFolder: path => openInBrowser(pathToFileURL(path).href),
+    history: () => companies.show(),
+  })
+  connectors.connectors.get('computer').tools.set('storage',storage.tool)
   // link_services: an Agent here keeps this computer's services going (services-tool.js); an organization's or an
   // assistance's connection never gets it (connectors.js refuses own tools to a grant).
   connectors.connectors.get('computer').tools.set('services', { name: 'services', description: SERVICES_TOOL.description,
@@ -2516,7 +2534,7 @@ async function start() {
       // A stdio MCP service runs a command here: only with remote commands on (the switch link_command needs).
       commands: () => settings.connectors?.computer?.exec === true }) })
   // Calling the account's services from here without a browser (service-access.js): tokens, local entries, one call.
-  serviceAccess = createServiceAccess({ home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
+  serviceAccess = createServiceAccess({ home, direct: storage.direct, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line) })
   control.services = {
     services: () => services.list(),
@@ -2545,7 +2563,7 @@ async function start() {
     canShare: () => runtime && accountManage.organizationServicesAvailable(),
     // The workbench of the account's Remote (only where it has one: /api/v1/auth/methods says services).
     workbench: () => runtime && accountManage.servicesAvailable() ? new URL('/app/services', remoteServer()).href : undefined,
-    open: openInBrowser, openLink: url => services.openLink(url), log: line => console.log(line),
+    open: openInBrowser, direct: storage.direct, openLink: url => services.openLink(url), log: line => console.log(line),
   })
   // Remote assistance here (assist.js): the device code, the temporary password, invites, who assists now.
   // Above the other windows while someone asks to connect or assists here (assist-banner.js).
@@ -2567,7 +2585,7 @@ async function start() {
     log: line => console.log(line), onChange: () => assistChanged() })
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
-  const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB, openAccessCenter,
+  const desktopWindow = createDesktopWindow({ home, storage: storage.show, viewer, control, service: SERVICE, lab: LAB, openAccessCenter,
     pages: { account: () => accountPage, browsers: () => browsersPage, proxies: () => proxiesPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, add: () => addPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites,
       assist: () => assistHost.page }, log: line => console.warn(line) })
@@ -2740,6 +2758,7 @@ async function start() {
   async function disconnectRemote() {
     const previous = runtime
     runtime = undefined
+    await storage.close()
     await plugins.disconnect().catch(() => {})
     void residents.sync()
     if (!stopping) await companies.sync().catch(error => console.warn(`companies: ${error.message}`))
@@ -2783,6 +2802,7 @@ async function start() {
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { peerSenders.delete(peer.connectionId); terminalSenders.delete(peer.connectionId); terminals.peerClosed(peer.connectionId); companyPeers.delete(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) { void assistHost.refresh(true); if (talkPeers.get(peer.assist.grantId) === peer.connectionId) mirrors.away(peer.assist.grantId) } groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId) },
       methods: {
+        ...storage.methods,
         'link.browserVerification': async (params, peer) => {
           ownerAllows(peer)
           const kind = !peerGrant(peer) && await peerKind(peer.deviceId, peer.signal).catch(() => undefined)
@@ -3583,6 +3603,7 @@ async function start() {
     }
     if (settings.server) {
       refreshToolPermissions(current)
+      void storage.start()
       void agentScopes.start()
       void plugins.pulse().catch(() => {})
       void devicePolicy.start()
@@ -3677,6 +3698,7 @@ async function start() {
     void proxyGateway.stop().catch(() => {})
     browsers.close()
     pet.close()
+    await storage.stop()
     services?.close()
     try { await companies.close().catch(() => {}); await Promise.all([disconnectRemote(), residents.close()]) } finally { clearTimeout(deadline); process.exit(exitCode) }
   }
@@ -3947,6 +3969,8 @@ async function start() {
     return { stopping: true, pid: process.pid }
   }
   control.desktop = {
+    // Compatibility entry opens the local window only. No operation or identity comes from the pipe.
+    companyWindow: () => companies.show(),
     offerHelp: async ({ deviceId, endpointId, physicalDeviceId, invitation }) => {
       const uuid = v => typeof v === 'string' && /^[a-f\d-]{36}$/i.test(v)
       if (typeof deviceId === 'string' && invitation?.phase === 'browser' && uuid(invitation.id) &&

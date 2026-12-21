@@ -452,6 +452,10 @@ impl Desktop {
     /// Only devices and the optional service workbench belong to the home page.
     fn home_tabs(&mut self, ui: &mut Ui, current: &str) {
         let colors = Palette::get(ui);
+        if signed_in(&self.state["status"]) && self.state["status"]["guest"] != true
+            && panel::link_action(ui, "共享存储", ActionTone::Secondary, true).clicked() {
+            emit(json!({ "type": "action", "action": "storage" }));
+        }
         if !self.workbench_available() {
             ui.label(RichText::new("我的设备").color(colors.ink).size(24.0).strong());
             return;

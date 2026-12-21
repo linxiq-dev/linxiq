@@ -1,0 +1,283 @@
+import { DatabaseSync } from 'node:sqlite'
+import { createReadStream, constants, watch } from 'node:fs'
+import { copyFile, link, lstat, mkdir, readdir, realpath, rename, rm } from 'node:fs/promises'
+import { isAbsolute, join, resolve, sep } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { EventEmitter, once } from 'node:events'
+import { digestFile, objectStore } from './objects.js'
+
+const inspect = async file => lstat(file,{bigint:true}).catch(e=>{ if (e.code!=='ENOENT') throw e })
+const stamp = st => [st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':')
+export function keyOf(key) {
+  key=key.replace(/^storage:\/\/\//,'').normalize('NFC')
+  if (!key.includes('/') || /[\\:*?"<>|\p{Cc}]/u.test(key) || Buffer.byteLength(key)>1024 ||
+      key.split('/').some(s=>!s || s.startsWith('.linxiq-') || s==='.DS_Store' || /[. ]$/.test(s) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(s) || Buffer.byteLength(s)>240))
+    throw Error('请选择项目内的文件')
+  return key
+}
+export async function storageEngine({home,api,connect,initial,signal,system=false,mirror,notify=()=>{}}) {
+  await mkdir(home,{recursive:true,mode:0o700})
+  home=await realpath(home)
+  const directory=join(home,'objects'), device=initial.device
+  await mkdir(directory,{recursive:true,mode:0o700})
+  const db=new DatabaseSync(join(home,'manifest.sqlite'))
+  db.exec(`PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,data TEXT);
+    CREATE TABLE IF NOT EXISTS local(path TEXT PRIMARY KEY,stamp TEXT,sha TEXT,rev INTEGER);
+    CREATE INDEX IF NOT EXISTS local_content ON local(sha);
+    CREATE TABLE IF NOT EXISTS prefs(id TEXT PRIMARY KEY,data TEXT);`)
+  const events=new EventEmitter().setMaxListeners(0)
+  const changed=async ms=>{ await once(events,'change',{signal:AbortSignal.any([signal,AbortSignal.timeout(ms)])}).catch(()=>{}); signal.throwIfAborted() }
+  let settings={root:join(home,'共享存储'),lightBytes:1024**2,cacheBytes:2*1024**3,projects:[],...JSON.parse(db.prepare("SELECT data FROM prefs WHERE id='settings'").get()?.data??'{}')}
+  let watcher, timer, interval, closed=false, state, serial=Promise.resolve(), error='', pending=false
+  const rows=new Map()
+  const current=()=>[...rows.values()]
+  const objects=objectStore({directory,api,connect,signal,current,changed,mirror,workspace,
+    routing:()=>({region:state.region,cloud:state.plans?.some(plan=>plan.id===state.tier)})})
+  const record=db.prepare('INSERT OR REPLACE INTO local VALUES(?,?,?,?)')
+  const forget=db.prepare('DELETE FROM local WHERE path=?')
+  function merge(delta) {
+    if (delta.device!==device || delta.workspace!==initial.workspace) throw Error('账号已变化')
+    db.exec('BEGIN')
+    try {
+      if (delta.reset) { db.exec('DELETE FROM entries'); rows.clear() }
+      const put=db.prepare('INSERT OR REPLACE INTO entries VALUES(?,?)')
+      for (const e of delta.items) {
+        keyOf(e.path)
+        rows.set(e.path,e)
+        put.run(e.path,JSON.stringify(e))
+      }
+      db.exec('COMMIT')
+    } catch (e) { db.exec('ROLLBACK'); throw e }
+    const {items,...rest}=delta
+    state=rest
+    if (delta.reset || items.length) events.emit('manifest',{seq:delta.seq,changes:items.map(e=>({path:e.path,rev:e.rev,deletedAt:e.deletedAt,conflictOf:e.conflictOf}))})
+  }
+  merge(initial)
+  const persist=()=>db.prepare("INSERT OR REPLACE INTO prefs VALUES('settings',?)").run(JSON.stringify(settings))
+  async function rootCheck() {
+    const root=settings.root
+    const info=await inspect(root)
+    if (!info?.isDirectory() || await realpath(root)!==root || settings.identity!==info.dev+':'+info.ino) throw Error('共享目录已移动或磁盘离线，已暂停同步')
+  }
+  async function bind(root) {
+    if (root!==join(home,'共享存储') && (root===home || root.startsWith(home+sep))) throw Error('请选择独立的共享目录')
+    if (!isAbsolute(root) || resolve(root)!==root) throw Error('请选择本机绝对路径')
+    // Only adopt an empty, explicitly selected directory. A missing bound volume is never recreated.
+    await mkdir(root,{recursive:true,mode:0o700})
+    if ((await readdir(root)).length || await realpath(root)!==root) throw Error('请选择没有链接的空目录')
+    const info=await inspect(root)
+    db.exec('DELETE FROM local')
+    settings={...settings,root,identity:info.dev+':'+info.ino}
+    persist()
+    watchRoot()
+  }
+  function watchRoot() {
+    watcher?.close()
+    try { watcher=watch(settings.root,{recursive:true},()=>schedule(450)); watcher.on('error',()=>watcher.close()) } catch { /* periodic rescan */ }
+  }
+  async function destination(key) {
+    await rootCheck()
+    const parts=keyOf(key).split('/'), name=parts.pop()
+    let parent=settings.root
+    for (const part of parts) {
+      parent=join(parent,part)
+      if (!await inspect(parent)) await mkdir(parent,{mode:0o700})
+      if (!(await inspect(parent))?.isDirectory() || (await realpath(parent)).normalize('NFC')!==parent.normalize('NFC')) throw Error('目录包含链接或名称冲突')
+    }
+    return join(parent,name)
+  }
+  // A verified editable copy is still a P0 source after a cache eviction.
+  async function workspace(e) {
+    if (system) return
+    const before=db.prepare('SELECT * FROM local WHERE sha=? LIMIT 1').get(e.sha256)
+    if(!before) return
+    const file=await destination(before.path)
+    const info=await inspect(file)
+    if(!info?.isFile() || info.nlink!==1n || stamp(info)!==before.stamp) return
+    return createReadStream(file,{flags:constants.O_RDONLY|(constants.O_NOFOLLOW??0)})
+  }
+  const pinned=e=>e.pin.includes(device)||settings.projects.includes(e.path.split('/')[0])
+  async function publish(key,stream,baseRev) {
+    const path=keyOf(key)
+    if(!Number.isSafeInteger(baseRev) || baseRev<0) throw Error('请指定写入的基础版本')
+    const {size,sha256}=await objects.ingest(stream)
+    return api('put',{path,size,sha256,baseRev})
+  }
+  async function localChanges() {
+    await rootCheck()
+    const previous=new Map(db.prepare('SELECT * FROM local').all().map(r=>[r.path,r]))
+    const seen=new Set(),blocked=[]
+    async function walk(dir,prefix) {
+      if (!(await inspect(dir))?.isDirectory() || (await realpath(dir)).normalize('NFC')!==dir.normalize('NFC'))
+        throw Error('目录已变化')
+      for (const item of await readdir(dir,{withFileTypes:true})) {
+        signal.throwIfAborted()
+        if (item.name.startsWith('.linxiq-') || item.name==='.DS_Store') continue
+        const file=join(dir,item.name), key=(prefix+item.name).normalize('NFC')
+        if (item.isSymbolicLink()) { blocked.push(key+'/');seen.add(key);continue }
+        if (item.isDirectory()) { await walk(file,key+'/'); continue }
+        if (!prefix || !item.isFile()) continue
+        seen.add(key)
+        const before=previous.get(key), st=await inspect(file)
+        if (!st?.isFile() || st.nlink!==1n || before?.stamp===stamp(st)) continue
+        try { keyOf(key) } catch { error='有文件名不支持跨平台同步';continue }
+        const data=await objects.ingest(createReadStream(file,{flags:constants.O_RDONLY|(constants.O_NOFOLLOW??0)}))
+        const after=await inspect(file)
+        if (!after || stamp(after)!==stamp(st)) continue
+        const e=rows.get(key)
+        let rev=before?.rev??0
+        if (e && !e.deletedAt && e.sha256===data.sha256) rev=e.rev
+        else if (before?.sha!==data.sha256) {
+          const written=await api('put',{path:key,baseRev:rev,size:data.size,sha256:data.sha256})
+          rev=written.rev
+          if (written.conflictOf) {
+            // Keep the changed bytes under their new name before restoring the winning revision.
+            const conflict=await destination(written.path)
+            await copyFile(data.file,conflict,constants.COPYFILE_EXCL)
+            record.run(written.path,stamp(await inspect(conflict)),data.sha256,rev)
+            rev=before?.rev??0
+          }
+        }
+        record.run(key,stamp(st),data.sha256,rev)
+      }
+    }
+    await walk(settings.root,'')
+    await rootCheck()
+    for (const [key,before] of previous) if (!seen.has(key) && !blocked.some(prefix=>key.startsWith(prefix))) {
+      const e=rows.get(key)
+      if (e && !e.deletedAt && e.rev===before.rev) {
+        try { await api('edit',{path:key,action:'delete',baseRev:before.rev}) }
+        catch (err) { if (err.code!=='STORAGE_CHANGED') throw err }
+      }
+      forget.run(key)
+    }
+  }
+  async function materialize(e,force=false) {
+    const before=db.prepare('SELECT * FROM local WHERE path=?').get(e.path)
+    const hydrate=!e.deletedAt && (force || before && before.sha===e.sha256 && e.updatedBy===device || pinned(e) || e.size<=settings.lightBytes)
+    if (!before && !hydrate) return
+    if (before && !e.deletedAt && before.sha===e.sha256 && hydrate) {
+      if (before.rev!==e.rev) record.run(e.path,before.stamp,before.sha,e.rev)
+      return
+    }
+    const file=await destination(e.path)
+    const content=hydrate?await objects.get(e,device):null
+    if (file!==await destination(e.path)) throw Error('路径已变化')
+    const st=await inspect(file)
+    if (st && (!before || before.stamp!==stamp(st))) return
+    const tmp=join(settings.root,'.linxiq-new-'+randomUUID())
+    const backup=join(settings.root,'.linxiq-save-'+randomUUID())
+    // Fully prepare the new bytes before changing the visible tree. A crash after
+    // moving aside a file must never turn into a new user deletion on restart.
+    if (content) await copyFile(content.file,tmp,constants.COPYFILE_EXCL)
+    try {
+      forget.run(e.path)
+      if (st) {
+        await rename(file,backup)
+        if (await digestFile(backup)!==before.sha) {
+          await copyFile(backup,file,constants.COPYFILE_EXCL)
+          throw Error('文件正在编辑，稍后重试')
+        }
+      }
+      if (content) {
+        try { await link(tmp,file) }
+        catch (problem) {
+          if (!['EPERM','EXDEV','ENOTSUP'].includes(problem.code)) throw problem
+          await copyFile(tmp,file,constants.COPYFILE_EXCL)
+        }
+        await rm(tmp)
+        record.run(e.path,stamp(await inspect(file)),e.sha256,e.rev)
+      }
+      if (st) await rm(backup)
+    } finally { if(content) await rm(tmp,{force:true}) }
+  }
+  async function trim() {
+    const files=[]
+    let total=0
+    for (const name of await readdir(directory)) if (/^[a-f0-9]{64}$/.test(name)) {
+      const st=await inspect(join(directory,name))
+      if (st) { files.push({name,time:Number(st.mtimeMs),size:Number(st.size)}); total+=Number(st.size) }
+    }
+    const byHash=new Map()
+    for (const entry of current()) {
+      if (!byHash.has(entry.sha256)) byHash.set(entry.sha256,[])
+      byHash.get(entry.sha256).push(entry)
+    }
+    for (const f of files.sort((a,b)=>a.time-b.time)) {
+      const linked=byHash.get(f.name)??[]
+      if (linked.length && (total<=settings.cacheBytes || linked.some(pinned))) continue
+      if (Date.now()-f.time<60000) continue
+      if (!mirror && linked.some(e=>e.replicas.includes(device))) {
+        const e=linked[0]
+        try { await api('edit',{action:'release',path:e.path,baseRev:e.rev}) } catch { continue }
+      }
+      await rm(join(directory,f.name),{force:true})
+      total-=f.size
+    }
+  }
+  const queue=fn=>{
+    const task=serial.then(()=>{ signal.throwIfAborted(); if (closed) throw Error('已停止'); return fn() })
+    serial=task.catch(()=>{})
+    return task
+  }
+  const refresh=async()=>merge(await api('tree',{since:state.seq}))
+  const sync=()=>queue(async()=>{
+    error=''
+    if (!system) await localChanges()
+    await refresh()
+    const sent=new Set(), wanted=new Set(state.wanted)
+    // Answer pending bridge requests before waiting for a different device's cold files.
+    for (const e of current().sort((a,b)=>Number(wanted.has(b.sha256))-Number(wanted.has(a.sha256)))) {
+      signal.throwIfAborted()
+      if (!mirror && e.replicas.includes(device) && !e.replicas.includes('cloud:'+state.tier) && !sent.has(e.sha256) &&
+          (wanted.has(e.sha256) || state.tier!=='bridge' && !e.deletedAt)) {
+        sent.add(e.sha256)
+        try { await objects.push(e) } catch { error='部分文件等待云端同步' }
+      }
+    }
+    if (!system) for (const e of current()) {
+      signal.throwIfAborted()
+      try { await materialize(e) } catch { error='部分文件等待同步，请检查副本电脑与目录权限' }
+    }
+    await trim()
+    notify()
+  })
+  function schedule(ms=80) {
+    if (closed || pending) return
+    pending=true
+    timer=setTimeout(()=>{ pending=false; void sync().catch(()=>{error='同步已暂停，请检查共享目录、网络和权限'}) },ms)
+    timer.unref?.()
+  }
+  if (!system) {
+    if (!settings.identity) await bind(settings.root)
+    else watchRoot()
+  }
+  interval=setInterval(()=>schedule(),30000).unref()
+  const status=()=>({...state,settings:{...settings,defaultRoot:settings.root===join(home,'共享存储')},error,items:current()})
+  function entry(key) {
+    const e=rows.get(keyOf(key))
+    if (!e || e.deletedAt) throw Error('文件不在共享目录中')
+    return e
+  }
+  return {sync,events,status,objects,entry,device,
+    wake(){events.emit('change'); schedule()},
+    get:async key=>{const e=entry(key); return {...await objects.get(e,device),entry:e}},
+    put:(key,stream,baseRev)=>queue(async()=>{const e=await publish(key,stream,baseRev);await refresh();schedule();return e}),
+    edit:data=>queue(async()=>{const e=await api('edit',data);await refresh();schedule();return e}),
+    async configure(data) {
+      return queue(async()=>{
+        if (data.root && data.root!==settings.root) {
+          if (system) throw Error('请在个人会话中更换目录')
+          await bind(data.root)
+        }
+        for (const key of ['cacheBytes','lightBytes']) if (Number.isSafeInteger(data[key]) && data[key]>=0) settings[key]=data[key]
+        if (Array.isArray(data.projects) && data.projects.every(x=>typeof x==='string'&&!x.includes('/'))) settings.projects=data.projects
+        if (data.tier && data.tier!==state.tier) await api('plan',{tier:data.tier})
+        persist(); schedule()
+        return {ok:true}
+      })
+    },
+    async close(){closed=true;clearTimeout(timer);clearInterval(interval);watcher?.close();await serial;db.close()}
+  }
+}

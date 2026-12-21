@@ -643,6 +643,7 @@ export function createPluginRunner({
   const env = {
     ...((process.platform === 'win32' && process.env.SystemRoot) ? { SystemRoot: process.env.SystemRoot } : {}),
     LINXIQ_PLUGIN_HOME: workingDirectory,
+    ...(resident && pluginId === 'company' && methods.sharedStorage ? { LINXIQ_SHARED_STORAGE: '1' } : {}),
     LINXIQ_PLUGIN_CONFIG: configFile ? resolve(configFile) : join(workingDirectory, 'config.json'),
   }
   const limits = [requestTimeoutMs, callTimeoutMs, resourceTimeoutMs, eventTimeoutMs, restartBaseMs, restartMaxMs, memoryEveryMs, pingEveryMs, stopMs]

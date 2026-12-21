@@ -88,7 +88,7 @@ export function createAccessCenter({ account, read, open }) {
 const accountScope = status => JSON.stringify([status.configured, status.accountRequired, status.account, status.server, status.guest])
 
 /** Hosts the native device and settings window. Only its fixed, local actions are dispatched. */
-export function createDesktopWindow({ home, viewer, control, service, lab, openAccessCenter, pages = {}, log = () => {} }) {
+export function createDesktopWindow({ storage, home, viewer, control, service, lab, openAccessCenter, pages = {}, log = () => {} }) {
   let current
   const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'assist', 'access', 'general', 'about', 'connections', 'browsers', 'proxies', 'agents', 'plugins', 'conventions', 'flows', 'vault', 'ssh', 'add', 'services', 'workbench'])
   const oldAccessTab = tab => tab === 'permissions' || tab === 'security'
@@ -236,6 +236,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, openA
       try {
         let result
         switch (request.action) {
+          case 'storage': await storage(); break
           case 'refresh': await refresh(); break
           case 'view':
             if (typeof request.device !== 'string') throw new Error('无法识别该设备')

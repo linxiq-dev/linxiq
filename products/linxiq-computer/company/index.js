@@ -99,7 +99,7 @@ export function companyEnrollment(request, log) {
 /** The pages, beside the runtime as it is shipped; in a checkout, where the SDK keeps them. */
 export function pagesFile() {
   const shipped = join(dirname(process.argv[1] ?? '.'), 'company', 'index.html')
-  return existsSync(shipped) ? shipped : fileURLToPath(new URL('../../../core/sdk/company/ui/index.html', import.meta.url))
+  return existsSync(shipped) ? shipped : fileURLToPath(new URL('./history.html', import.meta.url))
 }
 
 /**
@@ -249,7 +249,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     }
     throw companyError('USE_WEB_APPROVAL', '旧版 AI 公司网页已移除。请使用公司插件的网页重新核对操作并发起邮件批准。')
   }
-  const companyNotes = notes && createCompanyNotes({ notes, request: where.request, sign, busy: () => false, open: () => {}, log })
+  const companyNotes = notes && createCompanyNotes({ notes, request: where.request, sign, busy: () => false, open: (id, path) => show('/c/' + id + path), log })
 
   async function places() {
     const all = await where.list({ fresh: true })
