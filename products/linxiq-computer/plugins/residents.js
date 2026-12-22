@@ -124,6 +124,11 @@ export function createResidents({ home, service = false, identity, methods = {},
       onResourceNotification: onNotify, onToolsChanged: () => onNotify?.({ method: TOOLS_CHANGED }),
       resident: { runner: { ...runner, spawn, methods: guarded } } })
     try { await host.start() } catch (error) { lifecycle = undefined; await host.close().catch(() => {}); throw error }
+    // Retire the legacy resident AI company plugin automatically on upgrade.
+    if (host.has('company')) {
+      await host.admin('remove', { id: 'company' }).catch(() => host.admin('disable', { id: 'company' }).catch(() => {}))
+      log('resident plugins: retired legacy company plugin')
+    }
     instance = host
     instanceId = randomUUID()
     scope = key
@@ -152,6 +157,7 @@ export function createResidents({ home, service = false, identity, methods = {},
     return instance
   })
   async function install(req) {
+    if (req.params?.id === 'company') throw new Error('旧版 AI 公司插件已下线，请使用共享存储与共享服务')
     const host = await ready(req.scope)
     return req.action === 'installCatalog'
       ? distribution.install(host, { directory: root, server: req.server, id: req.params?.id, resident: true })
@@ -170,9 +176,10 @@ export function createResidents({ home, service = false, identity, methods = {},
     const theirs = await person(req).catch(error => { if (NOT_THERE.includes(error?.code)) return undefined; throw error })
     if (theirs && !here) return theirs
     const ours = await distribution.list(here ?? { status: async () => ({ plugins: [] }), matchesCatalog: () => false }, { directory: root, server: req.server })
-    if (!theirs) return ours
-    const own = new Map(ours.items.filter(item => here.has(item.id)).map(item => [item.id, item]))
-    return { ...theirs, items: theirs.items.map(item => own.get(item.id) ?? item) }
+    const filterCompany = list => ({ ...list, items: (list.items ?? []).filter(item => item.id !== 'company') })
+    if (!theirs) return filterCompany(ours)
+    const own = new Map(ours.items.filter(item => here.has(item.id) && item.id !== 'company').map(item => [item.id, item]))
+    return filterCompany({ ...theirs, items: theirs.items.map(item => own.get(item.id) ?? item) })
   }
   async function admin(req, here, person) {
     const { action, params = {} } = req

@@ -2554,7 +2554,7 @@ async function start() {
   // link_services: an Agent here keeps this computer's services going (services-tool.js); an organization's or an
   // assistance's connection never gets it (connectors.js refuses own tools to a grant).
   connectors.connectors.get('computer').tools.set('services', { name: 'services', description: SERVICES_TOOL.description,
-    inputSchema: SERVICES_TOOL.inputSchema, own: createServicesTool({ services: () => (runtime ? services : undefined), access: () => (runtime ? serviceAccess : undefined), companyDisk: companyDiskHere,
+    inputSchema: SERVICES_TOOL.inputSchema, own: createServicesTool({ services: () => (runtime ? services : undefined), access: () => (runtime ? serviceAccess : undefined),
       // A stdio MCP service runs a command here: only with remote commands on (the switch link_command needs).
       commands: () => settings.connectors?.computer?.exec === true }) })
   // Calling the account's services from here without a browser (service-access.js): tokens, local entries, one call.
@@ -2672,20 +2672,7 @@ async function start() {
     },
   })
   control.updates = autoUpdate
-  // A desktop upgrade also brings the matching resident to already enabled
-  // companies. No new installation or activation, no automatic permission changes.
-  const canUpdateCompany = () => {
-    if (LAB || stopping || !runtime?.hostStatus().online || control.paused || agentRuntime?.working ||
-        settings.autoUpdate === false || process.env.LINXIQ_AUTO_UPDATE === '0') return false
-    const now = control.status()
-    return !now.active && !now.terminals && !now.desktop?.agentActive && !now.desktop?.agentRunning &&
-      now.screen?.holder !== 'human' && !screenHost.views().length && !viewer.list().length &&
-      !['installing','restarting','downloading'].includes(now.update?.state)
-  }
-  const updateCompany = () => void residents.updateCompany(COMPANY_PLUGIN_VERSION, canUpdateCompany)
-    .catch(() => console.warn('公司插件尚未完成配套更新，请在插件中心查看版本。'))
-  setTimeout(updateCompany, 35_000).unref()
-  setInterval(updateCompany, 5 * 60_000).unref()
+  // Legacy resident AI company auto-update has been retired.
   // The desktop pet 小糯米 (pet.js): off until the person switches it on in the tray; its frames download on demand.
   // They are read openly or with this computer's device sign-in (a credential of its own, like the sign-in check).
   const petAuthorization = async () => {
@@ -5309,8 +5296,6 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       agentsElsewhere: healed((link, deviceId, params, signal) => askElsewhere(agentsOver(link, deviceId), params, signal)),
       agentName, command: commandOfThis(),
       feedback: healed((link, method, path, body) => link.shared ? link.server(method, path, body) : serverRequest(link, method, path, body)),
-      // The account's AI companies, as this Agent sees them (company-tool.js), and its waiting for work there.
-      ...(membership ? { membership } : {}),
       // Standard MCP Resources & Subscriptions over plugin:<id> connectors.
       resources: healed(askPlugin),
       subscribeResource: heldSubscriptions.subscribe,

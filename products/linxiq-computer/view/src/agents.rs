@@ -91,7 +91,7 @@ impl Agents {
                 self.policy_revision = revision;
                 self.policy = self.policy_device.as_ref().map(|_| {
                     if sharing["policy"].is_object() { sharing["policy"].clone() }
-                    else { json!({"remote": true, "company": true, "access": "full", "programs": {}}) }
+                    else { json!({"remote": true, "company": false, "access": "full", "programs": {}}) }
                 });
             }
             self.state = Some(message);
@@ -128,11 +128,9 @@ impl Agents {
                 panel::section(ui, "这台电脑上的 Agent");
                 panel::card(ui, false, |ui| {
                     let mut remote = policy["remote"].as_bool().unwrap_or(false);
-                    let mut companies = policy["company"].as_bool().unwrap_or(false);
                     ui.checkbox(&mut remote, "允许本人其他设备调用");
-                    ui.checkbox(&mut companies, "允许本人创建的公司使用");
                     policy["remote"] = json!(remote);
-                    policy["company"] = json!(companies);
+                    policy["company"] = json!(false);
                     ui.horizontal_wrapped(|ui| {
                         ui.label("默认权限");
                         for (id, label) in [("full","完全访问"), ("folder","限工作区"), ("read","只读")] {
@@ -140,21 +138,9 @@ impl Agents {
                         }
                     });
                     if policy["access"] == "full" || policy["programs"].as_object().is_some_and(|v| v.values().any(|a| a == "full")) {
-                        ui.weak("完全访问可运行命令、联网及修改目录外的文件。已接入的微信和定时任务沿用员工权限。");
+                        ui.weak("完全访问可运行命令、联网及修改目录外的文件。");
                     }
                     ui.weak("接入时会一并保存这里的设置。以后接入的程序自动沿用，随时可以修改。");
-                    if companies {
-                        if state["sharing"]["policy"]["company"] != true {
-                            ui.weak("启用后，自己公司现有的员工和近 30 天内授权到期的员工，会在允许范围内继续工作，直到你停用或收回。");
-                        }
-                        if let Some(root) = state["workspace"].as_str() {
-                            ui.label(format!("公司目录 · {root}"));
-                            ui.weak("每家公司各用一个文件夹，员工工作区放在公司目录下。");
-                            if panel::link_action(ui, "选择其他文件夹", ActionTone::Secondary, !busy).clicked() {
-                                send = Some(json!({"type":"companyRoot"}));
-                            }
-                        }
-                    }
                     let changed = *policy != state["sharing"]["policy"];
                     ui.horizontal_wrapped(|ui| {
                         let label = if state["sharing"]["policy"].is_null() { "启用这些设置" } else { "保存设置" };
@@ -166,7 +152,7 @@ impl Agents {
                 });
                 ui.add_space(10.0);
             } else {
-                ui.weak("登录并联网后可设置其他设备和公司如何使用本机 Agent。");
+                ui.weak("登录并联网后可设置其他设备如何使用本机 Agent。");
             }
             let settings_to_save = self.policy.clone().filter(|p| *p != state["sharing"]["policy"]);
             let agents: Vec<Value> = state["agents"].as_array().cloned().unwrap_or_default().into_iter().filter(shown).collect();
