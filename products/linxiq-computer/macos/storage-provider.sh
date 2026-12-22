@@ -21,9 +21,9 @@ cat > "$host/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 target="$(uname -m)-apple-macos12"
-swiftc -O -target "$target" -parse-as-library "$src/StorageDomain.swift" -o "$helper"
+swiftc -O -target "$target" -parse-as-library "$src/StorageChannel.swift" "$src/StorageDomain.swift" -o "$helper"
 swiftc -O -target "$target" -application-extension -parse-as-library -module-name LinxiqStorage -emit-executable \
-  "$src/StorageProvider.swift" -Xlinker -e -Xlinker _NSExtensionMain -o "$out/Contents/MacOS/LinxiqStorage"
+  "$src/StorageChannel.swift" "$src/StorageProvider.swift" -Xlinker -e -Xlinker _NSExtensionMain -o "$out/Contents/MacOS/LinxiqStorage"
 cat > "$out/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

@@ -252,6 +252,9 @@ for item in "$storage_host" "$storage_host/Contents/PlugIns/LinxiqStorage.appex"
         e["com.apple.security.app-sandbox"] !== true || e["com.apple.security.network.client"] !== true)
       throw Error("共享存储组件缺少应用组或沙盒权限")'
 done
+# Exercise dyld and App Sandbox startup without accessing an account,
+# registering a domain, opening a window or changing the user's election.
+"$storage_host/Contents/MacOS/linxiq-storage" --check-startup </dev/null
 codesign --verify --deep --strict "$app"
 
 if [ "$mode" = --dmg ]; then

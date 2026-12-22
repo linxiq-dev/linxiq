@@ -66,11 +66,58 @@ private struct Manifest: Decodable {
     }
 }
 
-private final class Source {
+private final class Source: NSObject, NSFileProviderServiceSource, NSXPCListenerDelegate, StorageChannel {
     let domain: NSFileProviderDomain
     let session = URLSession(configuration: .ephemeral)
-    init(_ domain: NSFileProviderDomain) { self.domain = domain }
+    private let lock = NSLock()
+    private var parameters: Connection?
+    private weak var owner: NSXPCConnection?
+    private let listener = NSXPCListener.anonymous()
+    var serviceName: NSFileProviderServiceName { storageServiceName }
+    var isRestricted: Bool { true }
+    init(_ domain: NSFileProviderDomain) {
+        self.domain = domain
+        super.init()
+        listener.delegate = self
+        listener.resume()
+    }
+    func makeListenerEndpoint() throws -> NSXPCListenerEndpoint { listener.endpoint }
+    func listener(_ listener: NSXPCListener, shouldAcceptNewConnection client: NSXPCConnection) -> Bool {
+        guard #available(macOS 13, *) else { return false }
+        do { try requireSignedPeer(client) } catch { return false }
+        client.exportedInterface = NSXPCInterface(with:StorageChannel.self)
+        client.exportedObject = self
+        client.invalidationHandler = { [weak self, weak client] in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            if self.owner === client { self.parameters = nil; self.owner = nil }
+        }
+        client.resume()
+        return true
+    }
+    func configure(_ id: String, parameters data: Data, reply: @escaping (Bool) -> Void) {
+        guard id == domain.identifier.rawValue, data.count <= 1024, let peer = NSXPCConnection.current(),
+              let c = try? JSONDecoder().decode(Connection.self,from:data),
+              c.base.range(of:"^http://127[.]0[.]0[.]1:[0-9]{1,5}$",options:.regularExpression) != nil,
+              c.token.range(of:"^[a-zA-Z0-9_-]{43}$",options:.regularExpression) != nil else { reply(false); return }
+        lock.lock()
+        owner = peer
+        parameters = c
+        lock.unlock()
+        reply(true)
+    }
+    func close() {
+        listener.invalidate()
+        session.invalidateAndCancel()
+    }
     func connection() throws -> Connection {
+        if #available(macOS 13, *) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard owner != nil, let parameters else { throw offline }
+            return parameters
+        }
         guard let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.linxiq.desktop.storage") else { throw offline }
         let file = dir.appendingPathComponent(domain.identifier.rawValue + ".json")
         return try JSONDecoder().decode(Connection.self, from: Data(contentsOf: file))
@@ -81,6 +128,7 @@ private final class Source {
         return try JSONDecoder().decode(Manifest.self, from: data)
     }
     func item(_ id: ID) async throws -> Entry {
+        if id == .rootContainer { return Entry("") }
         guard let entry = try await tree().entries[id] else { throw missing }
         return entry
     }
@@ -123,10 +171,16 @@ private final class Listing: NSObject, NSFileProviderEnumerator {
 }
 
 @objc(StorageProvider)
-final class StorageProvider: NSObject, NSFileProviderReplicatedExtension {
+final class StorageProvider: NSObject, NSFileProviderReplicatedExtension, NSFileProviderServicing {
     private let source: Source
     required init(domain: NSFileProviderDomain) { source = Source(domain) }
-    func invalidate() { source.session.invalidateAndCancel() }
+    func invalidate() { source.close() }
+    func supportedServiceSources(for itemIdentifier: NSFileProviderItemIdentifier,
+        completionHandler: @escaping ([NSFileProviderServiceSource]?, Error?) -> Void) -> Progress {
+        if #available(macOS 13, *), itemIdentifier == .rootContainer { completionHandler([source],nil) }
+        else { completionHandler([],nil) }
+        return Progress(totalUnitCount:0)
+    }
     func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
         Listing(source, containerItemIdentifier)
     }

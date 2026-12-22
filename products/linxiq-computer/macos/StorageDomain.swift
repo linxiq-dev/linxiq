@@ -12,6 +12,7 @@ import CoreServices
     }
 
     static func main() async {
+        if CommandLine.arguments.dropFirst().first == "--check-startup" { return }
         do { try await serve() }
         catch {
             let e = error as NSError
@@ -20,17 +21,23 @@ import CoreServices
     }
 
     static func serve() async throws {
-        guard CommandLine.arguments.count == 2, let first = readLine(),
-              let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.linxiq.desktop.storage")
-        else { status("unavailable"); return }
+        guard CommandLine.arguments.count == 2, let first = readLine() else { return }
         let id = CommandLine.arguments[1]
         guard id.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { return }
-        let file = group.appendingPathComponent(id + ".json")
         let data = Data(first.utf8)
-        try data.write(to: file, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions:0o600], ofItemAtPath:file.path)
+        var legacy: URL?
+        var channel: NSXPCConnection?
         defer {
-            if (try? Data(contentsOf:file)) == data { try? FileManager.default.removeItem(at:file) }
+            channel?.invalidate()
+            if let file = legacy, (try? Data(contentsOf:file)) == data { try? FileManager.default.removeItem(at:file) }
+        }
+        if #unavailable(macOS 13) {
+            guard let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.linxiq.desktop.storage")
+            else { status("unavailable"); return }
+            let file = group.appendingPathComponent(id + ".json")
+            try data.write(to:file,options:.atomic)
+            try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)
+            legacy = file
         }
         // Register the nested bundle without changing the user's extension setting.
         LSRegisterURL(Bundle.main.bundleURL as CFURL, false)
@@ -46,10 +53,34 @@ import CoreServices
                 var state = "disabled"
                 if enabled {
                     do {
+                        if #available(macOS 13, *) {
+                            if channel == nil {
+                                guard let service = try await manager.service(named:storageServiceName, for:.rootContainer) else { throw NSFileProviderError(.serverUnreachable) }
+                                let c = try await service.fileProviderConnection()
+                                c.remoteObjectInterface = NSXPCInterface(with:StorageChannel.self)
+                                try requireSignedPeer(c)
+                                c.resume()
+                                channel = c
+                            }
+                            let accepted: Bool = await withCheckedContinuation { continuation in
+                                guard let proxy = channel?.remoteObjectProxyWithErrorHandler({ _ in continuation.resume(returning:false) }) as? StorageChannel else {
+                                    continuation.resume(returning:false); return
+                                }
+                                proxy.configure(id,parameters:data) { continuation.resume(returning:$0) }
+                            }
+                            if !accepted { throw NSFileProviderError(.serverUnreachable) }
+                        }
                         try await manager.signalEnumerator(for:.workingSet)
                         try await manager.signalEnumerator(for:.rootContainer)
                         state = "ready"
-                    } catch { state = "unavailable" }
+                    } catch {
+                        channel?.invalidate()
+                        channel = nil
+                        state = "unavailable"
+                    }
+                } else {
+                    channel?.invalidate()
+                    channel = nil
                 }
                 if state != last { status(state); last = state }
             } else if last == "ready" && line.hasPrefix("evict\t") {
