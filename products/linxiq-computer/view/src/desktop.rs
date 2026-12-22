@@ -2203,13 +2203,26 @@ mod theme_tests {
         }));
         let rendered = draw_at_minimum_width(&mut desktop);
         assert!(contains(&rendered, "打开目录"));
+        assert!(contains(&rendered, "总容量 220 GB"));
         assert!(contains(&rendered, "HOME-PC"));
-        assert!(contains(&rendered, "linux-nas"));
         assert!(contains(&rendered, "D:\\linxiq-pool"));
         assert!(!contains(&rendered, "文件与项目"));
         assert!(!contains(&rendered, "设备与供盘"));
         assert!(!contains(&rendered, "项目授权"));
         assert!(!contains(&rendered, "云端方案"));
+
+        let context = egui::Context::default();
+        panel::configure(&context);
+        context.set_theme(egui::ThemePreference::Light);
+        let tall = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 680.0))),
+                ..Default::default()
+            },
+            |ui| desktop.draw(ui),
+        );
+        assert!(contains(&tall, "其他设备 · 1"));
+        assert!(contains(&tall, "linux-nas"));
     }
 
     #[test]
