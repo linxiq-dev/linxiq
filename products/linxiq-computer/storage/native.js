@@ -19,20 +19,29 @@ export function startProvider({scope,http,engine,signal}) {
   // A new outer .app can be visible in PlugInKit before File Provider
   // knows its host. Only repair after the host has registered itself and
   // failed to connect, never on a disabled domain or after a helper exit.
+  // After replacement LaunchServices may remove the initial registration
+  // while it scans the containing app. Even a successful -a is not proof of
+  // readiness. Ask the host again after discovery, with a bounded late retry.
+  const registrationDelays=[1500,9000,5000,70000]
   let registration, attempts=0
   function providerStatus(value) {
     if(signal.aborted) return
     if(value==='register') {
-      setState('unavailable')
-      if(registration || attempts>=2) return
+      if(registration) return
+      if(attempts>=registrationDelays.length) { setState('unavailable'); return }
+      const delay=registrationDelays[attempts++]
+      setState('starting')
       registration=setTimeout(()=>{
         if(signal.aborted || !child) return
         const extension=join(contents,'PlugIns/LinxiqStorage.appex')
         execFile('/usr/bin/pluginkit',['-a',extension],{signal,timeout:5000},()=>{
-          registration=undefined
-          if(!signal.aborted && child) line('sync')
+          if(signal.aborted || !child || state!=='starting') return
+          registration=setTimeout(()=>{
+            registration=undefined
+            if(!signal.aborted && child) line('sync')
+          },1200).unref()
         })
-      },attempts++===0?1500:15000).unref()
+      },delay).unref()
     } else if(['ready','disabled','unavailable'].includes(value)) {
       clearTimeout(registration)
       registration=undefined
