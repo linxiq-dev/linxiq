@@ -410,21 +410,22 @@ impl Storage {
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         for seg in &segments {
-                            ui.horizontal(|ui| {
+                            let tip = format!("{}：已用 {} / {}", seg.label, human_bytes(seg.used), human_bytes(seg.quota));
+                            let resp = ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 panel::dot(ui, seg.color);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}  {}（已用 {}）",
-                                        seg.label,
-                                        human_bytes(seg.quota),
-                                        human_bytes(seg.used)
-                                    ))
-                                    .size(12.0)
-                                    .color(colors.ink),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{}  {}", seg.label, human_bytes(seg.quota)))
+                                            .size(12.0)
+                                            .color(colors.ink),
+                                    )
+                                    .truncate(),
                                 );
                             });
+                            resp.response.on_hover_text(tip);
                         }
                     });
                 }
@@ -452,45 +453,48 @@ impl Storage {
             };
 
             panel::card(ui, true, |ui| {
-                ui.horizontal_top(|ui| {
+                let row_w = ui.available_width();
+                ui.horizontal(|ui| {
                     let icon = if local_headless || local_platform == "linux" { Icon::Server } else { Icon::Computer };
                     panel::tile(ui, icon, true);
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(self_name).color(colors.ink).strong().size(15.0));
-                            panel::chip(ui, "本机", Tone::Accent);
-                            panel::chip(ui, &platform_label(local_platform, local_headless), Tone::Neutral);
-                            panel::chip(
-                                ui,
-                                if local_providing { "提供存储" } else { "不提供存储" },
-                                if local_providing { Tone::Success } else { Tone::Neutral },
-                            );
-                        });
-                        ui.add_space(4.0);
-                        if local_providing {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("目录").weak().size(12.0));
-                                ui.label(RichText::new(local_dir).color(colors.ink).size(12.5));
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("容量").weak().size(12.0));
-                                ui.label(
-                                    RichText::new(format!("{} / {}", human_bytes(local_used), human_bytes(local_quota)))
-                                        .color(colors.ink)
-                                        .strong()
-                                        .size(12.5),
-                                );
-                            });
-                        } else {
-                            ui.label(RichText::new("不提供本机存储").weak().size(12.0));
-                        }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.set_max_width((row_w - 110.0).max(160.0));
+                        ui.label(RichText::new(self_name).color(colors.ink).strong().size(15.0));
+                        panel::chip(ui, "本机", Tone::Accent);
+                        panel::chip(ui, &platform_label(local_platform, local_headless), Tone::Neutral);
+                        panel::chip(
+                            ui,
+                            if local_providing { "提供存储" } else { "不提供存储" },
+                            if local_providing { Tone::Success } else { Tone::Neutral },
+                        );
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let editing = self.editing_node.as_deref() == Some(self_device);
                         if panel::link_action(ui, if editing { "收起" } else { "配置" }, ActionTone::Primary, !busy).clicked() {
                             self.begin_edit(self_device, settings, None);
                         }
                     });
+                });
+                ui.add_space(6.0);
+                ui.indent("local_storage_meta", |ui| {
+                    if local_providing {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("目录").weak().size(12.0));
+                            ui.add(egui::Label::new(RichText::new(local_dir).color(colors.ink).size(12.5)).truncate())
+                                .on_hover_text(local_dir);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("容量").weak().size(12.0));
+                            ui.label(
+                                RichText::new(format!("{} / {}", human_bytes(local_used), human_bytes(local_quota)))
+                                    .color(colors.ink)
+                                    .strong()
+                                    .size(12.5),
+                            );
+                        });
+                    } else {
+                        ui.label(RichText::new("不提供本机存储").weak().size(12.0));
+                    }
                 });
 
                 if self.editing_node.as_deref() == Some(self_device) {
@@ -503,6 +507,7 @@ impl Storage {
                 ui.add_space(12.0);
                 panel::section(ui, &format!("其他设备 · {}", other_nodes.len()));
                 panel::card(ui, false, |ui| {
+                    let row_w = ui.available_width();
                     for (idx, node) in other_nodes.iter().enumerate() {
                         if idx > 0 {
                             divider(ui);
@@ -521,12 +526,13 @@ impl Storage {
                         let root = node["root"].as_str().unwrap_or("");
                         let dir = if !store_dir.is_empty() { store_dir } else { root };
 
-                        ui.horizontal_top(|ui| {
+                        ui.horizontal(|ui| {
                             let icon = if headless || node["platform"] == "linux" { Icon::Server } else { Icon::Computer };
                             panel::tile(ui, icon, online);
                             ui.vertical(|ui| {
+                                ui.set_max_width((row_w - 110.0).max(160.0));
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(name).color(colors.ink).strong().size(14.0));
+                                    ui.add(egui::Label::new(RichText::new(name).color(colors.ink).strong().size(14.0)).truncate());
                                     panel::chip(ui, &platform, Tone::Neutral);
                                     panel::chip(
                                         ui,
@@ -541,12 +547,13 @@ impl Storage {
                                     } else {
                                         format!("{} / {}", human_bytes(used), human_bytes(quota))
                                     };
-                                    ui.label(RichText::new(detail).weak().size(12.0));
+                                    ui.add(egui::Label::new(RichText::new(&detail).weak().size(12.0)).truncate())
+                                        .on_hover_text(detail);
                                 } else {
                                     ui.label(RichText::new("不提供存储").weak().size(12.0));
                                 }
                             });
-                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let editing = self.editing_node.as_deref() == Some(dev_id);
                                 if panel::link_action(ui, if editing { "收起" } else { "配置" }, ActionTone::Primary, !busy && online).clicked() {
                                     self.begin_edit(dev_id, node, None);

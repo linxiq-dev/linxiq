@@ -2205,6 +2205,7 @@ mod theme_tests {
         assert!(contains(&rendered, "打开目录"));
         assert!(contains(&rendered, "总容量 220 GB"));
         assert!(contains(&rendered, "HOME-PC"));
+        assert!(contains(&rendered, "配置"));
         assert!(contains(&rendered, "D:\\linxiq-pool"));
         assert!(!contains(&rendered, "文件与项目"));
         assert!(!contains(&rendered, "设备与供盘"));
