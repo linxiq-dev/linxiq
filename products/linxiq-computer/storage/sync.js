@@ -8,6 +8,8 @@ import { digestFile, objectStore } from './objects.js'
 
 const inspect = async file => lstat(file,{bigint:true}).catch(e=>{ if (e.code!=='ENOENT') throw e })
 const stamp = st => [st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':')
+export const STORAGE_MODES = ['on-demand','cache','projects','backup']
+export const isHeadlessEnv = () => process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
 export function keyOf(key) {
   key=key.replace(/^storage:\/\/\//,'').normalize('NFC')
   if (!key.includes('/') || /[\\:*?"<>|\p{Cc}]/u.test(key) || Buffer.byteLength(key)>1024 ||
@@ -15,11 +17,11 @@ export function keyOf(key) {
     throw Error('请选择项目内的文件')
   return key
 }
-export async function storageEngine({home,api,connect,initial,signal,system=false,mirror,notify=()=>{}}) {
+export async function storageEngine({home,api,connect,initial,signal,system=false,headless=isHeadlessEnv(),mirror,notify=()=>{}}) {
   await mkdir(home,{recursive:true,mode:0o700})
   home=await realpath(home)
-  const directory=join(home,'objects'), device=initial.device
-  await mkdir(directory,{recursive:true,mode:0o700})
+  const defaultObjectDir=join(home,'objects'), device=initial.device
+  await mkdir(defaultObjectDir,{recursive:true,mode:0o700})
   const db=new DatabaseSync(join(home,'manifest.sqlite'))
   db.exec(`PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,data TEXT);
@@ -28,11 +30,21 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
     CREATE TABLE IF NOT EXISTS prefs(id TEXT PRIMARY KEY,data TEXT);`)
   const events=new EventEmitter().setMaxListeners(0)
   const changed=async ms=>{ await once(events,'change',{signal:AbortSignal.any([signal,AbortSignal.timeout(ms)])}).catch(()=>{}); signal.throwIfAborted() }
-  let settings={root:join(home,'共享存储'),lightBytes:1024**2,cacheBytes:2*1024**3,projects:[],...JSON.parse(db.prepare("SELECT data FROM prefs WHERE id='settings'").get()?.data??'{}')}
+  const saved=JSON.parse(db.prepare("SELECT data FROM prefs WHERE id='settings'").get()?.data??'{}')
+  const defaults=headless
+    ? {root:join(home,'共享存储'),mode:'on-demand',dirSync:false,storeDir:'',lightBytes:0,cacheBytes:512*1024**2,projects:[]}
+    : {root:join(home,'共享存储'),mode:'cache',dirSync:!system,storeDir:'',lightBytes:1024**2,cacheBytes:2*1024**3,projects:[]}
+  let settings={...defaults,...saved}
+  if (!STORAGE_MODES.includes(settings.mode)) settings.mode=defaults.mode
+  if (typeof settings.dirSync!=='boolean') settings.dirSync=defaults.dirSync
+  if (typeof settings.storeDir!=='string') settings.storeDir=''
+  const objectDir=()=>settings.storeDir||defaultObjectDir
+  const useDir=()=>!system && settings.dirSync!==false
   let watcher, timer, interval, closed=false, state, serial=Promise.resolve(), error='', pending=false
+  let stats={usedBytes:0,objectCount:0}
   const rows=new Map()
   const current=()=>[...rows.values()]
-  const objects=objectStore({directory,api,connect,signal,current,changed,mirror,workspace,
+  const objects=objectStore({directory:objectDir,api,connect,signal,current,changed,mirror,workspace,
     routing:()=>({region:state.region,cloud:state.plans?.some(plan=>plan.id===state.tier)})})
   const record=db.prepare('INSERT OR REPLACE INTO local VALUES(?,?,?,?)')
   const forget=db.prepare('DELETE FROM local WHERE path=?')
@@ -87,9 +99,19 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
     }
     return join(parent,name)
   }
+  async function bindStoreDir(dir) {
+    if (!dir) { settings={...settings,storeDir:''}; persist(); return }
+    if (!isAbsolute(dir) || resolve(dir)!==dir) throw Error('请选择本机绝对路径')
+    if (dir===settings.root || dir.startsWith(settings.root+sep) || settings.root.startsWith(dir+sep)) throw Error('对象池目录不能与同步目录重叠')
+    await mkdir(dir,{recursive:true,mode:0o700})
+    const info=await inspect(dir)
+    if (!info?.isDirectory() || await realpath(dir)!==dir) throw Error('对象池目录包含链接或不可写')
+    settings={...settings,storeDir:dir}
+    persist()
+  }
   // A verified editable copy is still a P0 source after a cache eviction.
   async function workspace(e) {
-    if (system) return
+    if (!useDir()) return
     const before=db.prepare('SELECT * FROM local WHERE sha=? LIMIT 1').get(e.sha256)
     if(!before) return
     const file=await destination(before.path)
@@ -97,7 +119,7 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
     if(!info?.isFile() || info.nlink!==1n || stamp(info)!==before.stamp) return
     return createReadStream(file,{flags:constants.O_RDONLY|(constants.O_NOFOLLOW??0)})
   }
-  const pinned=e=>e.pin.includes(device)||settings.projects.includes(e.path.split('/')[0])
+  const pinned=e=>e.pin.includes(device)||settings.mode==='backup'||(settings.mode!=='on-demand'&&settings.projects.includes(e.path.split('/')[0]))
   async function publish(key,stream,baseRev) {
     const path=keyOf(key)
     if(!Number.isSafeInteger(baseRev) || baseRev<0) throw Error('请指定写入的基础版本')
@@ -155,7 +177,8 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
   }
   async function materialize(e,force=false) {
     const before=db.prepare('SELECT * FROM local WHERE path=?').get(e.path)
-    const hydrate=!e.deletedAt && (force || before && before.sha===e.sha256 && e.updatedBy===device || pinned(e) || e.size<=settings.lightBytes)
+    const autoLight=settings.mode!=='on-demand' && e.size<=settings.lightBytes
+    const hydrate=!e.deletedAt && (force || before && before.sha===e.sha256 && e.updatedBy===device || pinned(e) || autoLight)
     if (!before && !hydrate) return
     if (before && !e.deletedAt && before.sha===e.sha256 && hydrate) {
       if (before.rev!==e.rev) record.run(e.path,before.stamp,before.sha,e.rev)
@@ -192,18 +215,26 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
       if (st) await rm(backup)
     } finally { if(content) await rm(tmp,{force:true}) }
   }
-  async function trim() {
+  async function scanObjects() {
+    const dir=objectDir()
+    await mkdir(dir,{recursive:true,mode:0o700})
     const files=[]
     let total=0
-    for (const name of await readdir(directory)) if (/^[a-f0-9]{64}$/.test(name)) {
-      const st=await inspect(join(directory,name))
+    for (const name of await readdir(dir)) if (/^[a-f0-9]{64}$/.test(name)) {
+      const st=await inspect(join(dir,name))
       if (st) { files.push({name,time:Number(st.mtimeMs),size:Number(st.size)}); total+=Number(st.size) }
     }
+    stats={usedBytes:total,objectCount:files.length}
+    return {dir,files,total}
+  }
+  async function trim() {
+    let {dir,files,total}=await scanObjects()
     const byHash=new Map()
     for (const entry of current()) {
       if (!byHash.has(entry.sha256)) byHash.set(entry.sha256,[])
       byHash.get(entry.sha256).push(entry)
     }
+    let count=files.length
     for (const f of files.sort((a,b)=>a.time-b.time)) {
       const linked=byHash.get(f.name)??[]
       if (linked.length && (total<=settings.cacheBytes || linked.some(pinned))) continue
@@ -212,8 +243,25 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
         const e=linked[0]
         try { await api('edit',{action:'release',path:e.path,baseRev:e.rev}) } catch { continue }
       }
-      await rm(join(directory,f.name),{force:true})
+      await rm(join(dir,f.name),{force:true})
       total-=f.size
+      count--
+    }
+    stats={usedBytes:Math.max(0,total),objectCount:Math.max(0,count)}
+  }
+  async function prefetchReplicas() {
+    if (mirror || !['projects','backup'].includes(settings.mode) || settings.cacheBytes<=0) return
+    let {total}=await scanObjects()
+    const fetched=new Set()
+    for (const e of current()) {
+      signal.throwIfAborted()
+      if (e.deletedAt || !pinned(e) || e.replicas.includes(device) || fetched.has(e.sha256)) continue
+      if (total+e.size>settings.cacheBytes) continue
+      fetched.add(e.sha256)
+      try {
+        await objects.get(e,device)
+        total+=e.size
+      } catch { error='部分供盘副本等待同步，请检查源设备在线状态' }
     }
   }
   const queue=fn=>{
@@ -224,7 +272,7 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
   const refresh=async()=>merge(await api('tree',{since:state.seq}))
   const sync=()=>queue(async()=>{
     error=''
-    if (!system) await localChanges()
+    if (useDir()) await localChanges()
     await refresh()
     const sent=new Set(), wanted=new Set(state.wanted)
     // Answer pending bridge requests before waiting for a different device's cold files.
@@ -236,9 +284,11 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
         try { await objects.push(e) } catch { error='部分文件等待云端同步' }
       }
     }
-    if (!system) for (const e of current()) {
+    if (useDir()) for (const e of current()) {
       signal.throwIfAborted()
       try { await materialize(e) } catch { error='部分文件等待同步，请检查副本电脑与目录权限' }
+    } else {
+      await prefetchReplicas()
     }
     await trim()
     notify()
@@ -249,12 +299,13 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
     timer=setTimeout(()=>{ pending=false; void sync().catch(()=>{error='同步已暂停，请检查共享目录、网络和权限'}) },ms)
     timer.unref?.()
   }
-  if (!system) {
+  if (useDir()) {
     if (!settings.identity) await bind(settings.root)
     else watchRoot()
   }
+  await scanObjects().catch(()=>{})
   interval=setInterval(()=>schedule(),30000).unref()
-  const status=()=>({...state,settings:{...settings,defaultRoot:settings.root===join(home,'共享存储')},error,items:current()})
+  const status=()=>({...state,settings:{...settings,defaultRoot:settings.root===join(home,'共享存储'),defaultStoreDir:!settings.storeDir},stats:{...stats},headless,platform:process.platform,error,items:current()})
   function entry(key) {
     const e=rows.get(keyOf(key))
     if (!e || e.deletedAt) throw Error('文件不在共享目录中')
@@ -267,12 +318,32 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
     edit:data=>queue(async()=>{const e=await api('edit',data);await refresh();schedule();return e}),
     async configure(data) {
       return queue(async()=>{
+        if (typeof data.mode==='string') {
+          if (!STORAGE_MODES.includes(data.mode)) throw Error('不支持的存储模式')
+          settings.mode=data.mode
+          if (data.mode==='on-demand') {
+            if (data.lightBytes===undefined) settings.lightBytes=0
+            if (data.projects===undefined) settings.projects=[]
+          }
+        }
+        if (typeof data.dirSync==='boolean' && !system) {
+          settings.dirSync=data.dirSync
+          if (!data.dirSync) watcher?.close()
+        }
+        if (typeof data.storeDir==='string' && data.storeDir!==settings.storeDir) {
+          await bindStoreDir(data.storeDir.trim())
+        }
         if (data.root && data.root!==settings.root) {
           if (system) throw Error('请在个人会话中更换目录')
+          if (headless && data.dirSync===undefined) settings.dirSync=true
           await bind(data.root)
+        } else if (useDir() && !settings.identity) {
+          await bind(settings.root)
+        } else if (useDir()) {
+          watchRoot()
         }
         for (const key of ['cacheBytes','lightBytes']) if (Number.isSafeInteger(data[key]) && data[key]>=0) settings[key]=data[key]
-        if (Array.isArray(data.projects) && data.projects.every(x=>typeof x==='string'&&!x.includes('/'))) settings.projects=data.projects
+        if (Array.isArray(data.projects) && data.projects.every(x=>typeof x==='string'&&!x.includes('/'))) settings.projects=[...new Set(data.projects.filter(Boolean))]
         if (data.tier && data.tier!==state.tier) await api('plan',{tier:data.tier})
         persist(); schedule()
         return {ok:true}

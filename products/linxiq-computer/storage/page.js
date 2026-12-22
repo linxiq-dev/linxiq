@@ -26,7 +26,7 @@ label{display:block;margin:10px 0}#notice{color:#9c4611;overflow-wrap:anywhere}#
 <div>常驻项目</div><div id="projects" class="row"></div>
 <label>云端方案 <select id="plan"></select></label>
 <small>按需中转只在请求文件时上传。切换到持久云盘或自带桶后，本机会同步已有文件。唯一副本不会自动释放。</small>
-<p><button id="apply" class="primary">保存设置</button> <button id="historyFiles" hidden>历史公司资料</button></p></details>
+<p><button id="apply" class="primary">保存设置</button></p></details>
 <details><summary>项目授权</summary>
 <div class="row"><input id="who" placeholder="使用者名称，如 Muse"><select id="project"></select>
 <input id="prefix" placeholder="子目录，留空为整个项目"></div>
@@ -102,7 +102,6 @@ function client() {
   async function reload(config=false) {
     tree=await (await request('tree')).json()
     $('directory').hidden=!tree.canOpen
-    $('historyFiles').hidden=!tree.hasHistory
     $('finder').textContent=({
       starting:'正在连接 Finder…',
       ready:'Finder 已启用按需下载。',
@@ -130,7 +129,6 @@ function client() {
     await grants()
   }
   $('directory').onclick=run(()=>action('folder',{}))
-  $('historyFiles').onclick=run(()=>action('history',{}))
   $('apply').onclick=run(async()=>{
     await action('configure',{root:$('root').value,lightBytes:+$('light').value*mb,cacheBytes:+$('cache').value*mb,
       tier:$('plan').value,projects:[...$('projects').querySelectorAll(':checked')].map(x=>x.value)})

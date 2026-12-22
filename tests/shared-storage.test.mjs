@@ -63,7 +63,7 @@ test('本机 HTTP 认证、版本、Range、SSE、目录双向同步和链接防
   await rm(target)
   await engine.sync()
   assert.ok(items.get('book/a').deletedAt)
-  await symlink(home,join(engine.status().settings.root,'link'),'dir')
+  await symlink(home,join(engine.status().settings.root,'link'),process.platform==='win32'?'junction':'dir')
   await send('file/link/escape',{method:'PUT',body:'abc',headers:{'x-base-rev':'0'}})
   await engine.sync()
   await assert.rejects(readFile(join(home,'escape')))

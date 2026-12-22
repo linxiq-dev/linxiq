@@ -12,9 +12,10 @@ export const digestFile = async file => {
 }
 export function objectStore({ directory, api, connect, signal, current, changed, routing, mirror, workspace }) {
   const pending = new Map(), pushes = new Map()
+  const dirOf = typeof directory === 'function' ? directory : () => directory
   const filename = sha => {
     if (!/^[0-9a-f]{64}$/.test(sha)) throw Error('文件摘要无效')
-    return join(directory,sha)
+    return join(dirOf(),sha)
   }
   async function cached(sha) {
     const file = filename(sha)
@@ -26,8 +27,9 @@ export function objectStore({ directory, api, connect, signal, current, changed,
     } catch { return undefined }
   }
   async function ingest(stream, expected) {
-    await mkdir(directory,{recursive:true,mode:0o700})
-    const tmp=join(directory,'.part-'+randomUUID()), sum=createHash('sha256')
+    const dir=dirOf()
+    await mkdir(dir,{recursive:true,mode:0o700})
+    const tmp=join(dir,'.part-'+randomUUID()), sum=createHash('sha256')
     let size=0
     try {
       await pipeline(stream, async function* (source) {
