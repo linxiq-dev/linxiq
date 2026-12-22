@@ -16,6 +16,29 @@ export function startProvider({scope,http,engine,signal}) {
     engine.events.emit('manifest',{seq:engine.status().seq,provider:state})
   }
   const line=value=>child?.stdin?.write(value+'\n')
+  // A new outer .app can be visible in PlugInKit before File Provider
+  // knows its host. Only repair after the host has registered itself and
+  // failed to connect, never on a disabled domain or after a helper exit.
+  let registration, attempts=0
+  function providerStatus(value) {
+    if(signal.aborted) return
+    if(value==='register') {
+      setState('unavailable')
+      if(registration || attempts>=2) return
+      registration=setTimeout(()=>{
+        if(signal.aborted || !child) return
+        const extension=join(contents,'PlugIns/LinxiqStorage.appex')
+        execFile('/usr/bin/pluginkit',['-a',extension],{signal,timeout:5000},()=>{
+          registration=undefined
+          if(!signal.aborted && child) line('sync')
+        })
+      },attempts++===0?1500:15000).unref()
+    } else if(['ready','disabled','unavailable'].includes(value)) {
+      clearTimeout(registration)
+      registration=undefined
+      setState(value)
+    }
+  }
   function sync() {
     const {items,device,settings}=engine.status()
     if(mac) line('sync')
@@ -44,7 +67,7 @@ export function startProvider({scope,http,engine,signal}) {
           output+=chunk
           const lines=output.split('\n')
           output=lines.pop().slice(-32)
-          for(const s of lines) if(['ready','disabled','unavailable'].includes(s)) setState(s)
+          for(const s of lines) providerStatus(s)
         })
       }
       child.stdin.on('error',()=>{})
@@ -54,7 +77,7 @@ export function startProvider({scope,http,engine,signal}) {
         if(signal.aborted)return
         // A macOS sandbox refusal can happen before main. Do not launch a
         // crashing executable every minute, or stop directory sync with it.
-        if(mac) setState('unavailable')
+        if(mac) providerStatus('unavailable')
         else retry=setTimeout(launch,60000).unref()
       })
       line(mac?JSON.stringify({base:http.base,token:http.token}):new URL(http.base).port+'\t'+http.token)
@@ -65,17 +88,11 @@ export function startProvider({scope,http,engine,signal}) {
       else if(!signal.aborted) retry=setTimeout(launch,60000).unref()
     }
   }
-  if(mac) {
-    // Replacing the outer .app can drop the nested extension's registration.
-    // Register only this installed bundle, never change the user's election.
-    // Still try File Provider if PlugInKit is unavailable or times out.
-    const extension=join(contents,'PlugIns/LinxiqStorage.appex')
-    execFile('/usr/bin/pluginkit',['-a',extension],{signal,timeout:5000},launch)
-  } else launch()
+  launch()
   const timer=setInterval(()=>{ if (mac) line('sync'); else sync() },mac?30000:3600000).unref()
   engine.events.on('manifest',sync)
   signal.addEventListener('abort',()=>{
-    clearInterval(timer);clearTimeout(retry);engine.events.off('manifest',sync)
+    clearInterval(timer);clearTimeout(retry);clearTimeout(registration);engine.events.off('manifest',sync)
     child?.stdin?.end()
   },{once:true})
   return {status:()=>mac?state:undefined}

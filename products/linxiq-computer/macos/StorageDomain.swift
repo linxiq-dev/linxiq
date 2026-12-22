@@ -44,6 +44,7 @@ import CoreServices
         while let line = await Task.detached(operation: { readLine() }).value {
             if line == "sync" {
                 var state = "disabled"
+                var foundProvider = false
                 do {
                     // PlugInKit and File Provider may settle after the app has launched.
                     // Retry a transient failure on the next sync, in this same process.
@@ -73,19 +74,26 @@ import CoreServices
                             }
                             if !accepted { throw NSFileProviderError(.serverUnreachable) }
                         }
+                        foundProvider = true
+                        if last != "ready" {
+                            // macOS may enumerate before the signed peer supplies the
+                            // connection. Clear only that offline backoff on recovery.
+                            try? await manager.signalErrorResolved(NSFileProviderError(.serverUnreachable))
+                        }
                         try await manager.signalEnumerator(for:.workingSet)
                         try await manager.signalEnumerator(for:.rootContainer)
                         state = "ready"
                     }
                 } catch {
                     let e = error as NSError
-                    state = e.domain == NSFileProviderErrorDomain && e.code == -2011 ? "disabled" : "unavailable"
+                    if e.domain == NSFileProviderErrorDomain && e.code == -2011 { state = "disabled" }
+                    else { state = foundProvider ? "unavailable" : "register" }
                 }
                 if state != "ready" {
                     channel?.invalidate()
                     channel = nil
                 }
-                if state != last { status(state); last = state }
+                if state != last || state == "register" { status(state); last = state }
             } else if let manager, last == "ready" && line.hasPrefix("evict\t") {
                 try? await manager.evictItem(identifier:NSFileProviderItemIdentifier(String(line.dropFirst(6))))
             }
