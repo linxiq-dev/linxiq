@@ -3,7 +3,7 @@ use crate::gfx::{self, Blank, Gfx};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
 use crate::plugins::Plugins;
-use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, flows::Flows, manage::Manage, proxies::Proxies, services::Services, signin::SignIn, ssh::Ssh, vault::Vault};
+use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, flows::Flows, manage::Manage, proxies::Proxies, services::Services, signin::SignIn, ssh::Ssh, storage::Storage, vault::Vault};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Layout, RichText, Ui};
 use serde_json::{json, Value};
@@ -130,6 +130,7 @@ pub struct Desktop {
     ssh: Ssh,
     add: crate::add::Add,
     services: Services,
+    storage: Storage,
     plugins: Plugins,
     agents: Agents,
     /// 设备与客户端、组织、邀请注册 (whichever of them is open).
@@ -191,6 +192,7 @@ impl Desktop {
             ssh: Ssh::default(),
             add: Default::default(),
             services: Services::default(),
+            storage: Storage::default(),
             plugins: Plugins::default(),
             agents: Agents::default(),
             manage: Manage::new("clients"),
@@ -268,9 +270,12 @@ impl Desktop {
         if page == "vault" {
             self.vault = Vault::default();
         }
-        // 服务 keeps its form and open cards while the window stays on the home page.
-        if page == "workbench" && self.page != "devices" {
+        // 服务 and 共享存储 keep their state while the window stays on the home page.
+        if page == "workbench" && !matches!(self.page.as_str(), "devices" | "storage") {
             self.services = Services::default();
+        }
+        if page == "storage" && !matches!(self.page.as_str(), "devices" | "workbench") {
+            self.storage = Storage::default();
         }
         if page == "add" {
             self.add = crate::add::Add::default();
@@ -296,7 +301,7 @@ impl Desktop {
         self.confirm_disconnect = false;
         emit(json!({ "type": "page", "tab": page, "page": form }));
         if let Some(gfx) = &self.gfx {
-            gfx.window.set_title(if matches!(page, "devices" | "workbench") {
+            gfx.window.set_title(if matches!(page, "devices" | "workbench" | "storage") {
                 "灵栖远程"
             } else {
                 "灵栖远程 · 设置"
@@ -347,6 +352,7 @@ impl Desktop {
                 "ssh" => self.ssh.line(message["data"].clone()),
                 "add" => self.add.line(message["data"].clone()),
                 "workbench" => self.services.line(message["data"].clone()),
+                "storage" => self.storage.line(message["data"].clone()),
                 "plugins" => self.plugins.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
                 "clients" | "organizations" | "invites" => self.manage.line(message["data"].clone()),
@@ -398,11 +404,12 @@ impl Desktop {
             self.remote_mask(ui);
             return;
         }
-        if matches!(self.page.as_str(), "devices" | "workbench") {
+        if matches!(self.page.as_str(), "devices" | "workbench" | "storage") {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(24, 18))
                 .show(ui, |ui| match self.page.as_str() {
                     "workbench" => self.workbench(ui),
+                    "storage" => self.storage_page(ui),
                     _ => self.devices(ui),
                 });
         } else {
@@ -449,14 +456,22 @@ impl Desktop {
         signed_in(&self.state["status"]) && self.state["services"] == true
     }
 
-    /// Only devices and the optional service workbench belong to the home page.
+    /// Whether the home page has 共享存储 beside 设备 and 服务.
+    fn storage_available(&self) -> bool {
+        signed_in(&self.state["status"]) && self.state["status"]["guest"] != true && self.state["storageAvailable"] != false
+    }
+
+    /// Home page top tabs: 设备, optional 服务, and native 共享存储.
     fn home_tabs(&mut self, ui: &mut Ui, current: &str) {
         let colors = Palette::get(ui);
-        if signed_in(&self.state["status"]) && self.state["status"]["guest"] != true
-            && panel::link_action(ui, "共享存储", ActionTone::Secondary, true).clicked() {
-            emit(json!({ "type": "action", "action": "storage" }));
+        let mut tabs: Vec<(&str, &str)> = vec![("devices", "设备")];
+        if self.workbench_available() {
+            tabs.push(("workbench", "服务"));
         }
-        if !self.workbench_available() {
+        if self.storage_available() {
+            tabs.push(("storage", "共享存储"));
+        }
+        if tabs.len() == 1 {
             ui.label(RichText::new("我的设备").color(colors.ink).size(24.0).strong());
             return;
         }
@@ -464,7 +479,7 @@ impl Desktop {
         ui.horizontal(|ui| {
             let compact = ui.ctx().content_rect().width() < 670.0;
             ui.spacing_mut().item_spacing.x = if compact { 12.0 } else { 20.0 };
-            for (key, label) in [("devices", "设备"), ("workbench", "服务")] {
+            for (key, label) in tabs {
                 let selected = key == current;
                 let ink = if selected { colors.ink } else { colors.muted };
                 let response = ui.add(egui::Label::new(RichText::new(label).color(ink).size(if compact { 20.0 } else { 24.0 }).strong()).sense(egui::Sense::click()));
@@ -519,6 +534,36 @@ impl Desktop {
             }
             self.plugins.draw(ui);
         }
+    }
+
+    /// 共享存储 on the home page: files, multi-device disk contribution, project grants and cloud plans.
+    fn storage_page(&mut self, ui: &mut Ui) {
+        if !self.storage_available() && !self.state.is_null() {
+            self.switch_page("devices");
+            return;
+        }
+        let busy = self.storage.busy();
+        ui.horizontal(|ui| {
+            self.home_tabs(ui, "storage");
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
+                    if panel::icon_button(ui, Icon::Settings, "设置", false).clicked() {
+                        self.switch_page(&self.settings_page.clone());
+                    }
+                    if panel::link_action(ui, "刷新", ActionTone::Secondary, !busy).clicked() {
+                        self.storage.emit_action(json!({ "type": "refresh" }));
+                    }
+                    if self.storage.can_open() && panel::device_action(ui, Icon::Folder, "打开目录", ActionTone::Secondary, !busy).clicked() {
+                        self.storage.emit_action(json!({ "type": "open-folder" }));
+                    }
+                });
+            });
+        });
+        ui.add_space(14.0);
+        egui::ScrollArea::vertical()
+            .id_salt("storage")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.storage.draw(ui));
     }
 
     /// 服务 on the home page: the account's services as cards (services.rs).
@@ -1953,7 +1998,7 @@ impl ApplicationHandler<Event> for Desktop {
                     gfx.egui.egui_ctx().set_theme(self.appearance.egui());
                     gfx.window.request_redraw();
                 }
-                gfx.window.set_title(if matches!(self.page.as_str(), "devices" | "workbench") {
+                gfx.window.set_title(if matches!(self.page.as_str(), "devices" | "workbench" | "storage") {
                     "灵栖远程"
                 } else {
                     "灵栖远程 · 设置"

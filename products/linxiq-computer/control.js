@@ -443,6 +443,10 @@ export class OwnerControl {
       if (!this.services) throw new Error('Services are not available')
       return this.services[method](params ?? {})
     }
+    if (method === 'storage') {
+      if (!this.storage) throw new Error('Shared storage is not available')
+      return this.storage(params ?? {})
+    }
     if (['browsers', 'browserInstall', 'browserAdopt', 'browsersWindow', 'agentBrowsers', 'agentBrowserCreate', 'agentBrowserOpen', 'agentBrowserRemove'].includes(method)) {
       if (!this.browsers) throw new Error('Browsers are not available')
       return this.browsers[method](params)

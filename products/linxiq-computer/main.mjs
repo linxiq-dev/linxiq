@@ -141,6 +141,8 @@ import { createAddPage } from './add-window.js'
 import { awaitDeviceApproval } from './access-receipt.js'
 import { pathToFileURL } from 'node:url'
 import { sharedStorage } from './storage/index.js'
+import { runStorageCli } from './storage/cli.js'
+import { createStoragePage } from './storage-window.js'
 import { createServices } from './services.js'
 import { createResidentApprovals } from './resident-service.js'
 import { createCompanyDiskDevice, companyDiskIntentText } from './company/plugin-disk.js'
@@ -2526,7 +2528,27 @@ async function start() {
     },
     open: url => openInBrowser(url), service: services.peer,
     openFolder: path => openInBrowser(pathToFileURL(path).href),
-    history: () => companies.show(),
+  })
+  control.storage = async params => {
+    const op = params?.op
+    if (op === 'tree') return storage.tree({ sync: params.sync === true })
+    if (op === 'sync') return storage.sync()
+    if (op === 'configure') return storage.configure(params.data ?? params)
+    if (op === 'configureNode') return storage.configureNode(params.device, params.data ?? {})
+    if (op === 'edit') return storage.edit(params)
+    if (op === 'putFile') return storage.putFile(params.local, params.path, params.baseRev)
+    if (op === 'getFile') return storage.getFile(params.path, params.out)
+    if (op === 'grants') return storage.grants()
+    if (op === 'grant') return storage.grant(params)
+    if (op === 'revoke') return storage.revoke(params.id)
+    if (op === 'openFolder') return storage.openFolder()
+    throw new Error('未知的共享存储操作')
+  }
+  const storagePage = createStoragePage({
+    storage,
+    enabled: () => Boolean(runtime && settings.server && !settings.pendingLogout && !stopping && !control.paused &&
+      !runtime.hostStatus().accountRequired && !settings.addedBy && !guest && hostId),
+    log: line => console.warn(line),
   })
   connectors.connectors.get('computer').tools.set('storage',storage.tool)
   // link_services: an Agent here keeps this computer's services going (services-tool.js); an organization's or an
@@ -2588,7 +2610,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, storage: storage.show, viewer, control, service: SERVICE, lab: LAB, openAccessCenter,
-    pages: { account: () => accountPage, browsers: () => browsersPage, proxies: () => proxiesPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, add: () => addPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, proxies: () => proxiesPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, add: () => addPage, services: () => servicesPage, workbench: () => servicesPage, storage: () => storagePage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // The account's AI companies (company/): those that live on this computer, their window, notes and the person's signature.
@@ -5024,6 +5046,13 @@ else if (command === 'service' || command === 'services') {
       if (!reply.items.length) console.log('还没有发布服务。用 linxiq service publish <名称> --url http://127.0.0.1:<端口> 发布。')
       for (const item of reply.items) console.log(`${item.name}  ${item.url ?? '（还没发布成功）'}  → ${item.command ? `命令（stdio MCP）：${item.command}` : item.target}  ${item.status}${item.error ? `（${item.error}）` : ''}`)
     }
+  } catch (error) { fail(error.message) }
+}
+else if (command === 'storage') {
+  try {
+    await runStorageCli(process.argv.slice(3), {
+      call: (method, params, timeoutMs) => requestControl(method, params, home, timeoutMs),
+    })
   } catch (error) { fail(error.message) }
 }
 else if (command === 'browsers') {
