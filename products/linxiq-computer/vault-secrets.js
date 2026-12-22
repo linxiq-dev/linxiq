@@ -24,7 +24,8 @@ export const SECRET_KINDS = { 'api-key': 'API key', token: '令牌', password: '
   other: '其它', 'website-login': '网站登录', 'payment-card': '支付卡', 'payment-password': '支付密码', 'personal-info': '个人信息', proxy: '代理' }
 const ITEM = 'secrets'
 const UNATTENDED_KINDS = new Set(['api-key', 'token', 'database', 'other'])
-export const allowsUnattended = (secret, defaultAllowed) => UNATTENDED_KINDS.has(secret.kind) &&
+export const allowsRememberedSecretUse = (secret, owned) => owned === true && UNATTENDED_KINDS.has(secret.kind)
+export const allowsUnattended = (secret, defaultAllowed) => allowsRememberedSecretUse(secret, true) &&
   (typeof secret.unattended === 'boolean' ? secret.unattended : defaultAllowed === true)
 const invalid = (message, code = 'INVALID_ARGUMENT') => Object.assign(new Error(message), { code })
 const empty = () => ({ version: 1, secrets: {}, grants: {} })
@@ -144,10 +145,13 @@ export class VaultSecrets {
   async grants() { return Object.values((await this.doc()).grants).filter(grant => !grant.revoked) }
   async revoked(secretId, agent) { return (await this.doc()).grants[`${secretId}|${agent}`]?.revoked === true }
   async granted(secretId, agent) { const grant = (await this.doc()).grants[`${secretId}|${agent}`]; return Boolean(grant && !grant.revoked) }
-  async grant(secretId, agent, by) {
+  async grant(secretId, agent, by, { label, revision } = {}) {
     await this.vault().update(ITEM, current => {
       const doc = current ?? empty()
-      return { ...doc, grants: { ...doc.grants, [`${secretId}|${agent}`]: { secret: secretId, agent, at: Date.now(), by: String(by ?? '').slice(0, 64) } } }
+      const entry = Object.hasOwn(doc.secrets, secretId) ? doc.secrets[secretId] : undefined
+      if (revision !== undefined && entry?.updatedAt !== revision) throw invalid('保险箱条目已更改，请重新发起。', 'SECRET_CHANGED')
+      return { ...doc, grants: { ...doc.grants, [`${secretId}|${agent}`]: { secret: secretId, agent, at: Date.now(), by: String(by ?? '').slice(0, 64),
+        ...(typeof label === 'string' && label ? { label: label.slice(0, 160) } : {}) } } }
     })
   }
   /** The request with the secret (vault-guard-client.js GuardSecrets has the same, made by the guard). */

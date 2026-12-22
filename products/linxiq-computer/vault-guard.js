@@ -136,7 +136,7 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
     'secrets.grants': ({ secrets }) => secrets.grants(),
     'secrets.revoked': ({ secrets }, { secret, agent }) => secrets.revoked(secret, agent),
     'secrets.granted': ({ secrets }, { secret, agent }) => secrets.granted(secret, agent),
-    'secrets.grant': ({ secrets }, { secret, agent, by }) => secrets.grant(secret, agent, by),
+    'secrets.grant': ({ secrets }, { secret, agent, by, label, revision }) => secrets.grant(secret, agent, by, { label, revision }),
     'secrets.browserField': ({ secrets }, { id, field }) => secrets.browserField(id, field),
     'secrets.revoke': ({ secrets }, { secret, agent }) => secrets.revoke(secret, agent),
     /** The request made here, with the secret where {{secret}} is; only to its hosts; the answer masked. */
@@ -146,8 +146,11 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
       return requestWithSecret(secret, asked ?? {})
     },
     /** Values only of secrets the person allowed in commands (a command can show them anyway: the page says so). */
-    'secrets.values': async ({ secrets }, { names }) => {
+    'secrets.values': async ({ secrets }, { names, revisions }) => {
       const found = await Promise.all((Array.isArray(names) ? names : []).slice(0, 8).map(name => secrets.find(name)))
+      if (revisions !== undefined && (!Array.isArray(revisions) || found.some((secret, index) => secret.updatedAt !== revisions[index]))) {
+        throw fail('保险箱条目已更改，请重试', 'SECRET_CHANGED')
+      }
       const refused = found.find(secret => !secret.command)
       if (refused) throw fail(`「${refused.name}」 is not allowed in commands`, 'SECRET_COMMAND_REFUSED')
       return found.map(secret => secret.value)

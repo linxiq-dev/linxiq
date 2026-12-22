@@ -466,7 +466,7 @@ impl Vault {
                             for grant in &grants {
                                 let (secret, agent) = (grant["secret"].as_str().unwrap_or("").to_string(), grant["agent"].as_str().unwrap_or("").to_string());
                                 line(ui, 30.0, |ui| {
-                                    ui.label(RichText::new(format!("{agent} 可以使用「{}」", grant["name"].as_str().unwrap_or(""))).color(colors.ink));
+                                    ui.label(RichText::new(format!("{} 可以使用「{}」", grant["label"].as_str().unwrap_or(&agent), grant["name"].as_str().unwrap_or(""))).color(colors.ink));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if panel::link_action(ui, "收回", ActionTone::Destructive, !busy).clicked() { send = Some(json!({ "type": "grantRevoke", "secret": secret, "agent": agent })); }
                                     });

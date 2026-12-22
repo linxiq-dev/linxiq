@@ -170,11 +170,11 @@ export class GuardSecrets {
   grants() { return this.vault().call('secrets.grants') }
   revoked(secret, agent) { return this.vault().call('secrets.revoked', { secret, agent }) }
   granted(secret, agent) { return this.vault().call('secrets.granted', { secret, agent }) }
-  grant(secret, agent, by) { return this.vault().call('secrets.grant', { secret, agent, by }) }
+  grant(secret, agent, by, options) { return this.vault().call('secrets.grant', { secret, agent, by, ...options }) }
   revoke(secret, agent) { return this.vault().call('secrets.revoke', { secret, agent }) }
   /** The request made by the guard (only to the secret's hosts), answered masked. */
   request(secret, request) { return this.vault().call('secrets.request', { name: secret.id, revision: secret.updatedAt, request }) }
   /** The values of secrets allowed in commands, for a command's environment and to mask its output. */
-  values(secrets) { return this.vault().call('secrets.values', { names: secrets.map(secret => secret.id) }) }
+  values(secrets) { return this.vault().call('secrets.values', { names: secrets.map(secret => secret.id), revisions: secrets.map(secret => secret.updatedAt) }) }
   browserField(id, field) { return this.vault().call('secrets.browserField', { id, field }) }
 }

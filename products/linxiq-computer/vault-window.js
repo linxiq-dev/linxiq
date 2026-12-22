@@ -67,7 +67,7 @@ export function createVaultPage({ vault, secrets, secretsAt = () => secrets, use
           if (review) next.devices = { confirmed: review.confirmed.length, pending: review.pending }
           const names = Object.fromEntries(list.map(item => [item.id, item.name]))
           next.secrets = list.map(({ id, name, kind, hosts, command, note, unattended, imported }) => ({ id, name, kind, hosts, command, note, unattended, imported }))
-          next.grants = grants.filter(grant => names[grant.secret]).map(grant => ({ secret: grant.secret, name: names[grant.secret], agent: grant.agent, at: grant.at }))
+          next.grants = grants.filter(grant => names[grant.secret]).map(grant => ({ secret: grant.secret, name: names[grant.secret], agent: grant.agent, label: grant.label ?? grant.agent, at: grant.at }))
         }
         data = next
         shownFor = source
@@ -152,7 +152,7 @@ export function createVaultPage({ vault, secrets, secretsAt = () => secrets, use
       if (m?.type === 'secretSave') return run('正在保存…', () => secrets.save({ name: m.name, kind: m.kind, value: m.value, fields: m.fields, note: m.note, command: m.command === true,
         hosts: String(m.hosts ?? '').split(/[\s,，、]+/).filter(Boolean) }), saved => `已保存「${saved.name}」：按保险箱规则使用`, 'secret')
       if (m?.type === 'secretRemove' && typeof m.id === 'string') return run('正在删除…', () => secrets.remove(m.id), () => '已删除，谁都不能再用它')
-      if (m?.type === 'grantRevoke' && typeof m.secret === 'string' && typeof m.agent === 'string') return run('正在收回…', () => secrets.revoke(m.secret, m.agent), () => `已取消 ${m.agent} 对该条目的直接使用权限`)
+      if (m?.type === 'grantRevoke' && typeof m.secret === 'string' && typeof m.agent === 'string') return run('正在收回…', () => secrets.revoke(m.secret, m.agent), () => '已收回这项长期授权')
       if (m?.type === 'export') {
         if (typeof m.password !== 'string' || [...m.password].length < 12) { error = '文件密码至少 12 个字符'; return publish() }
         if (typeof m.account !== 'string' || !m.account) { error = '请输入账号密码：导出的文件里有秘密的原文，要确认是你本人'; return publish() }

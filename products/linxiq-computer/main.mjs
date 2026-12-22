@@ -183,7 +183,7 @@ import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
 import { allowFlowStep, flowChangeLines, FlowLibrary, flowReplayMs, flowsFile, flowStats, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
 import { AccountVault, localKeeper, vaultFile } from './vault.js'
-import { allowsUnattended, mask, SecretUses, VaultSecrets } from './vault-secrets.js'
+import { allowsRememberedSecretUse, allowsUnattended, mask, SecretUses, VaultSecrets } from './vault-secrets.js'
 import { useVaultHooks, VaultDevices } from './vault-devices.js'
 import { GUARD_SOCKET, GuardSecrets, GuardVault } from './vault-guard-client.js'
 import { asAdministrator, guardInstalled, installScript, removeScript } from './vault-guard-install.js'
@@ -1291,15 +1291,29 @@ async function start() {
   }
   const vaultProposals = vaultImportProposals({ vault, read: readVaultSources,
     notify: () => showNotification('灵栖保险箱有导入提案', '请在这台电脑的灵栖保险箱核对并决定是否导入。') })
-  async function allowSecret(secrets, secret, agent, what, signal, unattended = false) {
+  async function allowSecret(secrets, secret, { peer, agent, mode, owned, policy, what, scope }) {
+    const signal = peer.signal
     signal?.throwIfAborted()
-    if (unattended) return
-    if (await secrets.granted(secret.id, agent)) return
-    await confirmStep({ kind: 'secret.use', title: `${agent} 想用保险箱里的「${secret.name}」`.slice(0, 120), signal,
-      details: [what.slice(0, 400), '允许后这个 Agent 以后用它不再问；在灵栖设备窗口的「保险箱」页可以收回。它拿到的是结果，看不到秘密本身。'] })
+    const remember = allowsRememberedSecretUse(secret, owned)
+    const grant = mode + ':' + peer.deviceId
+    const blocked = () => Promise.all([secrets.revoked(secret.id, grant), secrets.revoked(secret.id, agent)])
+      .then(flags => flags.some(Boolean), () => true)
+    const unattended = remember && !!policy && allowsUnattended(secret, policy.unattended) && !await blocked()
+    if (unattended) {
+      return async latest => allowsUnattended(latest, (await secrets.approval()).unattended) && !await blocked()
+    }
+    const verify = () => secrets.granted(secret.id, grant)
+    if (remember && await verify()) return verify
+    const details = [what.slice(0, 400)]
+    if (mode === 'run') details.push('这次命令及其子进程可以读取注入的凭据。')
+    details.push(remember ? '同意后此 Agent 可继续用这个条目执行同类操作。在灵栖保险箱可以收回。' : '此次同意只用于当前操作。')
+    await confirmStep({ kind: 'secret.use', title: `${agent} 想用保险箱里的「${secret.name}」`.slice(0, 120), signal, details })
     signal?.throwIfAborted()
-    await secrets.grant(secret.id, agent, 'account')
-    control.audit({ at: new Date().toISOString(), event: 'secret-granted', secret: secret.id, agent })
+    scope.check()
+    if (!remember) return () => true
+    await secrets.grant(secret.id, grant, 'account', { label: `${agent} · ${mode === 'run' ? '执行命令' : '发请求'}`, revision: secret.updatedAt })
+    control.audit({ at: new Date().toISOString(), event: 'secret-granted', secret: secret.id, agent, mode })
+    return verify
   }
   /** The vault as a KeePass file in the person's Downloads (vault-export.js), read back once to check it opens. */
   async function exportVault(password, accountPassword) {
@@ -3365,14 +3379,13 @@ async function start() {
                 // Refused before the person is asked: a host it may not go to.
                 if (!onSites(String(params.url), secret.hosts)) throw new RpcError('SECRET_HOST_REFUSED', `「${secret.name}」只能发给 ${secret.hosts.join('、') || '（没有设网站）'}（本人在「保险箱」页设的）`)
                 const policy = await secrets.approval().catch(() => null)
-                const unattended = !!policy && allowsUnattended(secret, policy.unattended) && await ownVaultAgent(peer, scope) &&
-                  !await secrets.revoked(secret.id, agent).catch(() => true)
-                await allowSecret(secrets, secret, agent, `从 ${settings.name} 发 ${String(params.method ?? 'GET').toUpperCase()} 请求到 ${host}`, signal, unattended)
+                const owned = allowsRememberedSecretUse(secret, true) && await ownVaultAgent(peer, scope)
+                const verify = await allowSecret(secrets, secret, { peer, agent, mode: 'request', owned, policy, scope,
+                  what: `从 ${settings.name} 发 ${String(params.method ?? 'GET').toUpperCase()} 请求到 ${host}` })
                 scope.check()
                 ownerAllows(peer)
                 const latest = await secrets.find(secret.id)
-                if (latest.updatedAt !== secret.updatedAt || (unattended &&
-                    (!allowsUnattended(latest, (await secrets.approval()).unattended) || await secrets.revoked(latest.id, agent)))) {
+                if (latest.updatedAt !== secret.updatedAt || !await verify(latest)) {
                   throw new RpcError('SECRET_CHANGED', '条目或审批规则已更改，请重新发起。')
                 }
                 scope.check()
@@ -3391,34 +3404,42 @@ async function start() {
               const refused = found.find(secret => !secret.command)
               if (refused) throw new RpcError('SECRET_COMMAND_REFUSED', `「${refused.name}」不允许在命令里用（本人在「保险箱」页设的：只能用在发给 ${refused.hosts.join('、')} 的请求里，用 action request）`)
               const command = String(params?.command ?? '')
-              const used = ok => refused => found.forEach(secret => secretUses.record({ agent, secret: secret.id, name: secret.name, mode: 'run', command, ok, ...(refused ? { refused } : {}) }))
+              const used = ok => refused => {
+                const masked = ok ? mask(command, found) : '命令调用'
+                for (const secret of found) secretUses.record({ agent, secret: secret.id, name: secret.name, mode: 'run', command: masked, ok, ...(refused ? { refused } : {}) })
+              }
               try {
                 const policy = await secrets.approval().catch(() => null)
-                const own = policy ? await ownVaultAgent(peer, scope) : false
-                const unattendedFlags = []
+                const owned = found.some(item => allowsRememberedSecretUse(item, true)) && await ownVaultAgent(peer, scope)
+                const verify = []
                 for (const secret of found) {
-                  const unattended = own && allowsUnattended(secret, policy.unattended) && !await secrets.revoked(secret.id, agent).catch(() => true)
-                  unattendedFlags.push(unattended)
-                  await allowSecret(secrets, secret, agent, `在 ${settings.name} 上执行命令时放进环境变量：${command.slice(0, 300)}`, signal, unattended)
+                  verify.push(await allowSecret(secrets, secret, { peer, agent, mode: 'run', owned, policy, scope,
+                    what: `在 ${settings.name} 上执行命令时放进环境变量：${command.slice(0, 300)}` }))
                 }
                 scope.check()
                 ownerAllows(peer)
                 const fresh = await Promise.all(found.map(item => secrets.find(item.id)))
-                const currentPolicy = unattendedFlags.some(Boolean) ? await secrets.approval().catch(() => null) : null
                 for (let index = 0; index < fresh.length; index++) {
                   const item = fresh[index]
-                  if (item.updatedAt !== found[index].updatedAt || !item.command ||
-                      (unattendedFlags[index] && (!currentPolicy || !allowsUnattended(item, currentPolicy.unattended) || await secrets.revoked(item.id, agent)))) {
+                  if (item.updatedAt !== found[index].updatedAt || !item.command || !await verify[index](item)) {
                     throw new RpcError('SECRET_CHANGED', '条目或审批规则已更改，请重新发起。')
                   }
                 }
+                scope.check()
                 const values = await secrets.values(fresh)
+                scope.check()
+                signal?.throwIfAborted()
                 found.forEach((secret, index) => { found[index] = { ...secret, value: values[index] } })
                 const result = await executeCommand({ command, cwd: params?.cwd, timeoutMs: params?.timeoutMs, env: Object.fromEntries(pairs.map(([name], index) => [name, found[index].value])) }, { signal })
-                control.audit({ at: new Date().toISOString(), event: 'secret-used', secrets: found.map(secret => secret.id), agent, command: command.slice(0, 200) })
+                control.audit({ at: new Date().toISOString(), event: 'secret-used', secrets: found.map(secret => secret.id), agent, command: mask(command, found).slice(0, 200) })
                 used(true)()
+                if (result.truncated) return { ...result, stdout: '', stderr: '命令输出超过上限，已隐藏输出。' }
                 return { ...result, stdout: mask(result.stdout, found), stderr: mask(result.stderr, found) }
-              } catch (error) { used(false)(error.code ?? error.message); throw error }
+              } catch (error) {
+                used(false)(error.code ?? 'FAILED')
+                if (error instanceof RpcError || String(error.code ?? '').startsWith('NOT_CONFIRMED')) throw error
+                throw new RpcError('SECRET_RUN_FAILED', '凭据命令未执行完成。请核对授权、命令和工作目录。')
+              }
             }
           } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
           throw new RpcError('INVALID_ARGUMENT', 'link.secrets takes action list, propose, request or run')
