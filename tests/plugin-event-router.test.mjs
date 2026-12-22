@@ -338,6 +338,7 @@ test('默认路由（fallback）与按会话自定义路由、屏蔽（drop）�
 })
 
 test('给 AI 公司的事件：灵栖自己来取，没说收好就再给，也过得了重启；说永远不收就不再给；别的接收方不受影响', async t => {
+  t.mock.timers.enable({ apis: ['Date'] })
   const { make, disk } = await workspace(t), company = '0a1b2c3d-0000-4000-8000-000000000001', handed = []
   const options = { rules: [rule('c', `company:${company}`, { includeText: true }), rule('l', 'local')], deliver: async (...given) => { handed.push(given) }, peerLeaseMs: 40 }
   const router = make(options)
@@ -346,7 +347,7 @@ test('给 AI 公司的事件：灵栖自己来取，没说收好就再给，也�
   assert.deepEqual([first.company, first.event.text, first.event.senderId], [company, 'internal question', 'approved-sender'])
   assert.equal(await router.companyNext(), null, 'lent for a while'); assert.equal(router.companyDue(), false)
   assert.equal(await router.poll(company), null, 'no Agent gets it'); assert.equal(await router.ack(company, first.deliveryId), false)
-  await until(() => handed.length, 'the other receiver'); await sleep(50); assert.equal(router.companyDue(), true); await router.close()
+  await until(() => handed.length, 'the other receiver'); t.mock.timers.tick(50); assert.equal(router.companyDue(), true); await router.close()
 
   const after = make(options), again = await after.companyNext()
   assert.equal(again.deliveryId, first.deliveryId); assert.equal(handed.length, 1)

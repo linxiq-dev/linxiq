@@ -19,8 +19,9 @@ export const COMPUTER_PORTS = [47821, 47822, 47823]
  *   browsers.js); false leaves it refused
  */
 export function serveComputerId(who, log = () => {}, { upgrade, onPort = () => {} } = {}) {
-  let server
+  let server, closed = false
   const listen = index => {
+    if (closed) return
     const port = index < COMPUTER_PORTS.length ? COMPUTER_PORTS[index] : 0
     server = createServer(async (request, response) => {
       if (request.method !== 'GET' || request.url !== '/linxiq/computer') { response.writeHead(404).end(); return }
@@ -36,6 +37,7 @@ export function serveComputerId(who, log = () => {}, { upgrade, onPort = () => {
       else log(`computer-id: ${error?.message ?? error}`)
     })
     server.once('listening', () => {
+      if (closed) { server.close(); return }
       const actual = server.address()?.port
       if (!port) log(`computer-id: the usual ports are unavailable; listening on ${actual}`)
       try { onPort(actual) } catch (error) { log(`computer-id: ${error?.message ?? error}`) }
@@ -43,5 +45,5 @@ export function serveComputerId(who, log = () => {}, { upgrade, onPort = () => {
     server.listen(port, '127.0.0.1')
   }
   listen(0)
-  return () => server?.close()
+  return () => { closed = true; server?.close(); server?.closeAllConnections() }
 }

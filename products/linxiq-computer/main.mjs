@@ -110,7 +110,7 @@ import { fetchFile, sendFile } from './file-copy.js'
 import { OwnerControl, controlPath } from './control.js'
 import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
-import { chooseCompanyStorage, pickCompanyFolder } from './company/storage-picker.js'
+import { chooseCompanyStorage, pickCompanyFolder, pickVaultImportFile } from './company/storage-picker.js'
 import { openTaskDisk, taskDiskRequest, serveTaskDisk } from './company/run-disk.js'
 import { createAsThePerson } from './as-the-person.js'
 import { authLost, healing, onHold } from './agent-auth.js'
@@ -134,6 +134,7 @@ import { createPayments } from './payments.js'
 import { asks } from './site-names.js'
 import { createConventionsPage } from './conventions-window.js'
 import { createFlowsPage } from './flows-window.js'
+import { readImportSources, vaultImportProposals } from './vault-import.js'
 import { createVaultPage } from './vault-window.js'
 import { sshOperation } from './ssh-deploy.js'
 import { createSshPage } from './ssh-window.js'
@@ -182,7 +183,7 @@ import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
 import { allowFlowStep, flowChangeLines, FlowLibrary, flowReplayMs, flowsFile, flowStats, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
 import { AccountVault, localKeeper, vaultFile } from './vault.js'
-import { mask, SecretUses, VaultSecrets } from './vault-secrets.js'
+import { allowsRememberedSecretUse, allowsUnattended, mask, SecretUses, VaultSecrets } from './vault-secrets.js'
 import { useVaultHooks, VaultDevices } from './vault-devices.js'
 import { GUARD_SOCKET, GuardSecrets, GuardVault } from './vault-guard-client.js'
 import { asAdministrator, guardInstalled, installScript, removeScript } from './vault-guard-install.js'
@@ -198,7 +199,7 @@ const LINXIQ_HOSTS = ['linxiq.cn', 'www.linxiq.cn', 'linxiq.com', 'www.linxiq.co
 const BROWSER_OFF_TAB = new Set(['tabs', 'close', 'downloads', 'handoff', 'control', 'tools'])
 /** Extensions before 0.8.8 know no `allow` in linxiq.com/protected: a service's one-use link goes to them with no rule. */
 const knowsAllow = version => { const [a = 0, b = 0, c = 0] = String(version ?? '').split('.').map(part => Number.parseInt(part, 10) || 0); return a > 0 || b > 8 || (b === 8 && c >= 8) }
-import { desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
+import { closeDesktopWorkers, desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
 import { createScreenHost } from './screen-host.js'
 import { createDesktopViewer, viewBinary } from './viewer.js'
 import { createAccessCenter, createDesktopRecents, createDesktopWindow } from './desktop-window.js'
@@ -1258,8 +1259,8 @@ async function start() {
       } catch (error) { if (error.code !== 'VAULT_LOCKED') console.warn(`vault: ${id}: ${error.code ?? error.message}`) }
     }
   })().finally(() => { vaultSyncing = null })
-  setTimeout(() => void syncVault(), 30_000).unref?.()
-  setInterval(() => void syncVault(), 2 * 60_000).unref?.()
+  const firstVaultSync = setTimeout(() => void syncVault(), 30_000).unref()
+  const periodicVaultSync = setInterval(() => void syncVault(), 2 * 60_000).unref()
   // Secrets in the vault (vault-secrets.js): an Agent uses one without getting it; its first use by each Agent waits
   // for the person on the web (secret.use), then holds until they take it back on the 保险箱 page.
   const localSecrets = new VaultSecrets({ vault: () => vault(), device: () => settings.name })
@@ -1271,12 +1272,48 @@ async function start() {
   const vaultDevices = new VaultDevices({ vault: () => vault(), device: () => settings.name, vaultPolicy: () => settings.vaultPolicy ?? (settings.role === 'worker' ? 'none' : 'auto'), log: line => console.warn(line),
     notify: item => showNotification(`灵栖：${item.name} ${item.changed ? '换了身份' : '是新设备'}，等你确认`, `它要连你开着保险箱的电脑。在灵栖设备窗口的「保险箱」页核对数字 ${item.code} 后确认；不认识就去「设备与客户端」移除。`) })
   useVaultHooks({ devices: vaultDevices, vault: () => vault(), account: () => settings.account })
-  async function allowSecret(secret, agent, what, signal) {
-    if (await vaultSecrets.granted(secret.id, agent)) return
-    await confirmStep({ kind: 'secret.use', title: `${agent} 想用保险箱里的「${secret.name}」`.slice(0, 120), signal,
-      details: [what.slice(0, 400), '允许后这个 Agent 以后用它不再问；在灵栖设备窗口的「保险箱」页可以收回。它拿到的是结果，看不到秘密本身。'] })
-    await vaultSecrets.grant(secret.id, agent, 'account')
-    control.audit({ at: new Date().toISOString(), event: 'secret-granted', secret: secret.id, agent })
+  const secretsAt = source => guarded() ? new GuardSecrets(() => source) : new VaultSecrets({ vault: () => source, device: () => settings.name })
+  async function ownVaultAgent(peer, scope) {
+    if (peerGrant(peer) || agentScopes.limited(peer.deviceId) || agentScopes.companyOnly(peer.deviceId)) return false
+    const identity = await peerKind(peer.deviceId, peer.signal).catch(() => null)
+    if (identity?.agent !== true || !identity.user || identity.enrollTokenId) return false
+    const verified = await agentScopes.freshAllows(peer.deviceId, null)
+    scope.check()
+    return verified && !peer.signal?.aborted && !agentScopes.limited(peer.deviceId) && !agentScopes.companyOnly(peer.deviceId)
+  }
+  const readVaultSources = request => {
+    if (SERVICE && !desktopSession()) throw new RpcError('NO_PERSON', '请先登录这台 Windows 电脑。')
+    const person = desktopSession()?.session
+    return Promise.resolve(asPerson('vaultImportSources', request, readImportSources)).then(result => {
+      if (SERVICE && desktopSession()?.session !== person) throw new RpcError('NO_PERSON', 'Windows 登录会话发生变化，请重新提交。')
+      return result
+    })
+  }
+  const vaultProposals = vaultImportProposals({ vault, read: readVaultSources,
+    notify: () => showNotification('灵栖保险箱有导入提案', '请在这台电脑的灵栖保险箱核对并决定是否导入。') })
+  async function allowSecret(secrets, secret, { peer, agent, mode, owned, policy, what, scope }) {
+    const signal = peer.signal
+    signal?.throwIfAborted()
+    const remember = allowsRememberedSecretUse(secret, owned)
+    const grant = mode + ':' + peer.deviceId
+    const blocked = () => Promise.all([secrets.revoked(secret.id, grant), secrets.revoked(secret.id, agent)])
+      .then(flags => flags.some(Boolean), () => true)
+    const unattended = remember && !!policy && allowsUnattended(secret, policy.unattended) && !await blocked()
+    if (unattended) {
+      return async latest => allowsUnattended(latest, (await secrets.approval()).unattended) && !await blocked()
+    }
+    const verify = () => secrets.granted(secret.id, grant)
+    if (remember && await verify()) return verify
+    const details = [what.slice(0, 400)]
+    if (mode === 'run') details.push('这次命令及其子进程可以读取注入的凭据。')
+    details.push(remember ? '同意后此 Agent 可继续用这个条目执行同类操作。在灵栖保险箱可以收回。' : '此次同意只用于当前操作。')
+    await confirmStep({ kind: 'secret.use', title: `${agent} 想用保险箱里的「${secret.name}」`.slice(0, 120), signal, details })
+    signal?.throwIfAborted()
+    scope.check()
+    if (!remember) return () => true
+    await secrets.grant(secret.id, grant, 'account', { label: `${agent} · ${mode === 'run' ? '执行命令' : '发请求'}`, revision: secret.updatedAt })
+    control.audit({ at: new Date().toISOString(), event: 'secret-granted', secret: secret.id, agent, mode })
+    return verify
   }
   /** The vault as a KeePass file in the person's Downloads (vault-export.js), read back once to check it opens. */
   async function exportVault(password, accountPassword) {
@@ -1713,7 +1750,11 @@ async function start() {
       control.audit({ at: new Date().toISOString(), event: 'vault-guard-removed' })
     },
   } : undefined
-  const vaultPage = createVaultPage({ vault: () => vault(), secrets: vaultSecrets, uses: secretUses, devices: vaultDevices, exportVault, guard: guardPage, confirm: step => confirmStep(step),
+  const vaultPage = createVaultPage({ vault: () => vault(), secrets: vaultSecrets, secretsAt, proposals: vaultProposals,
+    chooseImport: () => {
+      if (SERVICE && !desktopSession()) throw new RpcError('NO_PERSON', '请先登录这台 Windows 电脑。')
+      return asPerson('vaultImportFile', {}, pickVaultImportFile)
+    }, uses: secretUses, devices: vaultDevices, exportVault, guard: guardPage, confirm: step => confirmStep(step),
     ownCode: async () => deviceCode((await hostIdentities().loadOrCreate(settings.name || defaultName())).publicKey), openUrl: url => openInBrowser(url), synced: () => scheduleVaultSync(500), log: line => console.log(line) })
   const proxiesPage = createProxiesPage({ pool: proxyPool, gateway: proxyGateway, log: line => console.log(line) })
   // SSH public keys (ssh-deploy.js): this computer's own key, deployed to a server with the password the person types
@@ -2518,7 +2559,7 @@ async function start() {
   }
   const storage = sharedStorage({
     home, server: remoteServer, token: () => runtime.hostAccessToken(), controller: desktopController, device: () => hostId,
-    system: SERVICE, enabled: () => Boolean(runtime && settings.server && !settings.pendingLogout && !stopping && !control.paused &&
+    system: SERVICE, online: () => runtime?.hostStatus().online === true, enabled: () => Boolean(runtime && settings.server && !settings.pendingLogout && !stopping && !control.paused &&
       !runtime.hostStatus().accountRequired && !settings.addedBy && !guest && hostId),
     files: () => settings.connectors?.computer?.files === true,
     check(peer, ability) {
@@ -3315,50 +3356,93 @@ async function start() {
          * `{ action: 'run', env: { NAME: secret }, command, cwd?, timeoutMs? }` (a command with them in its environment,
          * for secrets allowed in commands, where commands are switched on). The answers have the secrets masked.
          */
-        'link.secrets': async (params, peer, signal) => {
+        'link.secrets': async (params, peer) => {
           ownerAllows(peer)
           const agent = control.peerName(peer.deviceId), action = params?.action ?? 'list'
+          const scope = vaultScope(), source = vault(), secrets = secretsAt(source), signal = peer.signal
           try {
-            await vault().ready()
-            if (!runtime || !settings.server || !vault().isOpen()) throw new RpcError('VAULT_LOCKED', `${settings.name} 上的保险箱没打开：在这台电脑的灵栖设备窗口「保险箱」页打开`)
+            await source.ready()
+            scope.check()
+            if (!source.isOpen()) throw new RpcError('VAULT_LOCKED', `${settings.name} 上的保险箱没打开：在这台电脑的灵栖设备窗口「保险箱」页打开`)
+            if (action === 'propose') {
+              if (!await ownVaultAgent(peer, scope)) throw new RpcError('PERMISSION_DENIED', '仅本人常规 Agent 可以提交个人保险箱导入提案。')
+              return vaultProposals.propose(params, agent)
+            }
             if (action === 'list') return { device: settings.name, commands: settings.connectors?.computer?.exec === true,
-              secrets: (await vaultSecrets.list()).map(({ id, name, kind, hosts, command, note }) => ({ id, name, kind, hosts, command, ...(note ? { note } : {}) })) }
+              secrets: (await secrets.list()).map(({ id, name, kind, hosts, command, note }) => ({ id, name, kind, hosts, command: command === true, ...(note ? { note } : {}) })) }
             if (action === 'request') {
-              const secret = await vaultSecrets.find(params?.secret)
+              const secret = await secrets.find(params?.secret)
               let host = ''
               try { host = new URL(String(params?.url)).host } catch { throw new RpcError('INVALID_ARGUMENT', 'url is an address') }
               const use = { agent, secret: secret.id, name: secret.name, mode: 'request', host }
               try {
                 // Refused before the person is asked: a host it may not go to.
                 if (!onSites(String(params.url), secret.hosts)) throw new RpcError('SECRET_HOST_REFUSED', `「${secret.name}」只能发给 ${secret.hosts.join('、') || '（没有设网站）'}（本人在「保险箱」页设的）`)
-                await allowSecret(secret, agent, `从 ${settings.name} 发 ${String(params.method ?? 'GET').toUpperCase()} 请求到 ${host}`, signal)
-                const answer = await vaultSecrets.request(secret, { method: String(params.method ?? 'GET').toUpperCase(), url: params.url, headers: params.headers ?? {}, body: params.body })
+                const policy = await secrets.approval().catch(() => null)
+                const owned = allowsRememberedSecretUse(secret, true) && await ownVaultAgent(peer, scope)
+                const verify = await allowSecret(secrets, secret, { peer, agent, mode: 'request', owned, policy, scope,
+                  what: `从 ${settings.name} 发 ${String(params.method ?? 'GET').toUpperCase()} 请求到 ${host}` })
+                scope.check()
+                ownerAllows(peer)
+                const latest = await secrets.find(secret.id)
+                if (latest.updatedAt !== secret.updatedAt || !await verify(latest)) {
+                  throw new RpcError('SECRET_CHANGED', '条目或审批规则已更改，请重新发起。')
+                }
+                scope.check()
+                signal?.throwIfAborted()
+                const answer = await secrets.request(latest, { method: String(params.method ?? 'GET').toUpperCase(), url: params.url, headers: params.headers ?? {}, body: params.body })
                 control.audit({ at: new Date().toISOString(), event: 'secret-used', secret: secret.id, agent, host, status: answer.status })
                 secretUses.record({ ...use, ok: true })
                 return answer
-              } catch (error) { secretUses.record({ ...use, ok: false, refused: error.code ?? error.message }); throw error }
+              } catch (error) { secretUses.record({ ...use, ok: false, refused: error.code ?? 'FAILED' }); throw error }
             }
             if (action === 'run') {
               if (settings.connectors?.computer?.exec !== true) throw new RpcError('COMMANDS_OFF', `${settings.name} 没有打开「执行命令」；请本人按以下方式开启：${whereToTurnOn('exec')}`)
               const pairs = Object.entries(params?.env ?? {})
               if (!pairs.length || pairs.length > 8 || pairs.some(([name]) => !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name))) throw new RpcError('INVALID_ARGUMENT', 'env maps 1–8 variable names to secrets: { "OPENAI_API_KEY": "openai" }')
-              const found = await Promise.all(pairs.map(([, name]) => vaultSecrets.find(name)))
+              const found = await Promise.all(pairs.map(([, name]) => secrets.find(name)))
               const refused = found.find(secret => !secret.command)
               if (refused) throw new RpcError('SECRET_COMMAND_REFUSED', `「${refused.name}」不允许在命令里用（本人在「保险箱」页设的：只能用在发给 ${refused.hosts.join('、')} 的请求里，用 action request）`)
               const command = String(params?.command ?? '')
-              const used = ok => refused => found.forEach(secret => secretUses.record({ agent, secret: secret.id, name: secret.name, mode: 'run', command, ok, ...(refused ? { refused } : {}) }))
+              const used = ok => refused => {
+                const masked = ok ? mask(command, found) : '命令调用'
+                for (const secret of found) secretUses.record({ agent, secret: secret.id, name: secret.name, mode: 'run', command: masked, ok, ...(refused ? { refused } : {}) })
+              }
               try {
-                for (const secret of found) await allowSecret(secret, agent, `在 ${settings.name} 上执行命令时放进环境变量：${command.slice(0, 300)}`, signal)
-                const values = await vaultSecrets.values(found)
+                const policy = await secrets.approval().catch(() => null)
+                const owned = found.some(item => allowsRememberedSecretUse(item, true)) && await ownVaultAgent(peer, scope)
+                const verify = []
+                for (const secret of found) {
+                  verify.push(await allowSecret(secrets, secret, { peer, agent, mode: 'run', owned, policy, scope,
+                    what: `在 ${settings.name} 上执行命令时放进环境变量：${command.slice(0, 300)}` }))
+                }
+                scope.check()
+                ownerAllows(peer)
+                const fresh = await Promise.all(found.map(item => secrets.find(item.id)))
+                for (let index = 0; index < fresh.length; index++) {
+                  const item = fresh[index]
+                  if (item.updatedAt !== found[index].updatedAt || !item.command || !await verify[index](item)) {
+                    throw new RpcError('SECRET_CHANGED', '条目或审批规则已更改，请重新发起。')
+                  }
+                }
+                scope.check()
+                const values = await secrets.values(fresh)
+                scope.check()
+                signal?.throwIfAborted()
                 found.forEach((secret, index) => { found[index] = { ...secret, value: values[index] } })
                 const result = await executeCommand({ command, cwd: params?.cwd, timeoutMs: params?.timeoutMs, env: Object.fromEntries(pairs.map(([name], index) => [name, found[index].value])) }, { signal })
-                control.audit({ at: new Date().toISOString(), event: 'secret-used', secrets: found.map(secret => secret.id), agent, command: command.slice(0, 200) })
+                control.audit({ at: new Date().toISOString(), event: 'secret-used', secrets: found.map(secret => secret.id), agent, command: mask(command, found).slice(0, 200) })
                 used(true)()
+                if (result.truncated) return { ...result, stdout: '', stderr: '命令输出超过上限，已隐藏输出。' }
                 return { ...result, stdout: mask(result.stdout, found), stderr: mask(result.stderr, found) }
-              } catch (error) { used(false)(error.code ?? error.message); throw error }
+              } catch (error) {
+                used(false)(error.code ?? 'FAILED')
+                if (error instanceof RpcError || String(error.code ?? '').startsWith('NOT_CONFIRMED')) throw error
+                throw new RpcError('SECRET_RUN_FAILED', '凭据命令未执行完成。请核对授权、命令和工作目录。')
+              }
             }
           } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
-          throw new RpcError('INVALID_ARGUMENT', 'link.secrets takes action list, request or run')
+          throw new RpcError('INVALID_ARGUMENT', 'link.secrets takes action list, propose, request or run')
         },
         /**
          * SSH public keys (ssh-deploy.js): `{ action: 'publicKey' }` (this computer's, made if there is none), or
@@ -3698,12 +3782,29 @@ async function start() {
       writeFileAtomic(file, JSON.stringify({ ...agent, controller }, null, 2) + '\n', 0o600)
     }
   }
+  let closeComputerId, refreshLinkPorts
   /** code: the exit code (a runtime that swapped in an update exits with RESTART_FOR_UPDATE); a signal's name means 0. */
   const stop = async code => {
     if (stopping) return
     stopping = true
     const exitCode = Number.isInteger(code) ? code : 0
     const deadline = setTimeout(() => process.exit(exitCode), 10_000)
+    // A native worker can hang inside process.exit after JS timers stop.
+    // Let a separate macOS process bound that case; check its live parent
+    // before signalling, so a completed exit cannot hit a reused PID.
+    if (process.platform === 'darwin') {
+      const watchdog = spawn('/bin/sh', ['-c', '/bin/sleep 13; set -- "$1" $(/bin/ps -o ppid= -p "$$"); test "$1" = "$2" && kill -KILL "$1"', 'linxiq-shutdown', String(process.pid)],
+        { stdio: 'ignore', detached: true, env: { PATH: '/usr/bin:/bin' } })
+      watchdog.on('error', () => {})
+      watchdog.unref()
+    }
+    clearTimeout(firstVaultSync)
+    clearTimeout(vaultTimer)
+    clearInterval(periodicVaultSync)
+    clearInterval(refreshLinkPorts)
+    closeComputerId?.()
+    closeDesktopWorkers()
+    agentScopes.close()
     autoUpdate.stop()
     talks?.stop(); mirrors.close()
     canvas?.close()
@@ -3737,11 +3838,11 @@ async function start() {
       } catch (error) { console.warn(`browsers: ${error.message}`) }
       agentBrowsers.syncPort()
     }
-    serveComputerId(async () => settings.server ? { deviceId: (await identities(settings).loadOrCreate(settings.name)).deviceId, name: settings.name } : null,
+    closeComputerId = serveComputerId(async () => settings.server ? { deviceId: (await identities(settings).loadOrCreate(settings.name)).deviceId, name: settings.name } : null,
       line => console.log(line), { upgrade: (request, socket, head) => browsers.upgrade(request, socket, head),
         onPort: port => { loopbackPort = COMPUTER_PORTS.includes(port) ? undefined : port; syncLinkPorts() } })
     // The person's folders appear when they sign in (a service starts before that): look again now and then.
-    setInterval(syncLinkPorts, 60_000).unref?.()
+    refreshLinkPorts = setInterval(syncLinkPorts, 60_000).unref()
     // The tray's 浏览器 page: the browsers here, the extension in each profile, connected or not; install into one.
     const installing = new Set()
     control.browsers = {
@@ -4122,7 +4223,7 @@ async function sessionHost() {
   await runSessionHost({
     port, token, role, session: Number(process.env.LINXIQ_SESSION_ID) || null, user,
     folders: role === 'screen' ? {} : { profile: homedir(), desktop: await desktopFolder().catch(() => null) },
-    handlers: role === 'screen' ? {} : { companyFolder: pickCompanyFolder, companyStorage: chooseCompanyStorage, files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation, download: saveDownload, folders: folderOperation },
+    handlers: role === 'screen' ? {} : { companyFolder: pickCompanyFolder, companyStorage: chooseCompanyStorage, files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation, download: saveDownload, folders: folderOperation, vaultImportSources: readImportSources, vaultImportFile: pickVaultImportFile },
     setupHandlers: role === 'screen' ? undefined : ({ notifyPlugin, forwardCompanyWechat: forward }) => ({
       plugins: userPluginSession({ home: personHome(), onNotify: notifyPlugin,
         onResidentWechat: (envelope, permitted) => forwardCompanyWechat(envelope, permitted, forward) }),

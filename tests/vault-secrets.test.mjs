@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { checkSecret, mask, requestWithSecret, VaultSecrets } from '../products/linxiq-computer/vault-secrets.js'
+import { allowsRememberedSecretUse, checkSecret, mask, requestWithSecret, VaultSecrets } from '../products/linxiq-computer/vault-secrets.js'
 import { exportKeePass, readKeePass } from '../products/linxiq-computer/vault-export.js'
 
 /** The vault's one item, in memory (vault.js reads and writes it over its version for real). */
@@ -71,4 +71,25 @@ test('the KeePass file has the secrets, the notebook and the flows, and opens on
   assert.equal(JSON.parse(back.groups['做法库'][0].notes).name, '查快递')
   await assert.rejects(readKeePass(bytes, 'not-the-password'))
   await assert.rejects(exportKeePass({ password: 'short', account: 'a', secrets: [] }), /at least 12/)
+})
+
+test('长期授权限定本人常规条目，分开记录网页请求和命令授权，条目更换后重新确认', async () => {
+  const vault = memoryVault()
+  const secrets = new VaultSecrets({ vault: () => vault, device: () => '测试电脑' })
+  const first = await secrets.save({ name: '样例项', value: 'fixture-original', hosts: ['example.test'], command: true })
+  assert.equal(allowsRememberedSecretUse(first, true), true)
+  assert.equal(allowsRememberedSecretUse(first, false), false)
+  for (const kind of ['password', 'private-key', 'website-login', 'payment-card', 'payment-password', 'personal-info', 'proxy']) {
+    assert.equal(allowsRememberedSecretUse({ kind }, true), false)
+  }
+  const request = 'request:fixture-agent', run = 'run:fixture-agent'
+  await secrets.grant(first.id, request, 'account', { label: '测试 Agent · 发请求', revision: first.updatedAt })
+  assert.equal((await secrets.grants())[0].label, '测试 Agent · 发请求')
+  assert.equal(await secrets.granted(first.id, request), true)
+  assert.equal(await secrets.granted(first.id, run), false)
+  await secrets.revoke(first.id, request)
+  assert.equal(await secrets.granted(first.id, request), false)
+  assert.equal(await secrets.revoked(first.id, request), true)
+  await secrets.save({ name: '样例项', value: 'fixture-updated', hosts: ['example.test'], command: true })
+  await assert.rejects(secrets.grant(first.id, run, 'account', { revision: first.updatedAt }), { code: 'SECRET_CHANGED' })
 })

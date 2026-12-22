@@ -129,17 +129,28 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
     'secrets.list': ({ secrets }) => secrets.list(),
     'secrets.find': async ({ secrets }, { name }) => { const { value: _value, ...shown } = await secrets.find(name); return shown },
     'secrets.save': ({ secrets }, input) => secrets.save(input),
+    'secrets.saveBatch': ({ secrets }, { items, options }) => secrets.saveBatch(items, options),
+    'secrets.approval': ({ secrets }) => secrets.approval(),
+    'secrets.setApproval': ({ secrets }, input) => secrets.setApproval(input),
     'secrets.remove': ({ secrets }, { id }) => secrets.remove(id),
     'secrets.grants': ({ secrets }) => secrets.grants(),
+    'secrets.revoked': ({ secrets }, { secret, agent }) => secrets.revoked(secret, agent),
     'secrets.granted': ({ secrets }, { secret, agent }) => secrets.granted(secret, agent),
-    'secrets.grant': ({ secrets }, { secret, agent, by }) => secrets.grant(secret, agent, by),
+    'secrets.grant': ({ secrets }, { secret, agent, by, label, revision }) => secrets.grant(secret, agent, by, { label, revision }),
     'secrets.browserField': ({ secrets }, { id, field }) => secrets.browserField(id, field),
     'secrets.revoke': ({ secrets }, { secret, agent }) => secrets.revoke(secret, agent),
     /** The request made here, with the secret where {{secret}} is; only to its hosts; the answer masked. */
-    'secrets.request': async ({ secrets }, { name, request: asked }) => requestWithSecret(await secrets.find(name), asked ?? {}),
+    'secrets.request': async ({ secrets }, { name, revision, request: asked }) => {
+      const secret = await secrets.find(name)
+      if (revision !== undefined && revision !== secret.updatedAt) throw fail('保险箱条目已更改，请重试', 'SECRET_CHANGED')
+      return requestWithSecret(secret, asked ?? {})
+    },
     /** Values only of secrets the person allowed in commands (a command can show them anyway: the page says so). */
-    'secrets.values': async ({ secrets }, { names }) => {
+    'secrets.values': async ({ secrets }, { names, revisions }) => {
       const found = await Promise.all((Array.isArray(names) ? names : []).slice(0, 8).map(name => secrets.find(name)))
+      if (revisions !== undefined && (!Array.isArray(revisions) || found.some((secret, index) => secret.updatedAt !== revisions[index]))) {
+        throw fail('保险箱条目已更改，请重试', 'SECRET_CHANGED')
+      }
       const refused = found.find(secret => !secret.command)
       if (refused) throw fail(`「${refused.name}」 is not allowed in commands`, 'SECRET_COMMAND_REFUSED')
       return found.map(secret => secret.value)

@@ -23,6 +23,10 @@ export const BROWSER_SECRET_FIELDS = {
 export const SECRET_KINDS = { 'api-key': 'API key', token: '令牌', password: '密码', database: '数据库密码', 'private-key': '私钥',
   other: '其它', 'website-login': '网站登录', 'payment-card': '支付卡', 'payment-password': '支付密码', 'personal-info': '个人信息', proxy: '代理' }
 const ITEM = 'secrets'
+const UNATTENDED_KINDS = new Set(['api-key', 'token', 'database', 'other'])
+export const allowsRememberedSecretUse = (secret, owned) => owned === true && UNATTENDED_KINDS.has(secret.kind)
+export const allowsUnattended = (secret, defaultAllowed) => allowsRememberedSecretUse(secret, true) &&
+  (typeof secret.unattended === 'boolean' ? secret.unattended : defaultAllowed === true)
 const invalid = (message, code = 'INVALID_ARGUMENT') => Object.assign(new Error(message), { code })
 const empty = () => ({ version: 1, secrets: {}, grants: {} })
 
@@ -43,7 +47,9 @@ export function checkSecret({ name, kind = 'api-key', value, fields, hosts = [],
   }
   if (typeof value !== 'string' || !value || value.length > 16384) throw invalid('A secret\'s value is 1–16384 characters')
   if (!Array.isArray(hosts) || hosts.length > 10) throw invalid('At most 10 hosts')
-  const sites = [...new Set(hosts.map(host => siteOf(String(host).trim().replace(/^https?:\/\//i, '').split('/')[0])))]
+  let sites
+  try { sites = [...new Set(hosts.map(host => siteOf(String(host).trim().replace(/^https?:\/\//i, '').split('/')[0])))] }
+  catch { throw invalid('请填写有效的允许域名，例如 api.example.com') }
   if (!sites.length && command !== true) throw invalid('Name the hosts it may be sent to, or allow it in commands')
   return { name: clean, kind, value, hosts: sites, command: command === true, ...(note ? { note: String(note).trim().slice(0, 300) } : {}) }
 }
@@ -78,17 +84,54 @@ export class VaultSecrets {
     return found
   }
   /** The person adds or replaces one (by name). */
-  async save(input) {
-    const checked = checkSecret(input), now = Date.now(), by = String(this.device() ?? '').slice(0, 64)
+  async save(input) { return (await this.saveBatch([input]))[0] }
+
+  async saveBatch(inputs, { replace = true, imported = false } = {}) {
+    if (!Array.isArray(inputs) || inputs.length === 0 || inputs.length > 40) throw invalid('每次保存 1 至 40 条配置')
+    const values = inputs.map(checkSecret)
+    const keys = values.map(item => item.name.toLowerCase())
+    if (new Set(keys).size !== keys.length) throw invalid('名称重复，请为每条配置使用不同的名称')
+    const now = Date.now(), by = String(this.device() ?? '').slice(0, 64)
     let saved
     await this.vault().update(ITEM, current => {
       const doc = current ?? empty()
-      const existing = Object.values(doc.secrets).find(secret => secret.name.toLowerCase() === checked.name.toLowerCase())
-      if (!existing && Object.keys(doc.secrets).length >= 200) throw invalid('At most 200 secrets', 'LIMIT_REACHED')
-      saved = { id: existing?.id ?? randomUUID().replaceAll('-', '').slice(0, 16), ...checked, createdAt: existing?.createdAt ?? now, updatedAt: now, by }
-      return { ...doc, secrets: { ...doc.secrets, [saved.id]: saved } }
+      const secrets = { ...doc.secrets }
+      const byName = new Map(Object.values(secrets).map(secret => [secret.name.toLowerCase(), secret]))
+      const grants = { ...doc.grants }
+      saved = values.map((checked, index) => {
+        const existing = byName.get(keys[index])
+        if (existing && !replace) throw invalid('有同名保险箱条目，请修改提案或先在保险箱处理原条目', 'SECRET_EXISTS')
+        if (imported && !checked.hosts.length && !checked.command) throw invalid('请为每条导入配置指定允许的域名，或勾选允许在命令里用')
+        const id = existing?.id ?? randomUUID().replaceAll('-', '').slice(0, 16)
+        for (const [key, grant] of Object.entries(grants)) if (grant.secret === id && !grant.revoked) delete grants[key]
+        const item = { id, ...checked, createdAt: existing?.createdAt ?? now,
+          updatedAt: Math.max(now, (existing?.updatedAt ?? 0) + 1), by,
+          ...(existing?.kind === checked.kind && typeof existing.unattended === 'boolean' ? { unattended: existing.unattended } : {}),
+          ...(imported || existing?.imported ? { imported: true } : {}) }
+        secrets[id] = item
+        return shown(item)
+      })
+      if (Object.keys(secrets).length > 200) throw invalid('At most 200 secrets', 'LIMIT_REACHED')
+      return { ...doc, secrets, grants }
     })
-    return shown(saved)
+    return saved
+  }
+
+  async approval() { return { unattended: (await this.doc()).unattended === true } }
+  async setApproval({ id, unattended, password } = {}) {
+    const source = this.vault()
+    if (typeof password !== 'string' || !password) throw invalid('请输入账号密码确认变更', 'PASSWORD_REQUIRED')
+    if (![true, false, null].includes(unattended) || !id && unattended === null) throw invalid('无效的审批设置')
+    await source.confirmPerson({ password })
+    await source.update(ITEM, current => {
+      const doc = current ?? empty()
+      if (!id) return { ...doc, unattended }
+      const item = Object.hasOwn(doc.secrets, id) ? doc.secrets[id] : undefined
+      if (!item || !UNATTENDED_KINDS.has(item.kind)) throw invalid('该条目始终需要审批')
+      const { unattended: _previous, ...rest } = item
+      return { ...doc, secrets: { ...doc.secrets, [item.id]: { ...rest, ...(unattended !== null ? { unattended } : {}) } } }
+    })
+    return { ok: true }
   }
   async remove(id) {
     await this.vault().update(ITEM, current => {
@@ -100,11 +143,15 @@ export class VaultSecrets {
   }
   /** Who may use what: the grants in effect. */
   async grants() { return Object.values((await this.doc()).grants).filter(grant => !grant.revoked) }
+  async revoked(secretId, agent) { return (await this.doc()).grants[`${secretId}|${agent}`]?.revoked === true }
   async granted(secretId, agent) { const grant = (await this.doc()).grants[`${secretId}|${agent}`]; return Boolean(grant && !grant.revoked) }
-  async grant(secretId, agent, by) {
+  async grant(secretId, agent, by, { label, revision } = {}) {
     await this.vault().update(ITEM, current => {
       const doc = current ?? empty()
-      return { ...doc, grants: { ...doc.grants, [`${secretId}|${agent}`]: { secret: secretId, agent, at: Date.now(), by: String(by ?? '').slice(0, 64) } } }
+      const entry = Object.hasOwn(doc.secrets, secretId) ? doc.secrets[secretId] : undefined
+      if (revision !== undefined && entry?.updatedAt !== revision) throw invalid('保险箱条目已更改，请重新发起。', 'SECRET_CHANGED')
+      return { ...doc, grants: { ...doc.grants, [`${secretId}|${agent}`]: { secret: secretId, agent, at: Date.now(), by: String(by ?? '').slice(0, 64),
+        ...(typeof label === 'string' && label ? { label: label.slice(0, 160) } : {}) } } }
     })
   }
   /** The request with the secret (vault-guard-client.js GuardSecrets has the same, made by the guard). */
@@ -146,12 +193,15 @@ export async function requestWithSecret(secret, { method = 'GET', url, headers =
   const sent = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name, put(value)]))
   const payload = body === undefined ? undefined : put(typeof body === 'string' ? body : JSON.stringify(body))
   if (url.match(PLACE)) throw invalid('The secret goes in a header or the body, not in the address (addresses end up in logs)')
-  const response = await request(target, { method, headers: sent, body: payload, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) })
-  const raw = Buffer.from(await response.arrayBuffer())
-  const text = raw.subarray(0, 1_048_576).toString('utf8')
+  let response, raw
+  try {
+    response = await request(target, { method, headers: sent, body: payload, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) })
+    raw = Buffer.from(await response.arrayBuffer())
+  } catch { throw invalid('向允许的域名发送请求失败，请检查请求和连接。', 'SECRET_REQUEST_FAILED') }
+  const text = mask(raw.toString('utf8'), [secret]).slice(0, 1_048_576)
   const keep = ['content-type', 'location', 'retry-after', 'www-authenticate', 'x-request-id']
   return { status: response.status, headers: Object.fromEntries(keep.filter(name => response.headers.get(name)).map(name => [name, mask(response.headers.get(name), [secret])])),
-    body: mask(text, [secret]), ...(raw.length > 1_048_576 ? { truncated: true } : {}) }
+    body: text, ...(raw.length > 1_048_576 ? { truncated: true } : {}) }
 }
 
 /**

@@ -82,14 +82,16 @@ test('typed things that arrive in another order are typed in theirs', posix, asy
 })
 
 test('a window that does not keep up holds the program back; nobody looking does not', posix, async () => {
-  const terminals = createTerminals({ shell: plainShell }), slow = viewer(terminals, { acks: false })
+  let session
+  const terminals = createTerminals({ shell: plainShell, told: (event, terminal) => { if (event === 'opened') session = terminal } })
+  const slow = viewer(terminals, { acks: false })
   await slow.open()
   slow.type('head -c 6000000 /dev/zero | tr "\\0" x; echo; echo DONE\r')
   await until(() => slow.at > 400_000)
   await new Promise(resolve => setTimeout(resolve, 400))
   assert.ok(slow.at < 1_000_000, `${slow.at} sent without a word of it being seen`)
   terminals.peerClosed('c1')
-  await new Promise(resolve => setTimeout(resolve, 1500))
+  await until(() => session?.at > 6_000_000, 'the detached terminal did not finish writing')
   const back = terminals.attach({ ...slow.own, from: slow.at }, { deviceId: 'mac', connectionId: 'c2', send: async () => {} })
   assert.ok(back.at > 6_000_000, 'it went on'); assert.ok(back.missed > 0, 'what did not fit is said to be missing')
   assert.ok(back.at - back.from <= 2 * 1024 * 1024)

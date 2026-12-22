@@ -64,6 +64,7 @@ const FIRST_LIST_WAIT_MS = 5_000
 const TOOLS_TIMEOUT_MS = 6_000
 /** How long link_devices waits for the devices in all: those slower keep what they said last time until they answer. */
 const LOOKUP_BUDGET_MS = 1_500
+const DEVICE_LIST_TIMEOUT_MS = 2_200
 /** What a computer says changed is looked at this much later: several changes come together (a plugin starts, then its tools). */
 const CHANGED_MS = 250
 /** Never ask the Server for the device list more often than this, even when asked to refresh (it rate-limits). */
@@ -135,9 +136,19 @@ const FLOWS_TOOL = { name: FLOWS,
     required: ['action'], additionalProperties: false } }
 const SECRETS = `${PREFIX}secrets`
 const SECRETS_TOOL = { name: SECRETS,
-  description: 'The secrets in the account\'s vault (API keys, tokens, database passwords the person put in linxiq\'s 保险箱 page): use one without getting it — you never see its value, and never ask your user for one (tell them to add it on the 保险箱 page). list gives them (name, kind, the hosts each may be sent to, whether it may go into commands) from a computer where the vault is open. request makes an HTTP request from that computer with the secret put in where you write {{secret}} (in a header value or the body, not the address), only to its hosts and over https; you get the status, a few headers and the body, with the secret masked. run runs a command there with secrets in its environment ({ "OPENAI_API_KEY": "openai" }), only for secrets the person allowed in commands, where commands are switched on; the output has them masked. The first use of each secret by you waits for the person to allow it on the web (an email brings them to the 权限 page; up to 10 minutes); after that it goes at once until they take it back.',
+  description: 'The secrets in the account\'s vault (API keys, tokens, database passwords the person put in linxiq\'s 保险箱 page): use one without getting it — you never see its value, and never ask your user for one (tell them to add it on the 保险箱 page). list gives them (name, kind, the hosts each may be sent to, whether it may go into commands) from a computer where the vault is open. request makes an HTTP request from that computer with the secret put in where you write {{secret}} (in a header value or the body, not the address), only to its hosts and over https; you get the status, a few headers and the body, with the secret masked. run runs a command there with secrets in its environment ({ "OPENAI_API_KEY": "openai" }), only for secrets the person allowed in commands, where commands are switched on; the output has them masked. The first use of a secret by an Agent asks the owner (and persists until revoked), or skips approval automatically for the owner\'s own Agents on eligible API keys/tokens when unattended mode is enabled in 保险箱. propose submits metadata (including hosts and optional command: true) and local source pointers for the owner to review and import on that computer. Never send plaintext.',
   inputSchema: { type: 'object', properties: {
-    action: { type: 'string', enum: ['list', 'request', 'run'] },
+    action: { type: 'string', enum: ['list', 'propose', 'request', 'run'] },
+    items: { type: 'array', minItems: 1, maxItems: 40, items: { type: 'object', additionalProperties: false, required: ['name', 'source'],
+      properties: {
+        name: { type: 'string' }, kind: { enum: ['api-key', 'token', 'database', 'other'] },
+        hosts: { type: 'array', items: { type: 'string' } }, command: { type: 'boolean' }, note: { type: 'string' },
+        source: { oneOf: [
+          { type: 'object', additionalProperties: false, required: ['kind', 'var'], properties: { kind: { const: 'env' }, var: { type: 'string' } } },
+          { type: 'object', additionalProperties: false, required: ['kind', 'path', 'field'], properties: { kind: { const: 'json_file' }, path: { type: 'string' }, field: { type: 'string' } } },
+          { type: 'object', additionalProperties: false, required: ['kind', 'path', 'key'], properties: { kind: { const: 'dotenv_file' }, path: { type: 'string' }, key: { type: 'string' } } },
+        ] },
+      } }, description: 'propose 仅接受配置项名称、用途和本机来源指针。不得发送明文。' },
     company: { type: 'string', description: '公司保险箱的公司名称或编号。与个人条目重名时请写明公司。公司的条目只在本机使用。' },
     device: { type: 'string', description: 'The computer to use it on (one where the vault is open; link_devices says which); default: yours, or one that has it open' },
     secret: { type: 'string', description: 'For request: the secret\'s name or id' },
@@ -605,9 +616,13 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     let behindTimer = null
     // Only into the latest list: a newer lookup has the newer answers.
     const behind = () => { behindTimer ??= setTimeout(() => { behindTimer = null; if (current && mine === lookups) merge(current) }, 50); behindTimer.unref?.() }
-    const listed = (await controller.devices({ describe: true, describeTimeoutMs: Math.max(250, deadline - Date.now()),
+    let timer
+    const deadlineFailure = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error('设备列表刷新超时，正在等待重新连接'), { code: 'DEVICE_LIST_TIMEOUT' })), DEVICE_LIST_TIMEOUT_MS)
+    })
+    const listed = (await Promise.race([controller.devices({ describe: true, describeTimeoutMs: Math.max(250, deadline - Date.now()),
       onDescribed: described => {
-        if (described.describe?.product !== 'linxiq' || outdated(described.deviceId)) return
+        if (mine !== lookups || described.describe?.product !== 'linxiq' || outdated(described.deviceId)) return
         const fresh = expand(described)
         if (current) {
           // Late: it takes the place of what it said last time (or joins the list), and its tools follow.
@@ -615,7 +630,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           behind()
         }
         for (const device of fresh) ask(device)
-      } })).map(device => device.describe || !known.get(device.deviceId)?.describe ? device : withoutPluginConnectors({ ...device, describe: known.get(device.deviceId).describe }))
+      } }), deadlineFailure]).catch(error => { if (mine === lookups) lookups++; throw error }).finally(() => clearTimeout(timer))).map(device => device.describe || !known.get(device.deviceId)?.describe ? device : withoutPluginConnectors({ ...device, describe: known.get(device.deviceId).describe }))
     const devices = listed.filter(device => device.describe?.product === 'linxiq').flatMap(expand)
     // Those described from memory (and any a controller described without telling as it went) are asked now.
     for (const device of devices) ask(device)
@@ -1042,7 +1057,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   async function callSecrets(args, signal) {
     const fail = text => ({ content: [{ type: 'text', text }], isError: true })
     const { action, device, ...rest } = args
-    if (!['list', 'request', 'run'].includes(action)) return fail('action is list, request or run')
+    if (!['list', 'propose', 'request', 'run'].includes(action)) return fail('action is list, propose, request or run')
     const { devices } = await discover().catch(() => catalog)
     const open = devices.filter(item => !item.browser && item.online !== false && item.describe?.product === 'linxiq' && item.describe?.vault?.open)
     let target
@@ -1050,7 +1065,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       target = await resolveDevice(device).catch(() => undefined)
       if (!target) return fail(`No computer ${device} in this account`)
     } else target = open.find(item => masterId && item.describe?.machineId === masterId) ?? open[0]
-    const shared = await sharedSecrets?.(args, target, devices, signal)
+    if (action === 'propose' && (membership || args.company || !device)) return fail('仅本人 Agent 可以提议个人保险箱导入，请指定配置所在电脑。')
+    const shared = action === 'propose' ? undefined : await sharedSecrets?.(args, target, devices, signal)
     if (shared !== undefined) return oneText(shared)
     if (args.company) return fail('没有找到这家公司的保险箱')
     if (!target) return fail('The vault is not open on any computer of this account that is online: the person opens it on linxiq\'s 保险箱 page (signing in with the password opens it there).')
@@ -1321,7 +1337,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (failure?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp) return { content: [{ type: 'text', text: await controller.signInHelp({ email: args.email }) }], isError: true }
       if (failure) {
         const seen = devices.map(device => `${device.name} (${device.platform}): ${(device.describe?.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`)
-        return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\nLast seen (whether they are online now is unknown):\n${seen.join('\n')}` : ''}` }], isError: true }
+        return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\n离线缓存，设备在线状态未核实：\n${seen.join('\n')}` : ''}` }], isError: true }
       }
       // The conventions as one computer of the account has them: this one when it is the Agent's, else one online.
       const source = conventionsSource(devices)

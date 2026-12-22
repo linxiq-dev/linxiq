@@ -161,3 +161,17 @@ test('sharedStorage edit 与 grant 会过滤多余字段，避免触发服务端
   assert.deepEqual(Object.keys(editReq.body).sort(), ['action', 'baseRev', 'path'])
   assert.deepEqual(Object.keys(grantReq.body).sort(), ['allowedPrefixes', 'expiresAt', 'maxBytes', 'name', 'workspaceId', 'write'])
 })
+
+test('离线时状态和列表先显示缓存提示，JSON 保持可解析', async () => {
+  const stamp = Date.parse('2026-12-22T01:00:00Z')
+  const tree = { device: 'example', items: [], offline: true, lastSyncedAt: stamp }
+  for (const command of ['status', 'ls']) {
+    const lines = []
+    await runStorageCli([command], { call: async () => tree, stdout: line => lines.push(line) })
+    assert.equal(lines[0], '离线缓存，非实时状态 · 最后同步 2026-12-22T01:00:00.000Z')
+    lines.length = 0
+    await runStorageCli([command, '--json'], { call: async () => tree, stdout: line => lines.push(line) })
+    assert.equal(JSON.parse(lines[0]).offline, true)
+    assert.equal(JSON.parse(lines[0]).lastSyncedAt, stamp)
+  }
+})

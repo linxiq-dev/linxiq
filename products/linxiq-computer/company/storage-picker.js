@@ -1,4 +1,5 @@
 /** Only run in the signed-in person's session. No path, shell argument or script is supplied by HTTP. */
+import { readImportFile } from '../vault-import.js'
 import { selectCloud } from './storage-cloud.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -18,6 +19,7 @@ async function native(kind, title, names=[]) {
       const code = kind==='secret' ? 'return text returned of (display dialog labelText default answer "" with hidden answer buttons {"取消","连接"} default button "连接" cancel button "取消")' :
         kind==='name' ? 'return text returned of (display dialog labelText default answer "" buttons {"取消","继续"} default button "继续" cancel button "取消")' :
         kind==='pick' ? 'set optionsList to items 2 thru -1 of argv\nset selectionList to choose from list optionsList with prompt labelText\nif selectionList is false then return ""\nrepeat with i from 1 to count of optionsList\nif (item i of optionsList) is (item 1 of selectionList) then return i\nend repeat\nreturn ""' :
+        kind === 'file' ? 'return POSIX path of (choose file with prompt labelText invisible true)' :
         kind === 'folder' ? 'return POSIX path of (choose folder with prompt labelText)' :
         kind === 'url' ? 'return text returned of (display dialog labelText default answer "https://" buttons {"取消", "下一步"} default button "下一步" cancel button "取消")' :
           'display dialog labelText buttons {"取消", "确认"} default button "取消" cancel button "取消" with icon caution\nreturn "yes"'
@@ -41,7 +43,7 @@ async function native(kind, title, names=[]) {
         $w.Controls.AddRange(@($label,$inputBox,$ok,$no));$w.CancelButton=$no;$w.AcceptButton=$ok
         if($w.ShowDialog() -eq 'OK'){ if($env:LINXIQ_FIELD -eq 'pick'){$inputBox.SelectedIndex+1}else{$inputBox.Text}}
         $w.Dispose()
-        ` : kind === 'folder' ? '$d=New-Object System.Windows.Forms.FolderBrowserDialog;$d.Description=$t;if ($d.ShowDialog() -eq "OK") {$d.SelectedPath}' :
+        ` : kind === 'file' ? '$d=New-Object System.Windows.Forms.OpenFileDialog;$d.Title=$t;$d.Filter="配置文件|*.env;*.json|所有文件|*.*";if ($d.ShowDialog() -eq "OK") {$d.FileName}' : kind === 'folder' ? '$d=New-Object System.Windows.Forms.FolderBrowserDialog;$d.Description=$t;if ($d.ShowDialog() -eq "OK") {$d.SelectedPath}' :
           kind === 'url' ? 'Add-Type -AssemblyName Microsoft.VisualBasic;[Microsoft.VisualBasic.Interaction]::InputBox($t,"灵栖 · 公司用途","https://")' :
             'if([System.Windows.Forms.MessageBox]::Show($t,"灵栖 · 本机确认","OKCancel","Warning","Button2") -eq "OK"){"yes"}')
       result = await run(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
@@ -49,13 +51,21 @@ async function native(kind, title, names=[]) {
     } else {
       result = await run('/usr/bin/zenity', kind==='secret' ? ['--password','--title='+title] :
         kind==='pick' ? ['--list','--no-markup','--title='+title,'--column=序号','--column=名称','--hide-column=1','--print-column=1',...names.flatMap((n,i)=>[String(i+1),n])] :
-        kind==='name' ? ['--entry','--no-markup','--text='+title] : kind === 'folder' ? ['--file-selection', '--directory', '--title=' + title] :
+        kind==='name' ? ['--entry','--no-markup','--text='+title] : kind === 'file' ? ['--file-selection', '--title=' + title] : kind === 'folder' ? ['--file-selection', '--directory', '--title=' + title] :
         kind === 'url' ? ['--entry', '--no-markup', '--entry-text=https://', '--text=' + title] :
           ['--question', '--no-markup', '--default-cancel', '--text=' + title], options)
       if (kind === 'confirm') return 'yes'
     }
     return result.stdout.trim() || null
   } catch { return null }
+}
+
+export async function pickVaultImportFile() {
+  const path = await native('file', '选择要导入保险箱的 .env 或 JSON 文件')
+  if (!path) return null
+  try {
+    return { text: await readImportFile(path), format: path.toLowerCase().endsWith('.json') ? 'json' : 'env' }
+  } catch { throw new Error('无法读取所选的配置文件。请选择大小不超过 512 KB 的普通文件。') }
 }
 
 export async function pickCompanyFolder({ kind = 'workspace', company } = {}) {

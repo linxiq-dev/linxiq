@@ -89,3 +89,33 @@ test('the 保险箱 page: a computer that asked shows its digits; a vault the Se
   await page.handle({ type: 'forgetClosed' }); await settle()
   assert.ok(f.calls.some(call => call[0] === 'forgetClosed'))
 })
+
+test('批量预览从不把值发回窗口，且失败保留预览，成功只清导入表单', async () => {
+  const f = fakes({ status: () => ({ enabled: true, open: true }) })
+  const states = [], secret = 'synthetic-import-fixture'
+  let allow = false
+  f.secrets.saveBatch = async rows => {
+    assert.equal(rows[0].value, secret)
+    assert.equal(rows[0].name, '调整名称')
+    assert.equal(rows[0].command, true)
+    if (!allow) throw new Error('请重试')
+    return [{ name: rows[0].name }]
+  }
+  const page = createVaultPage({ vault: () => f.vault, secrets: f.secrets }).open(m => states.push(m))
+  await settle()
+  await page.handle({ type: 'importPreview', text: 'FISH_API_KEY=' + secret })
+  const preview = states.at(-1).importPreview
+  assert.equal(preview.items[0].hosts[0], 'api.fish.audio')
+  assert.equal(preview.items[0].command, true)
+  assert.ok(!JSON.stringify(states).includes(secret))
+  const request = { type: 'secretSaveBatch', id: preview.id, items: [{ name: '调整名称', hosts: 'api.fish.audio', command: true }] }
+  await page.handle(request)
+  assert.equal(states.at(-1).error, '请重试')
+  assert.equal(states.at(-1).importPreview.id, preview.id)
+  assert.ok(!states.some(m => m.type === 'cleared'))
+  allow = true
+  await page.handle(request)
+  assert.equal(states.at(-1).importPreview, undefined)
+  assert.deepEqual(states.filter(m => m.type === 'cleared'), [{ type: 'cleared', form: 'import' }])
+  assert.ok(!JSON.stringify(states).includes(secret))
+})

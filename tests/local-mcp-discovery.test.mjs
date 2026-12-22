@@ -179,3 +179,24 @@ test('a change that could not be looked at is looked at with the next call', asy
   await request('tools/list', {})
   assert.equal(looked, before + 1)
 })
+
+test('控制器长时间重连时，刷新快速返回缓存并标明在线状态未核实', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  let reconnect = false
+  const node = { deviceId: 'mac', name: 'Mac', platform: 'darwin', online: true, describe: describe('command') }
+  const controller = {
+    devices: async () => reconnect ? await new Promise(() => {}) : [node],
+    tools: async () => ({ tools: [tool('command')] }),
+  }
+  const served = serveLocalMcp({ controller, version: 'test', input, output })
+  t.after(() => { input.end(); return served })
+  const { request } = client(input, output)
+  await request('tools/call', { name: 'link_devices', arguments: {} })
+  reconnect = true
+  await delay(5100)
+  const start = Date.now()
+  const result = (await request('tools/call', { name: 'link_devices', arguments: { refresh: true } })).result
+  assert.ok(Date.now() - start < 3000)
+  assert.match(result.content[0].text, /离线缓存，设备在线状态未核实/)
+  assert.match(result.content[0].text, /Mac/)
+})

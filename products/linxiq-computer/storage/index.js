@@ -13,7 +13,7 @@ import { storageHttp } from './http.js'
 import { directServices,servicePeerHost } from './service-peer.js'
 import { startProvider } from './native.js'
 
-export function sharedStorage({home,server,token,enabled,files,controller,device,check,open,openFolder,service,system=false}) {
+export function sharedStorage({home,server,token,enabled,online=()=>true,files,controller,device,check,open,openFolder,service,system=false}) {
   let session,opening,lifetime
   const listeners=new Set()
   const emitUpdate=()=>{ for (const fn of listeners) try { fn() } catch {} }
@@ -162,7 +162,8 @@ export function sharedStorage({home,server,token,enabled,files,controller,device
     tree:async({sync=false}={})=>{
       const currentSession=await ready()
       if (sync) await currentSession.engine.sync()
-      return snapshot(currentSession)
+      const result=snapshot(currentSession)
+      return online() ? result : {...result,offline:true}
     },
     sync:async()=>{
       const currentSession=await ready()
