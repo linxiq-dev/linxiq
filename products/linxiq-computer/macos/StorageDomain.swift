@@ -14,10 +14,7 @@ import CoreServices
     static func main() async {
         if CommandLine.arguments.dropFirst().first == "--check-startup" { return }
         do { try await serve() }
-        catch {
-            let e = error as NSError
-            status(e.domain == NSFileProviderErrorDomain && e.code == -2011 ? "disabled" : "unavailable")
-        }
+        catch { status("unavailable") }
     }
 
     static func serve() async throws {
@@ -42,17 +39,23 @@ import CoreServices
         // Register the nested bundle without changing the user's extension setting.
         LSRegisterURL(Bundle.main.bundleURL as CFURL, false)
         let domain = NSFileProviderDomain(identifier:NSFileProviderDomainIdentifier(id),displayName:"灵栖共享存储")
-        if !(try await NSFileProviderManager.domains()).contains(where: { $0.identifier == domain.identifier }) {
-            try await NSFileProviderManager.add(domain)
-        }
-        guard let manager = NSFileProviderManager(for:domain) else { status("unavailable"); return }
+        var manager: NSFileProviderManager?
         var last = ""
         while let line = await Task.detached(operation: { readLine() }).value {
             if line == "sync" {
-                let enabled = try await NSFileProviderManager.domains().first(where: { $0.identifier == domain.identifier })?.userEnabled == true
                 var state = "disabled"
-                if enabled {
-                    do {
+                do {
+                    // PlugInKit and File Provider may settle after the app has launched.
+                    // Retry a transient failure on the next sync, in this same process.
+                    var current = try await NSFileProviderManager.domains().first(where: { $0.identifier == domain.identifier })
+                    if current == nil && manager == nil {
+                        try await NSFileProviderManager.add(domain)
+                        current = try await NSFileProviderManager.domains().first(where: { $0.identifier == domain.identifier })
+                    }
+                    guard let current else { throw NSFileProviderError(.serverUnreachable) }
+                    if current.userEnabled {
+                        if manager == nil { manager = NSFileProviderManager(for:current) }
+                        guard let manager else { throw NSFileProviderError(.serverUnreachable) }
                         if #available(macOS 13, *) {
                             if channel == nil {
                                 guard let service = try await manager.service(named:storageServiceName, for:.rootContainer) else { throw NSFileProviderError(.serverUnreachable) }
@@ -73,17 +76,17 @@ import CoreServices
                         try await manager.signalEnumerator(for:.workingSet)
                         try await manager.signalEnumerator(for:.rootContainer)
                         state = "ready"
-                    } catch {
-                        channel?.invalidate()
-                        channel = nil
-                        state = "unavailable"
                     }
-                } else {
+                } catch {
+                    let e = error as NSError
+                    state = e.domain == NSFileProviderErrorDomain && e.code == -2011 ? "disabled" : "unavailable"
+                }
+                if state != "ready" {
                     channel?.invalidate()
                     channel = nil
                 }
                 if state != last { status(state); last = state }
-            } else if last == "ready" && line.hasPrefix("evict\t") {
+            } else if let manager, last == "ready" && line.hasPrefix("evict\t") {
                 try? await manager.evictItem(identifier:NSFileProviderItemIdentifier(String(line.dropFirst(6))))
             }
         }

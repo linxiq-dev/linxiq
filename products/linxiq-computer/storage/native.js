@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
@@ -5,7 +6,8 @@ import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 // Optional OS projection of the same manifest. Never put placeholders under the directory scanner.
 export function startProvider({scope,http,engine,signal}) {
   const mac=process.platform==='darwin'
-  const file=mac?join(import.meta.dirname,'../Helpers/linxiq-storage.app/Contents/MacOS/linxiq-storage'):join(import.meta.dirname,'linxiq-storage.exe')
+  const contents=join(import.meta.dirname,'../Helpers/linxiq-storage.app/Contents')
+  const file=mac?join(contents,'MacOS/linxiq-storage'):join(import.meta.dirname,'linxiq-storage.exe')
   if ((!mac && process.platform!=='win32') || !existsSync(file)) return
   let child, retry, known=new Map(), state='starting'
   const setState=value=>{
@@ -63,7 +65,13 @@ export function startProvider({scope,http,engine,signal}) {
       else if(!signal.aborted) retry=setTimeout(launch,60000).unref()
     }
   }
-  launch()
+  if(mac) {
+    // Replacing the outer .app can drop the nested extension's registration.
+    // Register only this installed bundle, never change the user's election.
+    // Still try File Provider if PlugInKit is unavailable or times out.
+    const extension=join(contents,'PlugIns/LinxiqStorage.appex')
+    execFile('/usr/bin/pluginkit',['-a',extension],{signal,timeout:5000},launch)
+  } else launch()
   const timer=setInterval(()=>{ if (mac) line('sync'); else sync() },mac?30000:3600000).unref()
   engine.events.on('manifest',sync)
   signal.addEventListener('abort',()=>{
