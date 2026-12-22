@@ -216,10 +216,12 @@ try {
     if ($d.ShowDialog() -eq "OK") { Write-Output $d.SelectedPath }
 }
 "#;
+        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let encoded = encode_base64(&utf16);
         let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         let ps = std::path::Path::new(&system_root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
         let mut cmd = std::process::Command::new(ps);
-        cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", &encoded])
             .creation_flags(CREATE_NO_WINDOW);
         if let Some(dir) = initial.filter(|s| !s.trim().is_empty()) {
             cmd.env("LINXIQ_PICK_INIT", dir.trim());
@@ -229,6 +231,22 @@ try {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .filter(|s| !s.is_empty())
+    }
+
+    fn encode_base64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+        }
+        out
     }
 
     pub fn stamp() -> String {
