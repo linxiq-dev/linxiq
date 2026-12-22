@@ -2214,13 +2214,14 @@ mod theme_tests {
         let context = egui::Context::default();
         panel::configure(&context);
         context.set_theme(egui::ThemePreference::Light);
-        let tall = context.run_ui(
+        let mut tall = context.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 680.0))),
                 ..Default::default()
             },
             |ui| desktop.draw(ui),
         );
+        tall.textures_delta.clear();
         assert!(contains(&tall, "其他设备 · 1"));
         assert!(contains(&tall, "linux-nas"));
     }
