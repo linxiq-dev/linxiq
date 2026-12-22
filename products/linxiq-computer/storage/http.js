@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { page,pageScript } from './page.js'
 
-export async function storageHttp({engine,api,history,openFolder,desktop=()=>undefined,enabled=()=>true}) {
+export async function storageHttp({engine,api,history,openFolder,desktop=()=>undefined,provider=()=>undefined,enabled=()=>true}) {
   const credential=()=>randomBytes(32).toString('base64url')
   const token=credential(), sessions=new Map()
   const server=createServer(async(req,res)=>{
@@ -48,7 +48,7 @@ export async function storageHttp({engine,api,history,openFolder,desktop=()=>und
       if (method==='GET' && url==='/storage/tree') {
         const status=engine.status()
         if(desktop()) Object.assign(status.settings,desktop().status())
-        return end(200,{...status,canOpen:!!openFolder,hasHistory:!!history})
+        return end(200,{...status,provider:provider(),canOpen:!!openFolder,hasHistory:!!history})
       }
       if (url.startsWith('/storage/file/')) {
         const path=decodeURIComponent(url.slice('/storage/file/'.length))

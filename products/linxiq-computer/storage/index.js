@@ -67,14 +67,14 @@ export function sharedStorage({home,server,token,enabled,files,controller,device
     const engine=await storageEngine({home:folder,connect,initial,api:localApi,signal,system})
     try {
       signal.throwIfAborted()
-      let desktop
-      const http=await storageHttp({engine,api:localApi,openFolder,history,desktop:()=>desktop,enabled:()=>enabled()&&!signal.aborted})
+      let desktop, provider
+      const http=await storageHttp({engine,api:localApi,openFolder,history,desktop:()=>desktop,provider:()=>provider?.status(),enabled:()=>enabled()&&!signal.aborted})
       const file=join(folder,'local.json')
       try {
         signal.throwIfAborted()
         writeFileAtomic(file,JSON.stringify({base:http.base,token:http.token}),0o600)
         if(system) desktop=desktopMirror({scope,engine,base:http.base,token:http.token,signal})
-        const provider=startProvider({folder,scope,http,engine,signal,system})
+        provider=startProvider({folder,scope,http,engine,signal,system})
         session={engine,http,provider}
         void subscribe(engine,signal)
         engine.wake()

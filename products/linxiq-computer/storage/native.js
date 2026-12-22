@@ -5,9 +5,14 @@ import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 // Optional OS projection of the same manifest. Never put placeholders under the directory scanner.
 export function startProvider({scope,http,engine,signal}) {
   const mac=process.platform==='darwin'
-  const file=mac?join(import.meta.dirname,'../MacOS/linxiq-storage'):join(import.meta.dirname,'linxiq-storage.exe')
+  const file=mac?join(import.meta.dirname,'../Helpers/linxiq-storage.app/Contents/MacOS/linxiq-storage'):join(import.meta.dirname,'linxiq-storage.exe')
   if ((!mac && process.platform!=='win32') || !existsSync(file)) return
-  let child, retry, known=new Map()
+  let child, retry, known=new Map(), state='starting'
+  const setState=value=>{
+    if(!mac || state===value || signal.aborted) return
+    state=value
+    engine.events.emit('manifest',{seq:engine.status().seq,provider:state})
+  }
   const line=value=>child?.stdin?.write(value+'\n')
   function sync() {
     const {items,device,settings}=engine.status()
@@ -30,20 +35,40 @@ export function startProvider({scope,http,engine,signal}) {
   function launch() {
     if(signal.aborted) return
     try {
-      child=desktopSpawn(file,[scope],{stdio:['pipe','ignore','ignore'],windowsHide:true})
+      child=desktopSpawn(file,[scope],{stdio:['pipe',mac?'pipe':'ignore','ignore'],windowsHide:true})
+      if (mac) {
+        let output=''
+        child.stdout.setEncoding('utf8').on('data',chunk=>{
+          output+=chunk
+          const lines=output.split('\n')
+          output=lines.pop().slice(-32)
+          for(const s of lines) if(['ready','disabled','unavailable'].includes(s)) setState(s)
+        })
+      }
       child.stdin.on('error',()=>{})
       child.on('error',()=>{})
-      child.once('close',()=>{child=undefined;if(!signal.aborted)retry=setTimeout(launch,60000).unref()})
+      child.once('close',()=>{
+        child=undefined
+        if(signal.aborted)return
+        // A macOS sandbox refusal can happen before main. Do not launch a
+        // crashing executable every minute, or stop directory sync with it.
+        if(mac) setState('unavailable')
+        else retry=setTimeout(launch,60000).unref()
+      })
       line(mac?JSON.stringify({base:http.base,token:http.token}):new URL(http.base).port+'\t'+http.token)
       known.clear()
       sync()
-    } catch {retry=setTimeout(launch,60000).unref()}
+    } catch {
+      if(mac) setState('unavailable')
+      else if(!signal.aborted) retry=setTimeout(launch,60000).unref()
+    }
   }
   launch()
-  const timer=setInterval(sync,3600000).unref()
+  const timer=setInterval(()=>{ if (mac) line('sync'); else sync() },mac?30000:3600000).unref()
   engine.events.on('manifest',sync)
   signal.addEventListener('abort',()=>{
     clearInterval(timer);clearTimeout(retry);engine.events.off('manifest',sync)
     child?.stdin?.end()
   },{once:true})
+  return {status:()=>mac?state:undefined}
 }

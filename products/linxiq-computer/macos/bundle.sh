@@ -243,7 +243,8 @@ fi
 # App Group. Sign those last, then seal just the enclosing application.
 bash "$root/products/linxiq-computer/macos/storage-provider.sh" "$app" "$version"
 codesign --force --sign "${identity:--}" ${keychain[@]+"${keychain[@]}"} "$app" >/dev/null
-for item in "$app/Contents/MacOS/linxiq-storage" "$app/Contents/PlugIns/LinxiqStorage.appex"; do
+storage_host="$app/Contents/Helpers/linxiq-storage.app"
+for item in "$storage_host" "$storage_host/Contents/PlugIns/LinxiqStorage.appex"; do
   codesign --verify --strict "$item"
   codesign -d --entitlements - --xml "$item" 2>/dev/null | plutil -convert json -o - -- - | node -e '
     const e = JSON.parse(require("node:fs").readFileSync(0, "utf8"))

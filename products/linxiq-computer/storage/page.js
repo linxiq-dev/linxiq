@@ -18,7 +18,7 @@ label{display:block;margin:10px 0}#notice{color:#9c4611;overflow-wrap:anywhere}#
 @media (max-width:650px){main{padding:22px 4%}.file>.grow{flex-basis:100%}.file{gap:8px}.file button{font-size:14px}#search,#folder{max-width:100%;width:100%}.upload{flex-basis:100%}}
 </style><main>
 <header><h1>共享存储</h1><div class="row"><button id="directory" hidden>打开目录</button><button id="refresh">刷新</button></div></header>
-<div id="summary"></div><div role="status" id="notice"></div>
+<div id="summary"></div><div role="status" id="finder"></div><div role="status" id="notice"></div>
 <details><summary>本机目录与云端空间</summary>
 <label>共享目录（更换时选择空目录，原文件留在原处）<input class="grow" size="60" id="root"></label>
 <div class="row"><label>自动同步至多 <input type="number" min="0" id="light" style="width:6em"> MB 的文件</label>
@@ -103,6 +103,12 @@ function client() {
     tree=await (await request('tree')).json()
     $('directory').hidden=!tree.canOpen
     $('historyFiles').hidden=!tree.hasHistory
+    $('finder').textContent=({
+      starting:'正在连接 Finder…',
+      ready:'Finder 已启用按需下载。',
+      disabled:'Finder 同步未启用。请在系统设置的“登录项与扩展”中找到文件提供程序，开启“灵栖共享存储”。普通同步目录仍可使用。',
+      unavailable:'Finder 暂时无法连接。请先使用普通同步目录，检查系统扩展设置后重新打开灵栖。'
+    })[tree.provider]||''
     $('summary').textContent=(tree.error||'已连接')+' · '+(tree.settings.defaultRoot?'默认共享目录':tree.settings.root)
     render()
     if(!config)return
