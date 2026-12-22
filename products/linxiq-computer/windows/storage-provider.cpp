@@ -80,19 +80,48 @@ static void CALLBACK hydrate(const CF_CALLBACK_INFO* info, const CF_CALLBACK_PAR
     } catch (...) { transfer(info, pos, left, nullptr); }
 }
 
-static bool directory(const fs::path& path) {
-    if (!CreateDirectoryW(path.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+static bool directory(const fs::path& path, bool create = true) {
+    if (create && !CreateDirectoryW(path.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
     auto flags = GetFileAttributesW(path.c_str());
     return flags != INVALID_FILE_ATTRIBUTES && (flags & FILE_ATTRIBUTE_DIRECTORY) && !(flags & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+static bool setPlaceholderReadOnly(const fs::path& path, bool readonly, bool* wasReadOnly = nullptr) {
+    HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    bool ok = false;
+    FILE_BASIC_INFO basic{};
+    alignas(CF_PLACEHOLDER_BASIC_INFO) BYTE data[8192]{};
+    if (GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) &&
+        !(basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        SUCCEEDED(CfGetPlaceholderInfo(handle, CF_PLACEHOLDER_INFO_BASIC, data, sizeof(data), nullptr))) {
+        auto info = reinterpret_cast<CF_PLACEHOLDER_BASIC_INFO*>(data);
+        bool had = (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0;
+        if (wasReadOnly) *wasReadOnly = had;
+        if (had == readonly) {
+            ok = true;
+        } else if (readonly || info->InSyncState == CF_IN_SYNC_STATE_IN_SYNC) {
+            FILE_BASIC_INFO next{};
+            DWORD attrs = readonly ? (basic.FileAttributes | FILE_ATTRIBUTE_READONLY)
+                                   : (basic.FileAttributes & ~FILE_ATTRIBUTE_READONLY);
+            next.FileAttributes = attrs ? attrs : FILE_ATTRIBUTE_NORMAL;
+            ok = SetFileInformationByHandle(handle, FileBasicInfo, &next, sizeof(next)) != 0;
+        }
+    }
+    CloseHandle(handle);
+    return ok;
 }
 static void change(const fs::path& root, const vector<string>& parts) {
     if (parts.size() < 2) return;
     const auto& action = parts[0];
+    bool isFile = action == "file" && parts.size() == 6;
+    if (!isFile && action != "remove" && action != "evict") return;
     fs::path relative(wide(parts[1]));
     if (relative.has_root_path() || relative.empty()) return;
     fs::path parent = root;
     for (auto& part : relative.parent_path()) {
-        if (part == ".." || part == "." || !directory(parent / part)) return;
+        if (part == ".." || part == "." || !directory(parent / part, isFile)) return;
         parent /= part;
     }
     auto path = root / relative;
@@ -100,7 +129,7 @@ static void change(const fs::path& root, const vector<string>& parts) {
     if (name == "." || name == ".." || name.empty()) return;
     CF_FS_METADATA meta{};
     string identity;
-    if (action == "file" && parts.size() == 6) {
+    if (isFile) {
         meta.BasicInfo.FileAttributes = FILE_ATTRIBUTE_READONLY;
         meta.BasicInfo.LastWriteTime.QuadPart = stoll(parts[4])*10000 + 116444736000000000LL;
         meta.BasicInfo.CreationTime = meta.BasicInfo.LastAccessTime = meta.BasicInfo.ChangeTime = meta.BasicInfo.LastWriteTime;
@@ -117,26 +146,63 @@ static void change(const fs::path& root, const vector<string>& parts) {
             return;
         }
     }
-    HANDLE file = INVALID_HANDLE_VALUE;
-    if (FAILED(CfOpenFileWithOplock(path.c_str(), CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_WRITE_ACCESS |
-                                   CF_OPEN_FILE_FLAG_DELETE_ACCESS, &file))) return;
-    alignas(CF_PLACEHOLDER_BASIC_INFO) BYTE data[8192]{};
-    if (SUCCEEDED(CfGetPlaceholderInfo(file, CF_PLACEHOLDER_INFO_BASIC, data, sizeof(data), nullptr))) {
-        auto old = reinterpret_cast<CF_PLACEHOLDER_BASIC_INFO*>(data);
-        if (old->InSyncState == CF_IN_SYNC_STATE_IN_SYNC) {
-            if (action == "remove") {
+    // Remove only needs DELETE access; requesting WRITE_ACCESS fails with E_ACCESSDENIED on read-only placeholders.
+    if (action == "remove") {
+        HANDLE file = INVALID_HANDLE_VALUE;
+        if (FAILED(CfOpenFileWithOplock(path.c_str(), CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_DELETE_ACCESS, &file))) return;
+        alignas(CF_PLACEHOLDER_BASIC_INFO) BYTE data[8192]{};
+        if (SUCCEEDED(CfGetPlaceholderInfo(file, CF_PLACEHOLDER_INFO_BASIC, data, sizeof(data), nullptr))) {
+            auto old = reinterpret_cast<CF_PLACEHOLDER_BASIC_INFO*>(data);
+            if (old->InSyncState == CF_IN_SYNC_STATE_IN_SYNC) {
                 FILE_DISPOSITION_INFO_EX disposition{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE};
                 SetFileInformationByHandle(CfGetWin32HandleFromProtectedHandle(file), FileDispositionInfoEx, &disposition, sizeof(disposition));
-            } else if (action == "evict" && old->PinState != CF_PIN_STATE_PINNED) {
+            }
+        }
+        CfCloseHandle(file);
+        return;
+    }
+    // Probe without WRITE_ACCESS first so unchanged or pinned read-only placeholders need no attribute change.
+    bool needsWrite = false;
+    {
+        HANDLE probe = INVALID_HANDLE_VALUE;
+        if (FAILED(CfOpenFileWithOplock(path.c_str(), CF_OPEN_FILE_FLAG_EXCLUSIVE, &probe))) return;
+        alignas(CF_PLACEHOLDER_BASIC_INFO) BYTE data[8192]{};
+        if (SUCCEEDED(CfGetPlaceholderInfo(probe, CF_PLACEHOLDER_INFO_BASIC, data, sizeof(data), nullptr))) {
+            auto old = reinterpret_cast<CF_PLACEHOLDER_BASIC_INFO*>(data);
+            if (old->InSyncState == CF_IN_SYNC_STATE_IN_SYNC) {
+                if (action == "evict" && old->PinState != CF_PIN_STATE_PINNED) needsWrite = true;
+                else if (!identity.empty() && identity != string((const char*)old->FileIdentity, old->FileIdentityLength)) needsWrite = true;
+            }
+        }
+        CfCloseHandle(probe);
+    }
+    if (!needsWrite) return;
+    // CfUpdatePlaceholder and CfDehydratePlaceholder require WRITE_ACCESS, which NTFS denies while READONLY is set.
+    bool wasReadOnly = false;
+    if (!setPlaceholderReadOnly(path, false, &wasReadOnly)) return;
+    struct RestoreReadOnly {
+        const fs::path& path;
+        bool active;
+        ~RestoreReadOnly() { if (active) setPlaceholderReadOnly(path, true); }
+    } restore{path, wasReadOnly};
+    struct ProtectedHandle {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~ProtectedHandle() { if (h != INVALID_HANDLE_VALUE) CfCloseHandle(h); }
+    } file;
+    if (FAILED(CfOpenFileWithOplock(path.c_str(), CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_WRITE_ACCESS, &file.h))) return;
+    alignas(CF_PLACEHOLDER_BASIC_INFO) BYTE data[8192]{};
+    if (SUCCEEDED(CfGetPlaceholderInfo(file.h, CF_PLACEHOLDER_INFO_BASIC, data, sizeof(data), nullptr))) {
+        auto old = reinterpret_cast<CF_PLACEHOLDER_BASIC_INFO*>(data);
+        if (old->InSyncState == CF_IN_SYNC_STATE_IN_SYNC) {
+            if (action == "evict" && old->PinState != CF_PIN_STATE_PINNED) {
                 LARGE_INTEGER start{}, all{}; all.QuadPart = -1;
-                CfDehydratePlaceholder(file, start, all, CF_DEHYDRATE_FLAG_NONE, nullptr);
+                CfDehydratePlaceholder(file.h, start, all, CF_DEHYDRATE_FLAG_NONE, nullptr);
             } else if (!identity.empty() && identity != string((const char*)old->FileIdentity, old->FileIdentityLength)) {
-                CfUpdatePlaceholder(file, &meta, identity.data(), (DWORD)identity.size(), nullptr, 0,
+                CfUpdatePlaceholder(file.h, &meta, identity.data(), (DWORD)identity.size(), nullptr, 0,
                     CF_UPDATE_FLAG_DEHYDRATE | CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_VERIFY_IN_SYNC, nullptr, nullptr);
             }
         }
     }
-    CfCloseHandle(file);
 }
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2 || wcslen(argv[1]) != 64 || wcsspn(argv[1], L"0123456789abcdef") != 64) return 2;
