@@ -207,7 +207,6 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSAppleEventsUsageDescription</key><string>在终端里登录 Remote 账号。</string>
 </dict></plist>
 PLIST
-bash "$root/products/linxiq-computer/macos/storage-provider.sh" "$app" "$version"
 identity=${LINXIQ_MACOS_SIGN_IDENTITY:-}
 keychain=()
 if [ -n "$identity" ] && [ -n "${LINXIQ_MACOS_KEYCHAIN:-}" ]; then keychain=(--keychain "$LINXIQ_MACOS_KEYCHAIN"); fi
@@ -240,6 +239,18 @@ else
   codesign --force --deep --sign - "$app" >/dev/null
   signature="使用临时签名，尚未经过 Apple 公证。"
 fi
+# A recursive forced signature strips the storage helpers' sandbox and
+# App Group. Sign those last, then seal just the enclosing application.
+bash "$root/products/linxiq-computer/macos/storage-provider.sh" "$app" "$version"
+codesign --force --sign "${identity:--}" ${keychain[@]+"${keychain[@]}"} "$app" >/dev/null
+for item in "$app/Contents/MacOS/linxiq-storage" "$app/Contents/PlugIns/LinxiqStorage.appex"; do
+  codesign --verify --strict "$item"
+  codesign -d --entitlements - --xml "$item" 2>/dev/null | plutil -convert json -o - -- - | node -e '
+    const e = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+    if (!e["com.apple.security.application-groups"]?.includes("group.com.linxiq.desktop.storage") ||
+        e["com.apple.security.app-sandbox"] !== true || e["com.apple.security.network.client"] !== true)
+      throw Error("共享存储组件缺少应用组或沙盒权限")'
+done
 codesign --verify --deep --strict "$app"
 
 if [ "$mode" = --dmg ]; then
