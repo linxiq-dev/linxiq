@@ -1,13 +1,17 @@
 import { DatabaseSync } from 'node:sqlite'
 import { createReadStream, constants, watch } from 'node:fs'
-import { copyFile, link, lstat, mkdir, readdir, realpath, rename, rm } from 'node:fs/promises'
-import { isAbsolute, join, resolve, sep } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { copyFile, link, lstat, mkdir, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { digestFile, objectStore } from './objects.js'
 
 const inspect = async file => lstat(file,{bigint:true}).catch(e=>{ if (e.code!=='ENOENT') throw e })
 const stamp = st => [st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':')
+const within = (root,dir) => {
+  const path=relative(root,dir)
+  return !isAbsolute(path) && path!=='..' && !path.startsWith('..'+sep)
+}
 export const STORAGE_MODES = ['on-demand','cache','projects','backup']
 export const isHeadlessEnv = () => process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
 export function keyOf(key) {
@@ -38,7 +42,11 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
   if (!STORAGE_MODES.includes(settings.mode)) settings.mode=defaults.mode
   if (typeof settings.dirSync!=='boolean') settings.dirSync=defaults.dirSync
   if (typeof settings.storeDir!=='string') settings.storeDir=''
-  const objectDir=()=>settings.storeDir||defaultObjectDir
+  // Keep existing service replicas at the top level. The desktop owns a separate
+  // namespace per local profile and account inside the chosen directory.
+  const mirrorKey=mirror && createHash('sha256').update(home).digest('hex')
+  const externalPool=dir=>mirrorKey?join(dir,'.linxiq-mirror',mirrorKey):dir
+  const objectDir=()=>settings.storeDir?externalPool(settings.storeDir):defaultObjectDir
   const useDir=()=>!system && settings.dirSync!==false
   let watcher, timer, interval, closed=false, state, serial=Promise.resolve(), error='', pending=false
   let stats={usedBytes:0,objectCount:0}
@@ -99,15 +107,24 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
     }
     return join(parent,name)
   }
-  async function bindStoreDir(dir) {
-    if (!dir) { settings={...settings,storeDir:''}; persist(); return }
-    if (!isAbsolute(dir) || resolve(dir)!==dir) throw Error('请选择本机绝对路径')
-    if (dir===settings.root || dir.startsWith(settings.root+sep) || settings.root.startsWith(dir+sep)) throw Error('对象池目录不能与同步目录重叠')
+  async function ensurePoolDir(dir) {
     await mkdir(dir,{recursive:true,mode:0o700})
     const info=await inspect(dir)
     if (!info?.isDirectory() || await realpath(dir)!==dir) throw Error('对象池目录包含链接或不可写')
-    settings={...settings,storeDir:dir}
-    persist()
+  }
+  async function prepareStoreDir(dir) {
+    if (!dir) return
+    if (!isAbsolute(dir) || resolve(dir)!==dir) throw Error('请选择本机绝对路径')
+    await ensurePoolDir(dir)
+    const pool=externalPool(dir)
+    if (mirrorKey) {
+      await ensurePoolDir(dirname(pool))
+      await ensurePoolDir(pool)
+    }
+    // The selected folder may already exist with ACLs that allow reads only.
+    const probe=join(pool,'.part-'+randomUUID())
+    await writeFile(probe,'',{flag:'wx',mode:0o600})
+    await rm(probe)
   }
   // A verified editable copy is still a P0 source after a cache eviction.
   async function workspace(e) {
@@ -123,8 +140,8 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
   async function publish(key,stream,baseRev) {
     const path=keyOf(key)
     if(!Number.isSafeInteger(baseRev) || baseRev<0) throw Error('请指定写入的基础版本')
-    const {size,sha256}=await objects.ingest(stream)
-    return api('put',{path,size,sha256,baseRev})
+    const {file,size,sha256}=await objects.ingest(stream)
+    return api('put',{path,size,sha256,baseRev},file)
   }
   async function localChanges() {
     await rootCheck()
@@ -151,7 +168,7 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
         let rev=before?.rev??0
         if (e && !e.deletedAt && e.sha256===data.sha256) rev=e.rev
         else if (before?.sha!==data.sha256) {
-          const written=await api('put',{path:key,baseRev:rev,size:data.size,sha256:data.sha256})
+          const written=await api('put',{path:key,baseRev:rev,size:data.size,sha256:data.sha256},data.file)
           rev=written.rev
           if (written.conflictOf) {
             // Keep the changed bytes under their new name before restoring the winning revision.
@@ -318,6 +335,12 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
     edit:data=>queue(async()=>{const e=await api('edit',data);await refresh();schedule();return e}),
     async configure(data) {
       return queue(async()=>{
+        const storeDir=typeof data.storeDir==='string'?data.storeDir.trim():settings.storeDir
+        const root=data.root || settings.root
+        if (storeDir && (data.root || storeDir!==settings.storeDir) && (within(root,storeDir) || within(storeDir,root))) {
+          throw Error('对象池目录不能与同步目录重叠')
+        }
+        if (storeDir!==settings.storeDir) await prepareStoreDir(storeDir)
         if (typeof data.mode==='string') {
           if (!STORAGE_MODES.includes(data.mode)) throw Error('不支持的存储模式')
           settings.mode=data.mode
@@ -329,9 +352,6 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
         if (typeof data.dirSync==='boolean' && !system) {
           settings.dirSync=data.dirSync
           if (!data.dirSync) watcher?.close()
-        }
-        if (typeof data.storeDir==='string' && data.storeDir!==settings.storeDir) {
-          await bindStoreDir(data.storeDir.trim())
         }
         if (data.root && data.root!==settings.root) {
           if (system) throw Error('请在个人会话中更换目录')
@@ -345,6 +365,7 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
         for (const key of ['cacheBytes','lightBytes']) if (Number.isSafeInteger(data[key]) && data[key]>=0) settings[key]=data[key]
         if (Array.isArray(data.projects) && data.projects.every(x=>typeof x==='string'&&!x.includes('/'))) settings.projects=[...new Set(data.projects.filter(Boolean))]
         if (data.tier && data.tier!==state.tier) await api('plan',{tier:data.tier})
+        settings.storeDir=storeDir
         persist(); schedule()
         return {ok:true}
       })

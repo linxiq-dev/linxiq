@@ -20,8 +20,8 @@ export function desktopMirror({scope,engine,base,token,signal}) {
   }
   function sync(){
     if (!child || pending.size) return
-    const {mode,lightBytes,cacheBytes,projects}=engine.status().settings
-    void send({mode,lightBytes,cacheBytes,projects}).catch(()=>{})
+    const {mode,lightBytes,cacheBytes,projects,storeDir}=engine.status().settings
+    void send({mode,lightBytes,cacheBytes,projects,storeDir}).catch(()=>{})
   }
   function launch(){
     if(signal.aborted)return
@@ -51,6 +51,6 @@ export function desktopMirror({scope,engine,base,token,signal}) {
   },{once:true})
   return {
     status(){return visible?{root:visible.root,defaultRoot:visible.defaultRoot,dirSync:visible.dirSync!==false}:{root:'',defaultRoot:true,dirSync:false}},
-    configure:({root,mode,lightBytes,cacheBytes,projects,dirSync})=>send({root,mode,lightBytes,cacheBytes,projects,dirSync}),
+    configure:({root,mode,lightBytes,cacheBytes,projects,dirSync,storeDir})=>send({root,mode,lightBytes,cacheBytes,projects,dirSync,storeDir}),
   }
 }

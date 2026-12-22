@@ -1,19 +1,23 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp,readFile,writeFile,rm,symlink,mkdir } from 'node:fs/promises'
+import { mkdtemp,readFile,writeFile,rm,symlink,mkdir,realpath,readdir,utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
 import { storageEngine,keyOf } from '../products/linxiq-computer/storage/sync.js'
 import { storageHttp } from '../products/linxiq-computer/storage/http.js'
+import { desktopMirror } from '../products/linxiq-computer/storage/mirror.js'
 import { directServices,servicePeerHost } from '../products/linxiq-computer/storage/service-peer.js'
 import { createGateway } from '../products/linxiq-computer/service-gateway.js'
 import { abilityOf } from '../products/linxiq-computer/agent-scopes.js'
+import { useDesktopLauncher } from '../core/sdk/desktop/spawn.js'
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex')
-async function fixture(t,peers={}) {
+async function fixture(t,peers={},options={}) {
   const home=await mkdtemp(join(tmpdir(),'storage-')),stop=new AbortController()
   const items=new Map()
   const tree=()=>({device:'me',workspace:'account',seq:items.size,items:[...items.values()],reset:true,tier:'bridge',wanted:[]})
@@ -26,14 +30,15 @@ async function fixture(t,peers={}) {
     }
     if(op==='edit') {
       const row=items.get(data.path)
+      if(data.action==='release') throw Error('不能释放唯一副本')
       if(data.action==='delete') row.deletedAt=Date.now()
       if(data.action==='cache') row.replicas.push('me')
       return row
     }
     throw Error('unexpected '+op)
   }
-  const engine=await storageEngine({home,api,connect:async id=>({client:peers[id]}),initial:tree(),signal:stop.signal})
-  const http=await storageHttp({engine,api})
+  const engine=await storageEngine({home,api,connect:async id=>({client:peers[id]}),initial:tree(),signal:stop.signal,system:options.system})
+  const http=await storageHttp({engine,api,desktop:options.desktop})
   t.after(async()=>{stop.abort();http.close();await engine.close();await rm(home,{recursive:true,force:true})})
   const send=(path,opts={})=>fetch(http.base+'/storage/'+path,{...opts,headers:{authorization:'Bearer '+http.token,...opts.headers}})
   return {engine,items,http,send,home}
@@ -125,10 +130,7 @@ test('同账号直连通过真实网关传送 HTTP、SSE、WebSocket，拒绝中
 })
 
 test('独立桌面进程使用用户目录双向同步，接收目录绑定，不接收云端凭据',{timeout:12000},async t=>{
-  const {spawn}=await import('node:child_process')
   const {createInterface}=await import('node:readline')
-  const {setTimeout:delay}=await import('node:timers/promises')
-  const {realpath}=await import('node:fs/promises')
   const {http,home,send,engine}=await fixture(t)
   const profile=await realpath(await mkdtemp(join(tmpdir(),'storage-profile-')))
   const child=spawn(process.execPath,['products/linxiq-computer/storage/desktop.mjs'],{env:{...process.env,LOCALAPPDATA:profile},stdio:['pipe','pipe','inherit']})
@@ -150,4 +152,91 @@ test('独立桌面进程使用用户目录双向同步，接收目录绑定，�
   tell({id:3})
   for(let i=0;i<100&&engine.entry('novel/test').sha256!==sha('from desktop');i++)await delay(30)
   assert.equal(await (await send('file/novel/test')).text(),'from desktop')
+})
+
+test('服务模式在已配置的大盘上隔离对象池，镜像可上传、拉取、淘汰并恢复默认路径',{timeout:20000},async t=>{
+  let desktop, child
+  const {http,home,send,engine,items}=await fixture(t,{},{system:true,desktop:()=>desktop})
+  const profile=await realpath(await mkdtemp(join(tmpdir(),'storage-pool-')))
+  const stop=new AbortController()
+  t.after(async()=>{
+    stop.abort()
+    if(child?.exitCode===null) await once(child,'exit')
+    await rm(profile,{recursive:true,force:true})
+  })
+  const pool=join(profile,'big disk'), root=join(profile,'editable')
+  const scope='2'.repeat(64)
+  const mirrorHome=join(profile,'linxiq','storage',scope)
+  const mirrored=join(pool,'.linxiq-mirror',sha(mirrorHome))
+  const until=async predicate=>{
+    for(let i=0;i<120;i++) {
+      if(await predicate()) return
+      await delay(30)
+    }
+    assert.fail('桌面镜像未完成同步')
+  }
+  const sendText=(name,text)=>send('file/project/'+name,{method:'PUT',body:text,headers:{'x-base-rev':'0'}})
+  const config=async (data,status=200)=>{
+    const session=new URL(http.open()).hash.slice(1)
+    const response=await send('configure',{method:'POST',body:JSON.stringify(data),headers:{authorization:'Bearer '+session}})
+    assert.equal(response.status,status)
+  }
+
+  // Simulate an upgrade with pre-existing service objects stored directly under the chosen directory.
+  await engine.configure({storeDir:pool,mode:'cache',lightBytes:1024*1024})
+  assert.equal((await sendText('remote','service bytes')).status,200)
+  const remoteHash=sha('service bytes')
+  assert.equal(await readFile(join(pool,remoteHash),'utf8'),'service bytes')
+  const undo=useDesktopLauncher({spawn(file,args,options){
+    child=spawn(file,['products/linxiq-computer/storage/desktop.mjs'],{
+      ...options,env:{...process.env,LOCALAPPDATA:profile},stdio:['pipe','pipe','inherit'],
+    })
+    return child
+  }})
+  try {desktop=desktopMirror({scope,engine,base:http.base,token:http.token,signal:stop.signal})}
+  finally {undo()}
+  await config({root,mode:'cache',dirSync:true})
+  const remote=join(root,'project','remote')
+  await until(async()=>await readFile(remote,'utf8').catch(()=>null)==='service bytes')
+  assert.equal(await readFile(join(mirrored,remoteHash),'utf8'),'service bytes')
+
+  const local=join(root,'project','local')
+  await writeFile(local,'desktop bytes')
+  await desktop.configure({})
+  const localHash=sha('desktop bytes')
+  await until(()=>items.get('project/local')?.sha256===localHash)
+  assert.equal(await readFile(join(mirrored,localHash),'utf8'),'desktop bytes')
+  assert.equal(await readFile(join(pool,localHash),'utf8'),'desktop bytes')
+  assert.deepEqual(await readdir(join(mirrorHome,'objects')),[])
+
+  const stale=new Date(Date.now()-120000)
+  const age=async file=>utimes(file,stale,stale)
+  await age(join(pool,remoteHash))
+  await age(join(mirrored,remoteHash))
+  await config({cacheBytes:0})
+  await until(async()=>!(await readdir(mirrored)).includes(remoteHash))
+  // The service's replica cannot be released in this fixture, but the mirror can trim its own copy.
+  assert.equal(await readFile(join(pool,remoteHash),'utf8'),'service bytes')
+  const orphan='f'.repeat(64)
+  const orphanInService=join(pool,orphan), orphanInMirror=join(mirrored,orphan)
+  await writeFile(orphanInService,'stale service cache')
+  await writeFile(orphanInMirror,'new mirror cache')
+  await age(orphanInService)
+  await engine.sync()
+  await assert.rejects(readFile(orphanInService),{code:'ENOENT'})
+  assert.equal(await readFile(orphanInMirror,'utf8'),'new mirror cache')
+
+  const blockedPool=join(profile,'blocked pool')
+  await mkdir(blockedPool)
+  await writeFile(join(blockedPool,'.linxiq-mirror'),'not a directory')
+  await config({storeDir:blockedPool},400)
+  assert.equal(engine.status().settings.storeDir,pool)
+
+  await config({storeDir:'',cacheBytes:1024*1024})
+  await writeFile(local,'default paths')
+  await desktop.configure({})
+  const defaultHash=sha('default paths')
+  await until(()=>items.get('project/local')?.sha256===defaultHash)
+  assert.equal(await readFile(join(await realpath(home),'objects',defaultHash),'utf8'),'default paths')
+  assert.equal(await readFile(join(mirrorHome,'objects',defaultHash),'utf8'),'default paths')
 })

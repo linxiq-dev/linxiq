@@ -20,13 +20,12 @@ async function call(address,options={}) {
   if(!response.ok) throw Object.assign(Error('Storage request refused'),{code:response.status===409?'STORAGE_CHANGED':undefined})
   return response
 }
-async function api(op,data) {
+async function api(op,data,file) {
   if(op==='tree') {
     const tree=await (await call(base+'/storage/tree')).json()
     return {...tree,reset:true}
   }
   if(op==='put') {
-    const file=join(home,'objects',data.sha256)
     return (await call(url(data.path),{method:'PUT',duplex:'half',body:data.size?createReadStream(file):Buffer.alloc(0),
       headers:{'x-base-rev':String(data.baseRev),'content-length':String(data.size)}})).json()
   }
