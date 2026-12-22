@@ -2,36 +2,31 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createStoragePage } from '../products/linxiq-computer/storage-window.js'
 
-test('createStoragePage 推送原生共享存储状态并处理刷新、供盘配置与短期授权', async () => {
+test('createStoragePage 推送原生存储状态并处理刷新、打开目录与多设备供盘配置', async () => {
   let listener
   let lastConfigured
+  let opened = 0
   const state = {
     device: 'dev-self',
     tier: 'bridge',
     canOpen: true,
     headless: false,
     platform: 'win32',
-    settings: { mode: 'cache', root: 'C:\\s', defaultRoot: true, storeDir: '', defaultStoreDir: true, cacheBytes: 2 * 1024 ** 3, lightBytes: 1024 ** 2, projects: ['alpha'], dirSync: true },
+    settings: { mode: 'cache', root: 'C:\\s', defaultRoot: true, storeDir: 'D:\\linxiq-pool', defaultStoreDir: false, cacheBytes: 20 * 1024 ** 3, lightBytes: 1024 ** 2, projects: ['alpha'], dirSync: true },
     stats: { usedBytes: 4096, objectCount: 2 },
     plans: [{ id: 'bridge', quotaBytes: 10 * 1024 ** 3, used: 0, coldDays: 14 }],
     items: [{ path: 'alpha/doc.md', size: 20, rev: 1, sha256: 'a'.repeat(64), pin: [], replicas: ['dev-self'] }],
     nodes: [
       { device: 'dev-linux', name: 'vps', platform: 'linux', headless: true, online: true, mode: 'on-demand', usedBytes: 0, cacheBytes: 512 * 1024 ** 2, projects: [] },
-      { device: 'dev-self', name: 'HOME-PC', platform: 'win32', headless: false, online: true, mode: 'cache', usedBytes: 4096, cacheBytes: 2 * 1024 ** 3, projects: ['alpha'] },
+      { device: 'dev-self', name: 'HOME-PC', platform: 'win32', headless: false, online: true, mode: 'cache', storeDir: 'D:\\linxiq-pool', usedBytes: 4096, cacheBytes: 20 * 1024 ** 3, projects: ['alpha'] },
     ],
   }
   const storage = {
     subscribe: fn => { listener = fn; return () => { listener = null } },
     tree: async () => state,
     sync: async () => state,
-    grants: async () => [{ id: 'g1', name: 'Muse', allowedPrefixes: ['alpha'], write: true, used: 0, maxBytes: 10 * 1024 ** 2, expiresAt: Date.now() + 60000 }],
-    grant: async data => ({ id: 'g2', token: 'lxsg_once', ...data }),
-    revoke: async () => ({ ok: true }),
     configureNode: async (dev, patch) => { lastConfigured = { dev, patch }; return state },
-    edit: async () => ({ ok: true }),
-    putFile: async (_local, path) => ({ path, rev: 2, size: 10 }),
-    getFile: async (path, out) => ({ path, savedTo: out, source: 'P0' }),
-    openFolder: async () => ({ ok: true }),
+    openFolder: async () => { opened++; return { ok: true } },
   }
   const sent = []
   const page = createStoragePage({ storage })
@@ -44,15 +39,16 @@ test('createStoragePage 推送原生共享存储状态并处理刷新、供盘�
   assert.equal(latest.nodes[0].device, 'dev-self')
   assert.equal(latest.nodes[1].device, 'dev-linux')
 
+  await handle.handle({ type: 'open-folder' })
+  assert.equal(opened, 1)
+
   await handle.handle({ type: 'configure', device: 'dev-linux', mode: 'backup', cacheBytes: 100 * 1024 ** 3, lightBytes: 0, projects: [] })
   assert.equal(lastConfigured.dev, 'dev-linux')
   assert.equal(lastConfigured.patch.mode, 'backup')
+  assert.equal(lastConfigured.patch.cacheBytes, 100 * 1024 ** 3)
 
-  await handle.handle({ type: 'grant', name: 'Muse', workspaceId: 'alpha', write: true, maxBytes: 50 * 1024 ** 2, minutes: 30 })
-  assert.equal(sent.at(-1).issued.token, 'lxsg_once')
-
-  await handle.handle({ type: 'hide-issued' })
-  assert.equal(sent.at(-1).issued, undefined)
+  await handle.handle({ type: 'refresh' })
+  assert.equal(sent.at(-1).type, 'state')
 
   handle.close()
   assert.equal(listener, null)

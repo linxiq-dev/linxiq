@@ -2684,6 +2684,49 @@ mod ui_preview {
 
     #[test]
     #[ignore = "writes images for reviewing the look; set LINXIQ_UI_PREVIEW"]
+    fn native_storage_preview() {
+        let storage_state = || json!({
+            "type": "state",
+            "available": true,
+            "device": "dev-home",
+            "tier": "bridge",
+            "canOpen": true,
+            "headless": false,
+            "platform": "win32",
+            "settings": {
+                "mode": "cache",
+                "root": "C:\\Users\\shu72\\AppData\\Local\\linxiq\\共享存储",
+                "defaultRoot": true,
+                "storeDir": "D:\\linxiq-storage",
+                "cacheBytes": 100u64 * 1024 * 1024 * 1024,
+                "lightBytes": 1024u64 * 1024,
+                "projects": []
+            },
+            "stats": { "usedBytes": 18_400_000u64, "objectCount": 14 },
+            "plans": [{ "id": "bridge", "quotaBytes": 10u64 * 1024 * 1024 * 1024, "used": 0, "coldDays": 14 }],
+            "items": [
+                { "path": "设计稿/首页.fig", "size": 18_400_000u64, "rev": 2, "pin": [], "replicas": ["dev-home"] }
+            ],
+            "nodes": [
+                { "device": "dev-home", "name": "HOME-PC", "platform": "win32", "headless": false, "online": true, "mode": "cache", "storeDir": "D:\\linxiq-storage", "usedBytes": 18_400_000u64, "cacheBytes": 100u64 * 1024 * 1024 * 1024, "projects": [] },
+                { "device": "dev-mac", "name": "MacBook Pro", "platform": "darwin", "headless": false, "online": true, "mode": "cache", "root": "/Users/me/Library/Application Support/linxiq/共享存储", "usedBytes": 124_000_000u64, "cacheBytes": 20u64 * 1024 * 1024 * 1024, "projects": [] },
+                { "device": "dev-linux", "name": "aliyun-gpu-01", "platform": "linux", "headless": true, "online": true, "mode": "on-demand", "usedBytes": 0, "cacheBytes": 0, "projects": [] }
+            ]
+        });
+        let setup = |desktop: &mut Desktop| {
+            desktop.state["services"] = json!(true);
+            desktop.state["storageAvailable"] = json!(true);
+            desktop.storage.line(storage_state());
+        };
+        render_with("storage-overview", "storage", false, egui::vec2(760.0, 560.0), setup);
+        render_with("storage-edit", "storage", false, egui::vec2(760.0, 680.0), |desktop| {
+            setup(desktop);
+            desktop.storage.preview_edit_self();
+        });
+    }
+
+    #[test]
+    #[ignore = "writes images for reviewing the look; set LINXIQ_UI_PREVIEW"]
     fn native_plugins_preview() {
         for (mode, w, h, dark) in [
             ("install", 760., 480., false),

@@ -206,6 +206,15 @@ impl Storage {
         emit(json!({ "type": "panel-action", "tab": "storage", "data": data }));
     }
 
+    #[cfg(test)]
+    pub fn preview_edit_self(&mut self) {
+        let Some(state) = self.state.clone() else { return };
+        let id = state["device"].as_str().unwrap_or("").to_owned();
+        if !id.is_empty() {
+            self.begin_edit(&id, &state["settings"], Some(true));
+        }
+    }
+
     fn begin_edit(&mut self, dev_id: &str, src: &Value, force_enable: Option<bool>) {
         if force_enable.is_none() && self.editing_node.as_deref() == Some(dev_id) {
             self.editing_node = None;
