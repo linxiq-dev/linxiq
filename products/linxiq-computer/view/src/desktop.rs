@@ -458,7 +458,7 @@ impl Desktop {
 
     /// Whether the home page has 共享存储 beside 设备 and 服务.
     fn storage_available(&self) -> bool {
-        signed_in(&self.state["status"]) && self.state["status"]["guest"] != true && self.state["storageAvailable"] != false
+        signed_in(&self.state["status"]) && self.state["status"]["guest"] != true && self.state["storageAvailable"] == true
     }
 
     /// Home page top tabs: 设备, optional 服务, and native 共享存储.
@@ -2162,6 +2162,45 @@ mod theme_tests {
         let logout=draw_at_minimum_width(&mut desktop);
         assert!(contains(&logout,"登录灵栖"));
         assert!(!contains(&logout,"一键安装"));
+    }
+
+    #[test]
+    fn native_storage_tab_renders_files_and_multidevice_nodes() {
+        let mut desktop = Desktop::model();
+        desktop.state = json!({
+            "type": "state", "plugins": true, "services": true, "storageAvailable": true,
+            "status": { "configured": true, "online": true, "account": "A" }
+        });
+        let contains = |o: &egui::FullOutput, expected: &str| o.shapes.iter().any(|s|
+            matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == expected && s.clip_rect.contains(t.pos)));
+        let home = draw_at_minimum_width(&mut desktop);
+        assert!(contains(&home, "设备") && contains(&home, "服务") && contains(&home, "共享存储"));
+
+        desktop.line(json!({ "type": "focus", "tab": "storage" }));
+        assert_eq!(desktop.page, "storage");
+        desktop.line(json!({
+            "type": "panel",
+            "tab": "storage",
+            "data": {
+                "type": "state",
+                "available": true,
+                "device": "dev-win",
+                "tier": "bridge",
+                "canOpen": true,
+                "settings": { "mode": "cache", "root": "C:\\Users\\a\\共享存储", "defaultRoot": true, "storeDir": "", "cacheBytes": 2147483648u64, "lightBytes": 1048576u64, "projects": ["demo"] },
+                "stats": { "usedBytes": 1024, "objectCount": 1 },
+                "plans": [{ "id": "bridge", "quotaBytes": 10737418240u64, "used": 0, "coldDays": 14 }],
+                "items": [{ "path": "demo/readme.md", "size": 256, "rev": 3, "pin": [], "replicas": ["dev-win"] }],
+                "nodes": [
+                    { "device": "dev-win", "name": "HOME-PC", "platform": "win32", "online": true, "mode": "cache", "usedBytes": 1024, "cacheBytes": 2147483648u64, "projects": ["demo"] },
+                    { "device": "dev-linux", "name": "linux-nas", "platform": "linux", "headless": true, "online": true, "mode": "backup", "storeDir": "/data/pool", "usedBytes": 2048, "cacheBytes": 214748364800u64, "projects": [] }
+                ],
+                "grants": []
+            }
+        }));
+        let rendered = draw_at_minimum_width(&mut desktop);
+        assert!(contains(&rendered, "demo/readme.md"));
+        assert!(contains(&rendered, "设备与供盘（2）"));
     }
 
     #[test]
