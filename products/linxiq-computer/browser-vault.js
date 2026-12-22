@@ -18,7 +18,6 @@ export async function authorizeVaultFill({ reference, document, secrets, confirm
   }
   if (![top, frame].every(url => item.hosts.includes(url.hostname))) throw denied('页面或输入框不在保险箱条目允许的网站内')
   const payment = item.kind.startsWith('payment-') || reference.field === 'nationalId'
-  const scope = `${agentId} @ ${top.origin}`
   try {
     signal?.throwIfAborted()
     await protectProfile()
@@ -34,13 +33,12 @@ export async function authorizeVaultFill({ reference, document, secrets, confirm
         if (!approved?.allowed) throw denied('本人没有同意')
         agreed(total)
       }
-    } else if (!await secrets.granted(item.id, scope)) {
+    } else {
       const site = siteCalled(top.origin).name
       const answer = await confirm({ kind: 'secret.use', title: asks(who, `要用你存的「${item.name}」登录${site}`), signal,
-        details: [...(why ? [`为什么：${String(why).slice(0, 300)}（它自己说的）`] : []), `网站：${site}（${top.hostname}）`, `在哪台电脑：${device}`, '它看不到密码本身，由灵栖直接填进网页。', '只问这一次：同意以后，它在这个网站再用这一条不再问。想收回，在灵栖的「保险箱」'] })
+        details: [...(why ? [`为什么：${String(why).slice(0, 300)}（它自己说的）`] : []), `网站：${site}（${top.hostname}）`, `在哪台电脑：${device}`, '它看不到密码本身，由灵栖直接填进网页。', '此次同意只用于当前代填。下次使用会再次询问。'] })
       if (!answer?.allowed) throw denied('本人没有同意')
       signal?.throwIfAborted()
-      await secrets.grant(item.id, scope, answer.by)
     }
     signal?.throwIfAborted()
     const current = await secrets.find(item.id)

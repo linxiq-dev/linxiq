@@ -13,6 +13,7 @@
  */
 import { isAgentBrowser } from './link.js'
 const GROUP_TITLE = 'linxiq'
+const adoptedStartupTabs = new Set()
 const KEY = 'sessions'
 const LEFT = 'left' // session → tabs it left behind in the group when a page opened a new tab (closed with it)
 const OWNERS = 'owners' // session → operator id
@@ -174,6 +175,17 @@ async function placedGroup(existing) {
   return chrome.tabGroups.get(existing.id).catch(() => undefined)
 }
 
+// Only the sole untouched tab of a dedicated Agent window can be adopted.
+export async function startupTab(windowId) {
+  const tabs = await chrome.tabs.query({ windowId })
+  if (tabs.length !== 1) return
+  const [tab] = tabs
+  const blank = url => !url || ['about:blank', 'chrome://newtab/', 'edge://newtab/'].includes(url)
+  if (Number.isInteger(tab.id) && tab.groupId === -1 && !tab.pinned &&
+      (tab.url || tab.pendingUrl) && blank(tab.url) && blank(tab.pendingUrl) &&
+      !Object.values(await sessions()).includes(tab.id)) return tab
+}
+
 /** A new tab for the session in its operator's group (creating the group the first time, where the setting says). */
 export async function openTab(session, url) {
   const operatorId = (await stored(OWNERS))[session], operators = await stored(OPERATORS), operator = operatorId ? operators[operatorId] : undefined
@@ -183,8 +195,14 @@ export async function openTab(session, url) {
     tab = await chrome.tabs.create({ windowId: existing.windowId, url, active: true })
     await chrome.tabs.group({ groupId: existing.id, tabIds: [tab.id] })
   } else {
-    const current = await separateWindow() ? undefined : await currentWindow()
-    if (current) tab = await chrome.tabs.create({ windowId: current.id, url, active: true })
+    const separate = await separateWindow()
+    const current = await currentWindow()
+    const blank = isAgentBrowser() && current ? await startupTab(current.id) : undefined
+    if (blank && !adoptedStartupTabs.has(blank.id)) {
+      adoptedStartupTabs.add(blank.id)
+      try { tab = await chrome.tabs.update(blank.id, { url, active: true }) }
+      catch (error) { adoptedStartupTabs.delete(blank.id); throw error }
+    } else if (current && !separate) tab = await chrome.tabs.create({ windowId: current.id, url, active: true })
     else tab = (await chrome.windows.create({ url, focused: false, type: 'normal' })).tabs[0]
     const groupId = await chrome.tabs.group({ tabIds: [tab.id], createProperties: { windowId: tab.windowId } })
     await chrome.tabGroups.update(groupId, { title: operator?.title ?? GROUP_TITLE, color: GROUP_COLORS[operator?.color] ?? 'purple' })
@@ -321,7 +339,7 @@ chrome.webNavigation.onDOMContentLoaded.addListener(({ tabId, frameId }) => {
   const entry = documents.get(tabId)
   if (entry) entry.ready = Date.now(); else documents.set(tabId, { committed: 0, ready: Date.now() })
 })
-chrome.tabs.onRemoved.addListener(tabId => { documents.delete(tabId); navigations.delete(tabId) })
+chrome.tabs.onRemoved.addListener(tabId => { documents.delete(tabId); navigations.delete(tabId); adoptedStartupTabs.delete(tabId) })
 // When each tab's top frame last started to go to another page (a tab whose pictures still load is "loading" too).
 const navigations = new Map() // tabId → time
 chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId }) => { if (frameId === 0) navigations.set(tabId, Date.now()) })

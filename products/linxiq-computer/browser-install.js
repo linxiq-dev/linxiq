@@ -13,6 +13,8 @@
  * from its store (Windows machines outside a domain refuse policy installs of other extensions; branded Chrome ignores
  * --load-extension since 137). linxiq clicks it with its own desktop driver, as a person would.
  */
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -183,25 +185,43 @@ export function openBrowser(brand, profile, url) {
   launchBrowser(brand, [...(browser.single ? [] : [`--profile-directory=${profile}`]), url ?? browser.page])
 }
 
+// Chromium's own single-instance handler forwards these arguments, including
+// the requested profile, to the running Edge. LaunchServices open -na can
+// start a second process that exits without the intended browser window.
+function launchMacEdge(profile) {
+  const locations = ['/Applications', join(homedir(), 'Applications')]
+  const exe = locations.map(dir => join(dir, 'Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge')).find(isFile)
+  if (!exe) throw new Error('这台 Mac 上找不到 Microsoft Edge。请先安装 Edge。')
+  desktopKeep(exe, [`--profile-directory=${profile}`, '--new-window', 'edge://extensions/'])
+}
+
 export const extensionsPage = brand => known().find(item => item.brand === brand)?.page ?? 'chrome://extensions'
 
 // ── Loading the extension in a browser profile, with the desktop driver ────────────────────────────────────────────
 
 const LABEL = {
   page: /扩展|Extensions/i,
-  developer: /^(开发者模式|开发人员模式|Developer mode)$/i,
+  developer: /^(开发者模式|开发人员模式|开发人員模式|Developer mode)$/i,
   load: /^(加载未打包的扩展程序|加载已解压的扩展程序|加载解压缩的扩展|Load unpacked)$/i,
-  dialog: /选择扩展|扩展程序目录|Select the extension|extension directory|选择文件夹|Select Folder/i,
+  dialog: /选择扩展|扩展程序目录|Select the extension|extension directory|选择文件夹|Select Folder|^(Open|打开|開啟)$/i,
   folder: /^(文件夹[:：]?|Folder[:：]?)$/i,
   choose: /^(选择文件夹|Select Folder|选择|Select)$/i,
 }
 const PROCESS = { chrome: /chrome/i, edge: /msedge|microsoft edge/i, brave: /brave/i, opera: /opera/i, vivaldi: /vivaldi/i, chromium: /chrom/i }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const exec = promisify(execFile)
+async function frontMacApplication() {
+  try {
+    const run = args => exec('/usr/bin/lsappinfo', args, { timeout: 1500, maxBuffer: 4096 }).then(result => result.stdout.trim())
+    const asn = await run(['front'])
+    return Number(/"pid"=(\d+)/.exec(await run(['info', '-only', 'pid', asn]))?.[1])
+  } catch { return undefined }
+}
 
 /** The rows of a window read: { token, role, name, line } (element_token is "<snapshot>:<N>"). */
 function rows(read) {
   const snapshot = read?.data?.snapshot_id, tree = String(read?.data?.tree_markdown ?? read?.text ?? '')
-  return [...tree.matchAll(/\[(\d+)\] (\w+) "([^"]*)"([^\n]*)/g)].map(match => ({ token: `${snapshot}:${match[1]}`, role: match[2], name: match[3], line: match[0] }))
+  return [...tree.matchAll(/\[(\d+)\] (\w+) "([^"]*)"([^\n]*)/g)].map(match => ({ token: `${snapshot}:${match[1]}`, role: match[2].replace(/^AX/, ''), name: match[3], line: match[0] }))
 }
 
 /**
@@ -221,51 +241,91 @@ export async function installExtension({ desktop, connected, home, token, brand,
   // profile (its window comes to the front), then type the extensions page into its address bar.
   const windowsOf = async () => ((await desktop('list_windows', {}))?.data?.windows ?? []).filter(row => PROCESS[brand]?.test(String(row.app_name ?? '')) && row.is_on_screen !== false)
   const before = new Set((await windowsOf()).map(row => row.window_id))
+  const macEdge = process.platform === 'darwin' && brand === 'edge'
   if (launch) launch()
+  else if (macEdge) launchMacEdge(profile)
   else openBrowser(brand, profile, 'about:blank')
   let blank
   for (let i = 0; i < 30 && !blank; i++) {
     await sleep(500)
     const windows = await windowsOf()
     const pids = await launchPids?.()
-    const rows = pids ? windows.filter(row => pids.includes(row.pid) && !before.has(row.window_id)) : windows
+    const rows = pids ? windows.filter(row => pids.includes(row.pid) && !before.has(row.window_id)) :
+      macEdge ? windows.filter(row => !before.has(row.window_id)) : windows
     blank = rows.find(row => /about:blank|空白|新标签页|New Tab/i.test(String(row.title ?? ''))) ?? rows.find(row => !before.has(row.window_id))
   }
-  if (!blank) throw new Error(`${brandName(brand)} did not open a window`)
+  if (!blank) throw new Error(macEdge ? 'Edge 没有打开所选资料的新窗口。请检查浏览器是否正在启动或等待你处理弹窗，再点重试。' : `${brandName(brand)} did not open a window`)
+  const targetOf = row => ({ pid: row.pid, window_id: row.window_id })
+  const hasControls = found => found.some(row => LABEL.load.test(row.name) || LABEL.developer.test(row.name))
   const mod = process.platform === 'darwin' ? 'cmd' : 'ctrl'
-  await desktop('bring_to_front', { pid: blank.pid, window_id: blank.window_id }).catch(() => {})
-  await desktop('hotkey', { pid: blank.pid, window_id: blank.window_id, keys: [mod, 'l'], delivery_mode: 'foreground' })
-  await sleep(300)
-  await desktop('type_text', { pid: blank.pid, window_id: blank.window_id, text: extensionsPage(brand), delivery_mode: 'foreground' })
-  await desktop('press_key', { pid: blank.pid, window_id: blank.window_id, key: 'return', delivery_mode: 'foreground' })
-  // The extensions page: a window of that browser whose title says so.
-  let page
-  for (let i = 0; i < 30 && !page; i++) {
-    await sleep(500)
-    page = (await windowsOf()).find(row => (!launchPids || row.pid === blank.pid && row.window_id === blank.window_id) && LABEL.page.test(String(row.title ?? '')))
+  async function macEdgeMenu(where) {
+    const get = () => desktop('get_window_state', { ...where, max_elements: 500, include_screenshot: false }).then(rows, () => [])
+    const buttons = await get()
+    const extensions = buttons.find(row => /^(扩展|扩展程序|Extensions)$/i.test(row.name) && /Button/.test(row.role))
+    if (!extensions) return false
+    const clicked = await desktop('click', { ...where, element_token: extensions.token }).catch(() => null)
+    if (clicked?.ok === false) return false
+    const manage = (await get()).find(row => /^(管理扩展|管理扩展程序|Manage extensions)$/i.test(row.name))
+    return manage ? (await desktop('click', { ...where, element_token: manage.token }).catch(() => null))?.ok === true : false
   }
-  if (!page) throw new Error(`${brandName(brand)}'s extensions page did not open`)
-  const target = { pid: page.pid, window_id: page.window_id }
+  let page, found
+  // Direct launch avoids typing into the address bar and works while a Chinese
+  // input method is active. An isolated Agent instance can still start blank.
+  for (let attempt = 0; attempt < 2 && !page; attempt++) {
+    if (!macEdge || attempt > 0) {
+      const where = targetOf(blank)
+      await desktop('bring_to_front', where).catch(() => {})
+      if (!macEdge || !await macEdgeMenu(where)) {
+        await desktop('hotkey', { ...where, keys: [mod, 'l'], delivery_mode: 'foreground' })
+        const toolbar = macEdge ? rows(await desktop('get_window_state', { ...where, max_elements: 240, include_screenshot: false }).catch(() => null)) : []
+        const address = toolbar.find(row => /(?:地址.*搜索|Address and search bar)/i.test(row.name) && /^(Edit|TextField|TextBox)$/.test(row.role))
+        const set = address && await desktop('set_value', { ...where, element_token: address.token, value: extensionsPage(brand) }).then(result => result?.ok === true, () => false)
+        if (!set) await desktop('type_text', { ...where, text: extensionsPage(brand), delivery_mode: 'foreground' })
+        await desktop('press_key', { ...where, key: 'return', delivery_mode: macEdge && set ? 'background' : 'foreground' })
+      }
+    }
+    for (let i = 0; i < (macEdge ? 4 : 20) && !page; i++) {
+      await sleep(450)
+      for (const row of await windowsOf()) {
+        if ((macEdge || launchPids) && (row.pid !== blank.pid || row.window_id !== blank.window_id)) continue
+        if (!macEdge && !LABEL.page.test(String(row.title ?? ''))) continue
+        const looked = rows(await desktop('get_window_state', { ...targetOf(row), max_elements: 500, include_screenshot: false }).catch(() => null))
+        if (!hasControls(looked)) continue
+        page = row
+        found = looked
+        break
+      }
+    }
+    if (!macEdge) break
+  }
+  if (!page) throw new Error(macEdge
+    ? '没有在这次打开的 Edge 窗口识别到扩展管理页。请在该资料里打开 edge://extensions，确认页面有「开发人员模式」后重试。'
+    : `${brandName(brand)}'s extensions page did not open`)
+  const target = targetOf(page)
   await desktop('bring_to_front', target).catch(() => {})
-  const read = () => desktop('get_window_state', { ...target, max_elements: 400 })
-  let found = rows(await read())
+  const read = () => desktop('get_window_state', { ...target, max_elements: 500, include_screenshot: false })
+  found = rows(await read())
   let load = found.find(row => LABEL.load.test(row.name))
   if (!load) {
     // The switch itself: Edge also has a text with the same name, and a click on the text turns nothing on.
     const named = found.filter(row => LABEL.developer.test(row.name))
-    const developer = named.find(row => /actions=\[[^\]]*toggle/.test(row.line) || /^(Button|CheckBox)$/.test(row.role)) ?? named[0]
+    const developer = named.find(row => /actions=\[[^\]]*toggle/.test(row.line) || /^(Button|CheckBox|Switch|ToggleButton)$/.test(row.role)) ?? named[0]
     if (!developer) throw new Error(`Developer mode was not found on ${brandName(brand)}'s extensions page`)
     await desktop('click', { ...target, element_token: developer.token })
     for (let i = 0; i < 10 && !load; i++) { await sleep(400); found = rows(await read()); load = found.find(row => LABEL.load.test(row.name)) }
     if (!load) throw new Error('"Load unpacked" did not appear after turning developer mode on')
   }
-  await desktop('click', { ...target, element_token: load.token })
+  const beforeDialog = macEdge ? new Set((await windowsOf()).map(row => row.window_id)) : null
+  const opened = await desktop('click', { ...target, element_token: load.token })
+  if (opened?.ok === false) throw new Error('未能打开扩展目录选择框，请关闭 Edge 的其他弹窗后重试。')
   // The folder dialog (Windows: a window of its own; macOS: a sheet of the browser window).
   let dialog
   for (let i = 0; i < 20 && !dialog; i++) {
     await sleep(400)
     const listed = await desktop('list_windows', {})
-    dialog = (listed?.data?.windows ?? []).find(row => (!launchPids || row.pid === blank.pid) && PROCESS[brand]?.test(String(row.app_name ?? '')) && LABEL.dialog.test(String(row.title ?? '')))
+    dialog = (listed?.data?.windows ?? []).find(row =>
+      (macEdge ? row.pid === target.pid && !beforeDialog.has(row.window_id) : !launchPids || row.pid === blank.pid) &&
+      PROCESS[brand]?.test(String(row.app_name ?? '')) && LABEL.dialog.test(String(row.title ?? '')))
   }
   if (process.platform === 'win32') {
     if (!dialog) throw new Error('The folder dialog did not open')
@@ -276,16 +336,65 @@ export async function installExtension({ desktop, connected, home, token, brand,
     if (!field || !choose) throw new Error('The folder dialog has no folder field or button')
     await desktop('run_steps', { ...where, steps: [{ tool: 'set_value', args: { element_token: field.token, value: prepared.folder } }, { tool: 'click', args: { element_token: choose.token } }] })
   } else {
-    // A macOS open panel: Go to Folder (⇧⌘G), the path, Return, then Select.
-    const where = dialog ? { pid: dialog.pid, window_id: dialog.window_id } : target
-    await desktop('hotkey', { ...where, keys: ['cmd', 'shift', 'g'] })
-    await sleep(500)
-    await desktop('type_text', { ...where, text: prepared.folder })
-    await desktop('press_key', { ...where, key: 'return' })
-    await sleep(600)
-    await desktop('press_key', { ...where, key: 'return' })
+    // Go to Folder is a second, untitled native sheet in recent Edge.
+    // Keep input bound to that exact window, then return to the Open panel.
+    const where = dialog ? targetOf(dialog) : target
+    const priorWindows = macEdge ? new Set((await windowsOf()).map(row => row.window_id)) : null
+    const goto = await desktop('hotkey', { ...where, keys: ['cmd', 'shift', 'g'], ...(macEdge ? { delivery_mode: 'foreground' } : {}) })
+    if (goto?.ok === false) throw new Error('无法在 Edge 的目录选择框打开「前往文件夹」。请确认选择框在前面，再点重试。')
+    let pathWindow = where
+    for (let i = 0; i < (macEdge ? 5 : 1); i++) {
+      await sleep(i ? 140 : 390)
+      if (!macEdge) break
+      const sheet = (await windowsOf()).find(row => row.pid === target.pid && !priorWindows.has(row.window_id) &&
+        (!row.title || /前往文件夹|Go to Folder/i.test(row.title)))
+      if (sheet) { pathWindow = targetOf(sheet); break }
+    }
+    async function sheetInput(sheet, tool, args) {
+      if (!macEdge) return desktop(tool, { ...sheet, ...args })
+      // Apple's file picker uses an out-of-process AppKit sheet. Sending
+      // keys to Edge's PID can report success without reaching that sheet.
+      const isFront = async () => (await windowsOf()).find(row => row.pid === sheet.pid)?.window_id === sheet.window_id &&
+        await frontMacApplication() === sheet.pid
+      if (!await isFront()) {
+        const raised = await desktop('bring_to_front', sheet).catch(() => null)
+        const confirmed = raised?.ok === true && raised.errorCode === 'bring_to_front_exact_window_verified' &&
+          await frontMacApplication() === sheet.pid && (await windowsOf()).some(row => row.pid === sheet.pid && row.window_id === sheet.window_id)
+        if (!confirmed && !await isFront()) return { ok: false }
+      }
+      return desktop(tool, { scope: 'desktop', ...args })
+    }
+    const fields = rows(await desktop('get_window_state', { ...pathWindow, max_elements: 420, include_screenshot: false }).catch(() => null))
+    const pathField = fields.find(row => /^(TextField|Edit|TextBox)$/.test(row.role) && /前往|文件夹|目录|Go to|Folder/i.test(row.name))
+    const filled = pathField && (await desktop('set_value', { ...pathWindow, element_token: pathField.token, value: prepared.folder }).catch(() => null))?.ok === true
+    if (!filled) {
+      const typed = await sheetInput(pathWindow, 'type_text', { text: prepared.folder })
+      if (typed?.ok === false) throw new Error('未能填入扩展所在目录，请检查 Edge 的文件选择框。')
+    }
+    const entered = await sheetInput(pathWindow, 'press_key', { key: 'return' })
+    if (entered?.ok === false) throw new Error('未能在文件选择框确认目录。')
+    if (macEdge) {
+      let picked = false
+      for (let attempt = 0; attempt < 5 && !picked; attempt++) {
+        await sleep(400)
+        const visible = (await windowsOf()).filter(row => row.pid === target.pid)
+        // The Go to Folder sheet can still be key for a short time.
+        if (pathWindow.window_id !== where.window_id && visible.some(row => row.window_id === pathWindow.window_id)) continue
+        const panel = visible.find(row => row.window_id === where.window_id) ??
+          visible.find(row => LABEL.dialog.test(String(row.title ?? '')) && !beforeDialog.has(row.window_id))
+        if (!panel) break
+        const chosen = await sheetInput(targetOf(panel), 'press_key', { key: 'return' })
+        picked = chosen?.ok !== false
+      }
+    } else {
+      await sleep(600)
+      const picked = await desktop('press_key', { ...where, key: 'return' })
+      if (picked?.ok === false) throw new Error('未能确认加载扩展目录。请在浏览器的选择框里核对。')
+    }
   }
-  if (!await connected(prepared.id, 20_000)) throw new Error(`${brandName(brand)} loaded the extension but it did not connect to linxiq within 20 s`)
+  if (!await connected(prepared.id, 20_000)) throw new Error(macEdge
+    ? `Edge 扩展未在 20 秒内连接灵栖。若目录选择框仍开着，请选中「${prepared.folder}」并确认；若已加载，请在 Edge 扩展管理页确认已启用「灵栖」。`
+    : `${brandName(brand)} loaded the extension but it did not connect to linxiq within 20 s`)
   log(`browsers: ${brandName(brand)} ${profile} connected`)
   return { id: prepared.id, folder: prepared.folder, version: prepared.version }
 }

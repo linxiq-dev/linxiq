@@ -36,6 +36,23 @@ pub struct Vault {
     close_password: String,
     /// Closing: the person said they exported it (or need not).
     close_ready: bool,
+    import_text: String,
+    import_id: u64,
+    import_rows: Vec<ImportRow>,
+    policy_password: String,
+    policy_choice: String,
+    policy_override: Option<bool>,
+}
+
+#[derive(Default)]
+struct ImportRow {
+    include: bool,
+    name: String,
+    hosts: String,
+}
+
+fn import_hosts(item: &Value) -> String {
+    item["hosts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("、")
 }
 
 const KINDS: [(&str, &str); 11] = [("api-key", "API key"), ("token", "令牌"), ("password", "密码"), ("database", "数据库密码"),
@@ -54,17 +71,46 @@ fn browser_secret_fields(kind: &str) -> &'static [(&'static str, &'static str)] 
 
 impl Vault {
     pub fn line(&mut self, message: Value) {
-        if message["type"] == "state" {
-            // A step done: what was typed for it goes.
-            if !message["busy"].is_string() && !message["error"].is_string() {
-                self.password.clear(); self.code.clear(); self.export_password.clear(); self.export_again.clear(); self.export_account.clear();
-                if self.secret_value.is_empty() || message["notice"].as_str().is_some_and(|text| text.starts_with("已保存")) {
-                    if self.secret_fields.values().all(String::is_empty) || message["notice"].as_str().is_some_and(|text| text.starts_with("已保存")) {
-                        self.secret_name.clear(); self.secret_value.clear(); self.secret_fields.clear(); self.secret_hosts.clear(); self.secret_note.clear(); self.secret_command = false;
-                    }
+        if message["type"] == "cleared" {
+            match message["form"].as_str() {
+                Some("secret") => {
+                    self.secret_name.clear();
+                    self.secret_value.clear();
+                    self.secret_fields.clear();
+                    self.secret_hosts.clear();
+                    self.secret_note.clear();
+                    self.secret_command = false;
+                    self.secret_kind = 0;
+                }
+                Some("import") => {
+                    self.import_text.clear();
+                    self.import_rows.clear();
+                    self.import_id = 0;
+                }
+                Some("policy") => self.policy_password.clear(),
+                Some("password") => self.password.clear(),
+                Some("rescue") => self.code.clear(),
+                Some("approve") => self.approve_password.clear(),
+                Some("close") => {
+                    self.close_password.clear();
+                    self.close_ready = false;
+                }
+                Some("export") => {
+                    self.export_password.clear();
+                    self.export_again.clear();
+                    self.export_account.clear();
+                }
+                _ => {}
+            }
+        } else if message["type"] == "state" {
+            if !message["rescueCode"].is_string() { self.copied = false; }
+            if let Some(id) = message["importPreview"]["id"].as_u64() {
+                if id != self.import_id {
+                    self.import_id = id;
+                    self.import_rows = message["importPreview"]["items"].as_array().into_iter().flatten()
+                        .map(|row| ImportRow { include: true, name: row["name"].as_str().unwrap_or_default().into(), hosts: import_hosts(row) }).collect();
                 }
             }
-            if !message["rescueCode"].is_string() { self.copied = false; }
             self.state = Some(message);
         }
     }
@@ -242,9 +288,108 @@ impl Vault {
                             });
                         });
                     }
+                    if let Some(proposals) = state["proposals"].as_array().filter(|items| !items.is_empty()) {
+                        panel::section(ui, "待确认的密钥导入");
+                        for proposal in proposals {
+                            panel::card(ui, true, |ui| {
+                                ui.label(RichText::new(format!("来自 {}", proposal["agent"].as_str().unwrap_or("Agent"))).strong());
+                                let mut ready = true;
+                                for item in proposal["items"].as_array().into_iter().flatten() {
+                                    let source = &item["source"];
+                                    let where_from = if source["kind"] == "env" {
+                                        format!("环境变量 {}", source["var"].as_str().unwrap_or_default())
+                                    } else {
+                                        format!("{} 中的 {}", source["path"].as_str().unwrap_or_default(),
+                                            source["field"].as_str().or_else(|| source["key"].as_str()).unwrap_or_default())
+                                    };
+                                    ready &= item["ready"] == true && !import_hosts(item).is_empty();
+                                    let kind = item["kind"].as_str().unwrap_or("api-key");
+                                    let kind_label = KINDS.iter().find(|(key, _)| *key == kind).map(|(_, label)| *label).unwrap_or("其它");
+                                    ui.label(format!("{} · {kind_label} · {}", item["name"].as_str().unwrap_or_default(),
+                                        if item["ready"] == true { "来源已就绪" } else { "来源尚不可用" }));
+                                    ui.label(RichText::new(format!("{} · 允许域名 {}", where_from, import_hosts(item))).weak());
+                                    if item["command"] == true { ui.label("申请用于命令。导入后只能通过允许的域名发请求。"); }
+                                }
+                                line(ui, 40.0, |ui| {
+                                    if panel::device_action(ui, Icon::Check, "确认导入", ActionTone::Primary, !busy && ready).clicked() {
+                                        send = Some(json!({ "type": "importDecide", "id": proposal["id"], "approve": true }));
+                                    }
+                                    if panel::link_action(ui, "拒绝", ActionTone::Destructive, !busy).clicked() {
+                                        send = Some(json!({ "type": "importDecide", "id": proposal["id"], "approve": false }));
+                                    }
+                                });
+                            });
+                        }
+                    }
                     panel::section(ui, "秘密 · Agent 只能用，看不到");
+                    ui.collapsing("批量导入", |ui| {
+                        ui.label("从 .env 或 JSON 导入。保存前请核对每条配置允许访问的域名。");
+                        ui.add_enabled(!busy, egui::TextEdit::multiline(&mut self.import_text)
+                            .password(true).hint_text("粘贴配置").desired_rows(3).char_limit(512 * 1024));
+                        line(ui, 40.0, |ui| {
+                            if panel::device_action(ui, Icon::Check, "预览配置", ActionTone::Secondary, !busy && !self.import_text.trim().is_empty()).clicked() {
+                                send = Some(json!({ "type": "importPreview", "text": self.import_text }));
+                            }
+                            if panel::device_action(ui, Icon::Folder, "选择本机文件", ActionTone::Secondary, !busy).clicked() {
+                                send = Some(json!({ "type": "importFile" }));
+                            }
+                        });
+                        if state["importPreview"]["id"].as_u64() == Some(self.import_id) {
+                            for (index, row) in self.import_rows.iter_mut().enumerate() {
+                                ui.push_id(index, |ui| {
+                                    ui.add_enabled(!busy, egui::Checkbox::new(&mut row.include, "导入这条"));
+                                    panel::field(ui, &mut row.name, "名称", 240.0, false, !busy && row.include);
+                                    panel::field(ui, &mut row.hosts, "允许域名", 320.0, false, !busy && row.include);
+                                });
+                            }
+                            ui.label(RichText::new("导入的配置由灵栖代发 HTTP 请求。").weak());
+                            line(ui, 40.0, |ui| {
+                                let ready = self.import_rows.iter().any(|row| row.include) &&
+                                    self.import_rows.iter().filter(|row| row.include).all(|row| !row.name.trim().is_empty() && !row.hosts.trim().is_empty());
+                                if panel::device_action(ui, Icon::Check, "加密保存", ActionTone::Primary, !busy && ready).clicked() {
+                                    let items: Vec<_> = self.import_rows.iter().map(|row| json!({ "name": row.name, "hosts": row.hosts, "skip": !row.include })).collect();
+                                    send = Some(json!({ "type": "secretSaveBatch", "id": self.import_id, "items": items }));
+                                }
+                                if panel::link_action(ui, "取消导入", ActionTone::Secondary, !busy).clicked() {
+                                    send = Some(json!({ "type": "importCancel" }));
+                                }
+                            });
+                        }
+                    });
+                    if state["approval"].is_object() {
+                        ui.collapsing("Agent 使用审批", |ui| {
+                            let allowed = state["approval"]["unattended"] == true;
+                            ui.label(format!("当前默认 · {}", if allowed { "本人自有 Agent 可直接使用常规条目发请求" } else { "每次使用均需确认" }));
+                            ui.label(RichText::new("仅适用于本人账号的自有 Agent、常规 API 密钥及指定域名。网站登录、支付和个人信息仍需逐次确认。").weak());
+                            let entries = state["secrets"].as_array().into_iter().flatten().filter(|item|
+                                matches!(item["kind"].as_str(), Some("api-key" | "token" | "database" | "other")));
+                            let selected = entries.clone().find(|item| item["id"].as_str() == Some(self.policy_choice.as_str()));
+                            ui.add_enabled_ui(!busy, |ui| {
+                                egui::ComboBox::from_id_salt("vault-policy-item").selected_text(selected.and_then(|item| item["name"].as_str()).unwrap_or("全局默认"))
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_value(&mut self.policy_choice, String::new(), "全局默认").clicked() { self.policy_override = Some(allowed); }
+                                        for item in entries {
+                                            if ui.selectable_value(&mut self.policy_choice, item["id"].as_str().unwrap_or_default().to_string(),
+                                                item["name"].as_str().unwrap_or_default()).clicked() {
+                                                self.policy_override = item["unattended"].as_bool();
+                                            }
+                                        }
+                                    });
+                                if self.policy_choice.is_empty() && self.policy_override.is_none() { self.policy_override = Some(allowed); }
+                                if !self.policy_choice.is_empty() { ui.radio_value(&mut self.policy_override, None, "跟随全局默认"); }
+                                ui.radio_value(&mut self.policy_override, Some(false), "每次确认");
+                                ui.radio_value(&mut self.policy_override, Some(true), "本人自有 Agent 使用时免逐次审批");
+                            });
+                            line(ui, 40.0, |ui| {
+                                panel::field(ui, &mut self.policy_password, "账号密码", 200.0, true, !busy);
+                                if panel::device_action(ui, Icon::Check, "保存审批设置", ActionTone::Secondary, !busy && !self.policy_password.is_empty()).clicked() {
+                                    send = Some(json!({ "type": "secretApproval", "id": self.policy_choice, "unattended": self.policy_override, "password": self.policy_password }));
+                                }
+                            });
+                        });
+                    }
                     panel::card(ui, false, |ui| {
-                        ui.label(RichText::new("API key、令牌、数据库密码放在这里。Agent 用它时由这台电脑替它发请求（只发给你写的网站），拿到的是结果，看不到秘密本身；每个 Agent 第一次用要你在网页上同意。网站登录密码不要放这里，照旧在浏览器里自己登录。").weak().size(12.0));
+                        ui.label(RichText::new("机密保存在保险箱里。API 密钥和令牌可由灵栖代发请求，仅发给你允许的域名。网站登录、支付和个人信息的代填仍需确认。").weak().size(12.0));
                         let secrets = state["secrets"].as_array().cloned().unwrap_or_default();
                         if secrets.is_empty() { line(ui, 28.0, |ui| { ui.label(RichText::new("还没有。").weak()); }); }
                         for secret in &secrets {
@@ -305,7 +450,7 @@ impl Vault {
                             for grant in &grants {
                                 let (secret, agent) = (grant["secret"].as_str().unwrap_or("").to_string(), grant["agent"].as_str().unwrap_or("").to_string());
                                 line(ui, 30.0, |ui| {
-                                    ui.label(RichText::new(format!("{agent} 可以用「{}」", grant["name"].as_str().unwrap_or(""))).color(colors.ink));
+                                    ui.label(RichText::new(format!("{agent} 曾获准使用「{}」", grant["name"].as_str().unwrap_or(""))).color(colors.ink));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if panel::link_action(ui, "收回", ActionTone::Destructive, !busy).clicked() { send = Some(json!({ "type": "grantRevoke", "secret": secret, "agent": agent })); }
                                     });
@@ -398,5 +543,38 @@ impl Vault {
         if let Some(message) = send {
             emit(json!({ "type": "panel-action", "tab": "vault", "data": message }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_refresh_preserves_all_vault_forms() {
+        let mut vault = Vault {
+            secret_name: "配置".into(), secret_hosts: "api.example.com".into(), secret_note: "备注".into(),
+            secret_command: true, password: "fixture".into(), approve_password: "approve".into(),
+            close_password: "close".into(), export_password: "export".into(), ..Vault::default()
+        };
+        for message in [
+            json!({"type": "state", "state": "open"}),
+            json!({"type": "state", "state": "open", "busy": "saving"}),
+            json!({"type": "state", "state": "open", "error": "failed"}),
+            json!({"type": "state", "state": "open", "notice": "已保存 unrelated"}),
+        ] { vault.line(message); }
+        assert_eq!((&*vault.secret_name, &*vault.secret_hosts, &*vault.secret_note), ("配置", "api.example.com", "备注"));
+        assert!(vault.secret_command);
+        assert_eq!((&*vault.password, &*vault.approve_password, &*vault.close_password, &*vault.export_password),
+            ("fixture", "approve", "close", "export"));
+        vault.line(json!({"type": "cleared", "form": "secret"}));
+        assert!(vault.secret_name.is_empty() && vault.secret_hosts.is_empty() && vault.secret_note.is_empty() && !vault.secret_command);
+        assert_eq!(vault.password, "fixture");
+        vault.line(json!({"type": "cleared", "form": "approve"}));
+        assert!(vault.approve_password.is_empty());
+        assert_eq!(vault.close_password, "close");
+        vault.line(json!({"type": "cleared", "form": "close"}));
+        assert!(vault.close_password.is_empty());
+        assert_eq!(vault.export_password, "export");
     }
 }

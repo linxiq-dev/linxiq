@@ -49,7 +49,7 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
   const objectDir=()=>settings.storeDir?externalPool(settings.storeDir):defaultObjectDir
   const useDir=()=>!system && settings.dirSync!==false
   let watcher, timer, interval, closed=false, state, serial=Promise.resolve(), error='', pending=false
-  let stats={usedBytes:0,objectCount:0}
+  let stats={usedBytes:0,objectCount:0}, lastSyncedAt, offline=false
   const rows=new Map()
   const current=()=>[...rows.values()]
   const objects=objectStore({directory:objectDir,api,connect,signal,current,changed,mirror,workspace,
@@ -71,6 +71,8 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
     } catch (e) { db.exec('ROLLBACK'); throw e }
     const {items,...rest}=delta
     state=rest
+    lastSyncedAt=Date.now()
+    offline=false
     if (delta.reset || items.length) events.emit('manifest',{seq:delta.seq,changes:items.map(e=>({path:e.path,rev:e.rev,deletedAt:e.deletedAt,conflictOf:e.conflictOf}))})
   }
   merge(initial)
@@ -137,11 +139,16 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
     return createReadStream(file,{flags:constants.O_RDONLY|(constants.O_NOFOLLOW??0)})
   }
   const pinned=e=>e.pin.includes(device)||settings.mode==='backup'||(settings.mode!=='on-demand'&&settings.projects.includes(e.path.split('/')[0]))
+  function recreateRevision(path, expected) {
+    const old = rows.get(path)
+    return expected === 0 && state.tombstoneRecreation === true && old?.deletedAt ? old.rev : expected
+  }
   async function publish(key,stream,baseRev) {
     const path=keyOf(key)
     if(!Number.isSafeInteger(baseRev) || baseRev<0) throw Error('请指定写入的基础版本')
     const {file,size,sha256}=await objects.ingest(stream)
-    return api('put',{path,size,sha256,baseRev},file)
+    if (baseRev === 0) await refresh()
+    return api('put',{path,size,sha256,baseRev:recreateRevision(path,baseRev)},file)
   }
   async function localChanges() {
     await rootCheck()
@@ -165,11 +172,13 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
         const after=await inspect(file)
         if (!after || stamp(after)!==stamp(st)) continue
         const e=rows.get(key)
-        let rev=before?.rev??0
+        let rev=before?.rev??recreateRevision(key,0)
         if (e && !e.deletedAt && e.sha256===data.sha256) rev=e.rev
         else if (before?.sha!==data.sha256) {
           const written=await api('put',{path:key,baseRev:rev,size:data.size,sha256:data.sha256},data.file)
           rev=written.rev
+          const latest = await inspect(file)
+          if (!latest || stamp(latest) !== stamp(st)) schedule()
           if (written.conflictOf) {
             // Keep the changed bytes under their new name before restoring the winning revision.
             const conflict=await destination(written.path)
@@ -205,6 +214,10 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
     const content=hydrate?await objects.get(e,device):null
     if (file!==await destination(e.path)) throw Error('路径已变化')
     const st=await inspect(file)
+    // A row in local means we previously observed a real workspace file.
+    // Its absence is a local edit; the next scan reconciles it with the
+    // published revision. Hydrating now would undo the user's deletion.
+    if (before && !st && !e.deletedAt) { schedule(); return }
     if (st && (!before || before.stamp!==stamp(st))) return
     const tmp=join(settings.root,'.linxiq-new-'+randomUUID())
     const backup=join(settings.root,'.linxiq-save-'+randomUUID())
@@ -212,7 +225,6 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
     // moving aside a file must never turn into a new user deletion on restart.
     if (content) await copyFile(content.file,tmp,constants.COPYFILE_EXCL)
     try {
-      forget.run(e.path)
       if (st) {
         await rename(file,backup)
         if (await digestFile(backup)!==before.sha) {
@@ -229,6 +241,7 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
         await rm(tmp)
         record.run(e.path,stamp(await inspect(file)),e.sha256,e.rev)
       }
+      if (!content) forget.run(e.path)
       if (st) await rm(backup)
     } finally { if(content) await rm(tmp,{force:true}) }
   }
@@ -286,11 +299,14 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
     serial=task.catch(()=>{})
     return task
   }
-  const refresh=async()=>merge(await api('tree',{since:state.seq}))
+  const refresh=async()=>{
+    try { merge(await api('tree',{since:state.seq})) }
+    catch (problem) { offline=true; throw problem }
+  }
   const sync=()=>queue(async()=>{
     error=''
-    if (useDir()) await localChanges()
     await refresh()
+    if (useDir()) { await localChanges(); await refresh() }
     const sent=new Set(), wanted=new Set(state.wanted)
     // Answer pending bridge requests before waiting for a different device's cold files.
     for (const e of current().sort((a,b)=>Number(wanted.has(b.sha256))-Number(wanted.has(a.sha256)))) {
@@ -322,7 +338,7 @@ export async function storageEngine({home,api,connect,initial,signal,system=fals
   }
   await scanObjects().catch(()=>{})
   interval=setInterval(()=>schedule(),30000).unref()
-  const status=()=>({...state,settings:{...settings,defaultRoot:settings.root===join(home,'共享存储'),defaultStoreDir:!settings.storeDir},stats:{...stats},headless,platform:process.platform,error,items:current()})
+  const status=()=>({...state,offline,lastSyncedAt,settings:{...settings,defaultRoot:settings.root===join(home,'共享存储'),defaultStoreDir:!settings.storeDir},stats:{...stats},headless,platform:process.platform,error,items:current()})
   function entry(key) {
     const e=rows.get(keyOf(key))
     if (!e || e.deletedAt) throw Error('文件不在共享目录中')

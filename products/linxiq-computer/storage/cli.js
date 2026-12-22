@@ -75,12 +75,17 @@ function parseFlags(argv) {
 
 const cleanPath = value => String(value ?? '').replace(/^storage:\/\/\//, '').replace(/^\/+/, '')
 
+function printOffline(tree, out) {
+  if (tree.offline) out(`离线缓存，非实时状态 · 最后同步 ${tree.lastSyncedAt ? new Date(tree.lastSyncedAt).toISOString() : '未知'}`)
+}
+
 function printStatus(tree, out) {
+  printOffline(tree, out)
   const s = tree.settings ?? {}
   const live = (tree.items ?? []).filter(e => !e.deletedAt)
   const trash = (tree.items ?? []).filter(e => !!e.deletedAt)
   const projects = [...new Set(live.map(e => e.path.split('/')[0]))].sort()
-  out(`共享存储：${tree.error || '已连接'} · 云端方案：${TIER_LABELS[tree.tier] ?? tree.tier ?? 'bridge'}`)
+  out(`共享存储：${tree.offline ? '缓存' : tree.error || '已连接'} · 云端方案：${TIER_LABELS[tree.tier] ?? tree.tier ?? 'bridge'}`)
   out(`本机角色：${MODE_LABELS[s.mode] ?? s.mode ?? 'cache'}${tree.headless ? '（Linux 无头）' : ''} · 已用对象池：${formatBytes(tree.stats?.usedBytes)} / ${formatBytes(s.cacheBytes)} · 自动同步小文件：${formatBytes(s.lightBytes)}`)
   const hasRoot = typeof s.root === 'string' && s.root.length > 0
   out(`同步目录：${s.dirSync === false || !hasRoot ? '未开启（按需 CLI/对象池模式）' : s.defaultRoot ? `${s.root}（默认）` : s.root}`)
@@ -134,7 +139,8 @@ export async function runStorageCli(argv, { call, stdout = line => console.log(l
     const items = (tree.items ?? [])
       .filter(e => Boolean(e.deletedAt) === trash && (!prefix || e.path === prefix || e.path.startsWith(prefix.endsWith('/') ? prefix : prefix + '/')))
       .sort((a, b) => a.path.localeCompare(b.path))
-    if (asJson) { stdout(JSON.stringify({ device: tree.device, items }, null, 2)); return }
+    if (asJson) { stdout(JSON.stringify({ device: tree.device, items, offline: tree.offline === true, lastSyncedAt: tree.lastSyncedAt ?? null }, null, 2)); return }
+    printOffline(tree, stdout)
     if (!items.length) { stdout(trash ? '回收站为空' : prefix ? `未找到匹配「${prefix}」的文件` : '共享存储暂无文件'); return }
     for (const e of items) {
       const local = e.replicas?.includes(tree.device)

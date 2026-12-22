@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp,readFile,writeFile,rm,symlink,mkdir,realpath,readdir,utimes } from 'node:fs/promises'
+import { mkdtemp,readFile,writeFile,rm,symlink,mkdir,realpath,readdir,rename,utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
@@ -239,4 +239,53 @@ test('服务模式在已配置的大盘上隔离对象池，镜像可上传、�
   await until(()=>items.get('project/local')?.sha256===defaultHash)
   assert.equal(await readFile(join(await realpath(home),'objects',defaultHash),'utf8'),'default paths')
   assert.equal(await readFile(join(mirrorHome,'objects',defaultHash),'utf8'),'default paths')
+})
+
+test('小文件上传期间移走，旧路径不回弹，新路径正常同步', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'storage-moved-during-put-'))
+  const stop = new AbortController(), items = new Map()
+  let rev = 0, move
+  const tree = () => ({ device: 'me', workspace: 'account', seq: rev, items: [...items.values()], reset: true,
+    tier: 'bridge', wanted: [], tombstoneRecreation: true })
+  const api = async (op, data) => {
+    if (op === 'tree') return tree()
+    if (op === 'put') {
+      const prior = items.get(data.path)
+      assert.equal(data.baseRev, prior?.rev ?? 0)
+      if (move && data.path === 'book/draft.txt') {
+        const doMove = move
+        move = undefined
+        await doMove()
+      }
+      const row = { ...data, rev: ++rev, updatedBy: 'me', replicas: ['me'], pin: [] }
+      items.set(data.path, row)
+      return row
+    }
+    if (op === 'edit' && data.action === 'delete') {
+      const row = items.get(data.path)
+      assert.equal(data.baseRev, row.rev)
+      row.deletedAt = Date.now()
+      row.rev = ++rev
+      return row
+    }
+    throw new Error('unexpected ' + op)
+  }
+  const engine = await storageEngine({ home: dir, api, initial: tree(), signal: stop.signal })
+  t.after(async () => { stop.abort(); await engine.close(); await rm(dir, { recursive: true, force: true }) })
+  const root = engine.status().settings.root
+  const source = join(root, 'book', 'draft.txt'), destination = join(root, 'book', 'new.txt')
+  await mkdir(join(root, 'book'))
+  await writeFile(source, 'v1')
+  await engine.sync()
+  await writeFile(source, 'v2')
+  move = () => rename(source, destination)
+  await engine.sync()
+  await assert.rejects(readFile(source), { code: 'ENOENT' })
+  await engine.sync()
+  assert.ok(items.get('book/draft.txt').deletedAt)
+  assert.equal(items.get('book/new.txt').sha256, sha('v2'))
+  await writeFile(source, 'v3')
+  await engine.sync()
+  assert.equal(items.get('book/draft.txt').deletedAt, undefined)
+  assert.equal(items.get('book/draft.txt').sha256, sha('v3'))
 })

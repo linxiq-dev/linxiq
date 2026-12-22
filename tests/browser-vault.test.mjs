@@ -18,7 +18,7 @@ test('vault fields are structured references and stay unavailable to commands an
   assert.deepEqual(flow.steps[1].text, reference)
 })
 
-test('vault authorization checks both sites, remembers login by site, and approves each payment separately', async () => {
+test('vault authorization checks both sites and approves each login and payment separately', async () => {
   const requested = [], stored = new Set()
   let reads = 0
   let item = { id: 'fixture-account', kind: 'website-login', name: reference.secret, hosts: ['shop.example.test'], updatedAt: 1 }
@@ -35,13 +35,13 @@ test('vault authorization checks both sites, remembers login by site, and approv
   assert.equal(reads, 0)
   await authorizeVaultFill(options)
   await authorizeVaultFill(options)
-  assert.deepEqual(requested.map(p => p.kind), ['secret.use'])
+  assert.deepEqual(requested.map(p => p.kind), ['secret.use', 'secret.use'])
   item = { ...item, kind: 'payment-password' }
   const payment = { ...options, document: { ...options.document, checkout: { total: 'CNY 19.90', summary: '模拟订单' } } }
   await authorizeVaultFill(payment)
   await authorizeVaultFill(payment)
   await assert.rejects(authorizeVaultFill({ ...payment, confirm: async () => ({ allowed: false }) }), /没有同意/)
-  assert.deepEqual(requested.map(p => p.kind), ['secret.use', 'payment', 'payment'])
+  assert.deepEqual(requested.map(p => p.kind), ['secret.use', 'secret.use', 'payment', 'payment'])
   assert.equal(requested.at(-1).title, 'Alex 要在shop.example.test付款 CNY 19.90，用你存的「示例账号」')
   assert.match(requested.at(-1).details.join(' '), /模拟订单/)
   assert.equal(reads, 4)
