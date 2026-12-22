@@ -85,6 +85,22 @@ static bool directory(const fs::path& path, bool create = true) {
     auto flags = GetFileAttributesW(path.c_str());
     return flags != INVALID_FILE_ATTRIBUTES && (flags & FILE_ATTRIBUTE_DIRECTORY) && !(flags & FILE_ATTRIBUTE_REPARSE_POINT);
 }
+static void pruneEmptyAncestors(const fs::path& root, fs::path dir) {
+    while (dir != root && dir.has_parent_path()) {
+        if (!RemoveDirectoryW(dir.c_str())) break;
+        dir = dir.parent_path();
+    }
+}
+static void pruneEmptySubdirs(const fs::path& dir, const fs::path& root) {
+    error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        auto flags = GetFileAttributesW(entry.path().c_str());
+        if (flags == INVALID_FILE_ATTRIBUTES || !(flags & FILE_ATTRIBUTE_DIRECTORY) || (flags & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        pruneEmptySubdirs(entry.path(), root);
+        if (entry.path() != root) RemoveDirectoryW(entry.path().c_str());
+    }
+}
 static bool setPlaceholderReadOnly(const fs::path& path, bool readonly, bool* wasReadOnly = nullptr) {
     HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -150,15 +166,17 @@ static void change(const fs::path& root, const vector<string>& parts) {
     if (action == "remove") {
         HANDLE file = INVALID_HANDLE_VALUE;
         if (FAILED(CfOpenFileWithOplock(path.c_str(), CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_DELETE_ACCESS, &file))) return;
+        bool deleted = false;
         alignas(CF_PLACEHOLDER_BASIC_INFO) BYTE data[8192]{};
         if (SUCCEEDED(CfGetPlaceholderInfo(file, CF_PLACEHOLDER_INFO_BASIC, data, sizeof(data), nullptr))) {
             auto old = reinterpret_cast<CF_PLACEHOLDER_BASIC_INFO*>(data);
             if (old->InSyncState == CF_IN_SYNC_STATE_IN_SYNC) {
                 FILE_DISPOSITION_INFO_EX disposition{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE};
-                SetFileInformationByHandle(CfGetWin32HandleFromProtectedHandle(file), FileDispositionInfoEx, &disposition, sizeof(disposition));
+                deleted = SetFileInformationByHandle(CfGetWin32HandleFromProtectedHandle(file), FileDispositionInfoEx, &disposition, sizeof(disposition)) != 0;
             }
         }
         CfCloseHandle(file);
+        if (deleted) pruneEmptyAncestors(root, parent);
         return;
     }
     // Probe without WRITE_ACCESS first so unchanged or pinned read-only placeholders need no attribute change.
@@ -230,6 +248,7 @@ int wmain(int argc, wchar_t** argv) {
     CF_CALLBACK_REGISTRATION callbacks[] = {{CF_CALLBACK_TYPE_FETCH_DATA, hydrate}, CF_CALLBACK_REGISTRATION_END};
     CF_CONNECTION_KEY connection{};
     if (FAILED(CfConnectSyncRoot(root.c_str(), callbacks, nullptr, CF_CONNECT_FLAG_NONE, &connection))) return 6;
+    pruneEmptySubdirs(root, root);
     while (getline(cin, text)) {
         stringstream stream(text);
         vector<string> parts;
