@@ -52,6 +52,21 @@ private struct Manifest: Decodable {
     }
     let items: [File]
     let seq: Int
+    var anchor: NSFileProviderSyncAnchor { NSFileProviderSyncAnchor(Data("manifest-2:\(seq)".utf8)) }
+    func deletedEntries(excluding live: [ID:Entry]) -> [Entry] {
+        // A folder exists only while a live item contributes that prefix.
+        // Never announce a deletion for an extant item or one of its parents.
+        var removed = [ID:Entry]()
+        for file in items where file.deletedAt != nil {
+            var e = Entry(file.path)
+            while e.itemIdentifier != .rootContainer, live[e.itemIdentifier] == nil, removed[e.itemIdentifier] == nil {
+                removed[e.itemIdentifier] = e
+                if e.parentItemIdentifier == .rootContainer { break }
+                e = Entry(e.parentItemIdentifier.rawValue)
+            }
+        }
+        return removed.values.sorted { $0.path.count > $1.path.count }
+    }
     var entries: [ID: Entry] {
         var entries: [ID: Entry] = [.rootContainer: Entry("")]
         for file in items where file.deletedAt == nil {
@@ -153,18 +168,24 @@ private final class Listing: NSObject, NSFileProviderEnumerator {
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
         Task {
             guard let tree = try? await source.tree() else { completionHandler(nil); return }
-            completionHandler(NSFileProviderSyncAnchor(Data(String(tree.seq).utf8)))
+            completionHandler(tree.anchor)
         }
     }
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
         Task {
             do {
                 let tree = try await source.tree()
-                let current = NSFileProviderSyncAnchor(Data(String(tree.seq).utf8))
-                if current != anchor {
-                    // The local cache may have skipped revisions or pruned tombstones. Re-enumerate, never guess deletes.
-                    observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
-                } else { observer.finishEnumeratingChanges(upTo: current, moreComing: false) }
+                if tree.anchor != anchor {
+                    let live = tree.entries
+                    let visible: (Entry) -> Bool = { e in
+                        e.itemIdentifier != .rootContainer && (self.parent == .workingSet || e.parentItemIdentifier == self.parent)
+                    }
+                    let deleted = tree.deletedEntries(excluding:live).filter(visible).map { $0.itemIdentifier }
+                    if !deleted.isEmpty { observer.didDeleteItems(withIdentifiers:deleted) }
+                    let updates = live.values.filter(visible).sorted { $0.path.count < $1.path.count }
+                    if !updates.isEmpty { observer.didUpdate(updates) }
+                }
+                observer.finishEnumeratingChanges(upTo:tree.anchor, moreComing:false)
             } catch { observer.finishEnumeratingWithError(error) }
         }
     }
