@@ -1,12 +1,12 @@
 //! 存储 on the home page beside 设备 and 服务 (storage-window.js, storage/index.js):
-//! disk pool composition & capacity, local storage contribution (on/off, directory, quota),
-//! and compact multi-device contribution controls.
+//! disk pool composition & capacity, local storage contribution (on/off, folder picker, quota),
+//! and compact multi-device contribution controls (auto-cache only).
 use crate::manage::{divider, feedback};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette, Tone};
 use crate::stream::emit;
 use egui::{Align, Color32, Layout, Rect, RichText, Vec2};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::sync::mpsc;
 
 const GB: u64 = 1024 * 1024 * 1024;
 const MB: u64 = 1024 * 1024;
@@ -15,11 +15,9 @@ pub struct Storage {
     state: Option<Value>,
     editing_node: Option<String>,
     edit_enabled: bool,
-    edit_mode: String,
     edit_quota_gb: String,
-    edit_projects: Vec<String>,
-    edit_extra_project: String,
     edit_store_dir: String,
+    folder_picker: Option<mpsc::Receiver<Option<String>>>,
 }
 
 impl Default for Storage {
@@ -28,11 +26,9 @@ impl Default for Storage {
             state: None,
             editing_node: None,
             edit_enabled: true,
-            edit_mode: "cache".into(),
             edit_quota_gb: "20".into(),
-            edit_projects: Vec::new(),
-            edit_extra_project: String::new(),
             edit_store_dir: String::new(),
+            folder_picker: None,
         }
     }
 }
@@ -83,16 +79,6 @@ fn is_providing(mode: &str) -> bool {
     matches!(mode, "cache" | "projects" | "backup")
 }
 
-fn mode_short(mode: &str) -> (&'static str, Tone) {
-    match mode {
-        "cache" => ("自动缓存", Tone::Accent),
-        "projects" => ("常驻项目", Tone::Success),
-        "backup" => ("全量备份", Tone::Success),
-        "on-demand" => ("未提供", Tone::Neutral),
-        _ => ("待同步", Tone::Neutral),
-    }
-}
-
 fn platform_label(platform: &str, headless: bool) -> String {
     match (platform, headless) {
         ("win32", _) => "Windows".into(),
@@ -103,23 +89,6 @@ fn platform_label(platform: &str, headless: bool) -> String {
         (other, _) if !other.is_empty() => other.to_owned(),
         _ => "未知".into(),
     }
-}
-
-fn live_projects(items: &[Value]) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for item in items {
-        if !item["deletedAt"].is_null() {
-            continue;
-        }
-        if let Some(path) = item["path"].as_str() {
-            if let Some((proj, _)) = path.split_once('/') {
-                if !proj.is_empty() {
-                    set.insert(proj.to_owned());
-                }
-            }
-        }
-    }
-    set.into_iter().collect()
 }
 
 fn segment_color(index: usize, dark: bool) -> Color32 {
@@ -215,26 +184,45 @@ impl Storage {
         }
     }
 
+    fn poll_folder_picker(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.folder_picker else { return };
+        match rx.try_recv() {
+            Ok(Some(path)) => {
+                self.edit_store_dir = path;
+                self.folder_picker = None;
+                ctx.request_repaint();
+            }
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                self.folder_picker = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    fn start_folder_picker(&mut self) {
+        if self.folder_picker.is_some() {
+            return;
+        }
+        let initial = self.edit_store_dir.trim().to_owned();
+        let (tx, rx) = mpsc::channel();
+        self.folder_picker = Some(rx);
+        std::thread::spawn(move || {
+            let picked = crate::local::pick_folder(if initial.is_empty() { None } else { Some(initial.as_str()) });
+            let _ = tx.send(picked);
+        });
+    }
+
     fn begin_edit(&mut self, dev_id: &str, src: &Value, force_enable: Option<bool>) {
         if force_enable.is_none() && self.editing_node.as_deref() == Some(dev_id) {
             self.editing_node = None;
             return;
         }
         let current_mode = src["mode"].as_str().unwrap_or("cache");
-        let enabled = force_enable.unwrap_or_else(|| is_providing(current_mode));
-        self.edit_enabled = enabled;
-        self.edit_mode = if is_providing(current_mode) {
-            current_mode.to_owned()
-        } else {
-            "cache".into()
-        };
+        self.edit_enabled = force_enable.unwrap_or_else(|| is_providing(current_mode));
         let cache = src["cacheBytes"].as_u64().unwrap_or(20 * GB);
         self.edit_quota_gb = format_gb_input(if cache > 0 { cache } else { 20 * GB });
-        self.edit_projects = src["projects"]
-            .as_array()
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default();
-        self.edit_extra_project.clear();
         self.edit_store_dir = src["storeDir"].as_str().unwrap_or("").to_owned();
         self.editing_node = Some(dev_id.to_owned());
     }
@@ -258,10 +246,10 @@ impl Storage {
         let mut payload = json!({
             "type": "configure",
             "device": dev_id,
-            "mode": self.edit_mode,
+            "mode": "cache",
             "cacheBytes": cache_bytes,
             "lightBytes": light_bytes,
-            "projects": if self.edit_mode == "projects" { self.edit_projects.clone() } else { Vec::<String>::new() },
+            "projects": Vec::<String>::new(),
         });
         if is_self {
             payload["storeDir"] = json!(self.edit_store_dir.trim());
@@ -270,6 +258,7 @@ impl Storage {
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
+        self.poll_folder_picker(ui.ctx());
         let Some(state) = self.state.clone() else {
             ui.add_space(12.0);
             ui.spinner();
@@ -300,7 +289,6 @@ impl Storage {
             let items = state["items"].as_array().cloned().unwrap_or_default();
             let nodes = state["nodes"].as_array().cloned().unwrap_or_default();
             let plans = state["plans"].as_array().cloned().unwrap_or_default();
-            let projects = live_projects(&items);
             let live_count = items.iter().filter(|e| e["deletedAt"].is_null()).count();
             let self_device = state["device"].as_str().unwrap_or("");
             let settings = &state["settings"];
@@ -462,11 +450,6 @@ impl Storage {
             } else {
                 "默认目录"
             };
-            let (local_mode_label, local_mode_tone) = mode_short(local_mode);
-            let local_projects: Vec<String> = settings["projects"]
-                .as_array()
-                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-                .unwrap_or_default();
 
             panel::card(ui, true, |ui| {
                 ui.horizontal_top(|ui| {
@@ -479,8 +462,8 @@ impl Storage {
                             panel::chip(ui, &platform_label(local_platform, local_headless), Tone::Neutral);
                             panel::chip(
                                 ui,
-                                if local_providing { local_mode_label } else { "不提供存储" },
-                                if local_providing { local_mode_tone } else { Tone::Neutral },
+                                if local_providing { "提供存储" } else { "不提供存储" },
+                                if local_providing { Tone::Success } else { Tone::Neutral },
                             );
                         });
                         ui.add_space(4.0);
@@ -497,14 +480,9 @@ impl Storage {
                                         .strong()
                                         .size(12.5),
                                 );
-                                if !local_projects.is_empty() {
-                                    for p in &local_projects {
-                                        panel::chip(ui, p, Tone::Success);
-                                    }
-                                }
                             });
                         } else {
-                            ui.label(RichText::new("仅按需读写，未占用本机容量").weak().size(12.0));
+                            ui.label(RichText::new("不提供本机存储").weak().size(12.0));
                         }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -516,7 +494,7 @@ impl Storage {
                 });
 
                 if self.editing_node.as_deref() == Some(self_device) {
-                    self.draw_editor(ui, self_device, true, local_light, &projects, busy, &mut send);
+                    self.draw_editor(ui, self_device, true, local_light, busy, &mut send);
                 }
             });
 
@@ -536,7 +514,6 @@ impl Storage {
                         let platform = platform_label(node["platform"].as_str().unwrap_or(""), headless);
                         let mode = node["mode"].as_str().unwrap_or("");
                         let providing = is_providing(mode);
-                        let (m_text, m_tone) = mode_short(mode);
                         let used = node["usedBytes"].as_u64().unwrap_or(0);
                         let quota = node["cacheBytes"].as_u64().unwrap_or(0);
                         let light = node["lightBytes"].as_u64().unwrap_or(MB);
@@ -551,7 +528,11 @@ impl Storage {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(name).color(colors.ink).strong().size(14.0));
                                     panel::chip(ui, &platform, Tone::Neutral);
-                                    panel::chip(ui, if providing { m_text } else { "不提供" }, if providing { m_tone } else { Tone::Neutral });
+                                    panel::chip(
+                                        ui,
+                                        if providing { "提供存储" } else { "不提供" },
+                                        if providing { Tone::Success } else { Tone::Neutral },
+                                    );
                                     panel::presence(ui, online, "离线");
                                 });
                                 if providing {
@@ -562,7 +543,7 @@ impl Storage {
                                     };
                                     ui.label(RichText::new(detail).weak().size(12.0));
                                 } else {
-                                    ui.label(RichText::new("按需使用").weak().size(12.0));
+                                    ui.label(RichText::new("不提供存储").weak().size(12.0));
                                 }
                             });
                             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -574,7 +555,7 @@ impl Storage {
                         });
 
                         if self.editing_node.as_deref() == Some(dev_id) {
-                            self.draw_editor(ui, dev_id, false, light, &projects, busy, &mut send);
+                            self.draw_editor(ui, dev_id, false, light, busy, &mut send);
                         }
                     }
                 });
@@ -586,14 +567,12 @@ impl Storage {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_editor(
         &mut self,
         ui: &mut egui::Ui,
         dev_id: &str,
         is_self: bool,
         prev_light: u64,
-        projects: &[String],
         busy: bool,
         send: &mut Option<Value>,
     ) {
@@ -612,20 +591,6 @@ impl Storage {
         if self.edit_enabled {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("模式").weak().size(12.5));
-                for (id, label) in [
-                    ("cache", "自动缓存"),
-                    ("projects", "常驻项目"),
-                    ("backup", "全量备份"),
-                ] {
-                    if ui.selectable_label(self.edit_mode == id, label).clicked() {
-                        self.edit_mode = id.to_owned();
-                    }
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("容量").weak().size(12.5));
                 for preset in ["2", "20", "100", "500"] {
                     if ui.selectable_label(self.edit_quota_gb.trim() == preset, format!("{preset} GB")).clicked() {
@@ -636,42 +601,27 @@ impl Storage {
                 ui.label(RichText::new("GB").weak().size(12.0));
             });
 
-            if self.edit_mode == "projects" {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("项目").weak().size(12.5));
-                    let mut combined: BTreeSet<String> = projects.iter().cloned().collect();
-                    for p in &self.edit_projects {
-                        combined.insert(p.clone());
-                    }
-                    for proj in combined {
-                        let mut checked = self.edit_projects.contains(&proj);
-                        if ui.checkbox(&mut checked, &proj).changed() {
-                            if checked {
-                                if !self.edit_projects.contains(&proj) {
-                                    self.edit_projects.push(proj);
-                                }
-                            } else {
-                                self.edit_projects.retain(|x| x != &proj);
-                            }
-                        }
-                    }
-                    panel::field(ui, &mut self.edit_extra_project, "项目名", 110.0, false, !busy);
-                    let name = self.edit_extra_project.trim().to_owned();
-                    if panel::link_action(ui, "添加", ActionTone::Secondary, !busy && !name.is_empty() && !name.contains('/')).clicked() {
-                        if !self.edit_projects.contains(&name) {
-                            self.edit_projects.push(name);
-                        }
-                        self.edit_extra_project.clear();
-                    }
-                });
-            }
-
             if is_self {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("目录").weak().size(12.5));
-                    panel::field(ui, &mut self.edit_store_dir, "留空使用默认目录", 320.0, false, !busy);
+                    panel::field(ui, &mut self.edit_store_dir, "默认目录", 280.0, false, !busy);
+                    if panel::device_action(
+                        ui,
+                        Icon::Folder,
+                        "选择文件夹",
+                        ActionTone::Secondary,
+                        !busy && self.folder_picker.is_none(),
+                    )
+                    .clicked()
+                    {
+                        self.start_folder_picker();
+                    }
+                    if !self.edit_store_dir.trim().is_empty()
+                        && panel::link_action(ui, "恢复默认", ActionTone::Secondary, !busy).clicked()
+                    {
+                        self.edit_store_dir.clear();
+                    }
                 });
             }
         }

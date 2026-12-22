@@ -2210,18 +2210,24 @@ mod theme_tests {
         assert!(!contains(&rendered, "设备与供盘"));
         assert!(!contains(&rendered, "项目授权"));
         assert!(!contains(&rendered, "云端方案"));
+        assert!(!contains(&rendered, "常驻项目"));
+        assert!(!contains(&rendered, "全量备份"));
 
+        desktop.storage.preview_edit_self();
         let context = egui::Context::default();
         panel::configure(&context);
         context.set_theme(egui::ThemePreference::Light);
         let mut tall = context.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 680.0))),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 720.0))),
                 ..Default::default()
             },
             |ui| desktop.draw(ui),
         );
         tall.textures_delta.clear();
+        assert!(contains(&tall, "选择文件夹"));
+        assert!(!contains(&tall, "常驻项目"));
+        assert!(!contains(&tall, "全量备份"));
         assert!(contains(&tall, "其他设备 · 1"));
         assert!(contains(&tall, "linux-nas"));
     }

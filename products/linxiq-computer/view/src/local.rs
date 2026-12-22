@@ -39,6 +39,47 @@ pub fn pick_plugin() -> Option<String> {
     }
 }
 
+/// Native folder chooser; blocks, so call off the UI thread.
+pub fn pick_folder(initial: Option<&str>) -> Option<String> {
+    #[cfg(windows)]
+    { windows::pick_folder(initial) }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("/usr/bin/osascript");
+        if let Some(dir) = initial.filter(|s| !s.trim().is_empty() && std::path::Path::new(s.trim()).is_dir()) {
+            cmd.args([
+                "-e",
+                "on run argv\nset p to POSIX file (item 1 of argv)\nreturn POSIX path of (choose folder with prompt \"选择存储目录\" default location p)\nend run",
+                "--",
+                dir.trim(),
+            ]);
+        } else {
+            cmd.args(["-e", "POSIX path of (choose folder with prompt \"选择存储目录\")"]);
+        }
+        cmd.output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).trim_end().to_owned();
+                if s.len() > 1 { s.trim_end_matches('/').to_owned() } else { s }
+            })
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd = std::process::Command::new("zenity");
+        cmd.args(["--file-selection", "--directory", "--title=选择存储目录"]);
+        if let Some(dir) = initial.filter(|s| !s.trim().is_empty() && std::path::Path::new(s.trim()).is_dir()) {
+            cmd.arg(format!("--filename={}/", dir.trim().trim_end_matches('/')));
+        }
+        cmd.output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim_end().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+}
+
 fn home() -> Option<PathBuf> { std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from) }
 
 /// Where downloaded files go (the runtime puts them in the person's 下载 folder).
@@ -114,6 +155,80 @@ mod windows {
             [one] => vec![one.clone()],
             [folder, names @ ..] => names.iter().map(|name| std::path::Path::new(folder).join(name).to_string_lossy().into_owned()).collect(),
         }
+    }
+
+    pub fn pick_folder(initial: Option<&str>) -> Option<String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+public class LinxiqFolderPicker {
+    [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")] class FileOpenDialog {}
+    [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IFileOpenDialog {
+        [PreserveSig] int Show(IntPtr parent);
+        void SetFileTypes(); void SetFileTypeIndex(); void GetFileTypeIndex(); void Advise(); void Unadvise();
+        void SetOptions(uint fos); void GetOptions(out uint fos);
+        void SetDefaultFolder(IShellItem psi); void SetFolder(IShellItem psi);
+        void GetFolder(out IShellItem psi); void GetCurrentSelection(out IShellItem psi);
+        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string name); void GetFileName();
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+        void SetOkButtonLabel(); void SetFileNameLabel();
+        void GetResult(out IShellItem psi);
+    }
+    [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellItem {
+        void BindToHandler(); void GetParent();
+        void GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern int SHCreateItemFromParsingName(string path, IntPtr pbc, ref Guid riid, out IShellItem ppv);
+    public static string Pick(string initial) {
+        var dlg = (IFileOpenDialog)new FileOpenDialog();
+        dlg.SetOptions(0x20u | 0x40u | 0x800u);
+        dlg.SetTitle("选择存储目录");
+        if (!string.IsNullOrEmpty(initial) && System.IO.Directory.Exists(initial)) {
+            Guid iid = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+            IShellItem item;
+            if (SHCreateItemFromParsingName(initial, IntPtr.Zero, ref iid, out item) == 0 && item != null) dlg.SetFolder(item);
+        }
+        if (dlg.Show(IntPtr.Zero) != 0) return "";
+        IShellItem res;
+        dlg.GetResult(out res);
+        string path;
+        res.GetDisplayName(0x80058000u, out path);
+        return path ?? "";
+    }
+}
+'@
+try {
+    Add-Type -TypeDefinition $code -ErrorAction Stop | Out-Null
+    $p = [LinxiqFolderPicker]::Pick($env:LINXIQ_PICK_INIT)
+    if ($p) { Write-Output $p }
+} catch {
+    Add-Type -AssemblyName System.Windows.Forms
+    $d = New-Object System.Windows.Forms.FolderBrowserDialog
+    $d.Description = "选择存储目录"
+    if ($env:LINXIQ_PICK_INIT -and (Test-Path $env:LINXIQ_PICK_INIT)) { $d.SelectedPath = $env:LINXIQ_PICK_INIT }
+    if ($d.ShowDialog() -eq "OK") { Write-Output $d.SelectedPath }
+}
+"#;
+        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let ps = std::path::Path::new(&system_root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        let mut cmd = std::process::Command::new(ps);
+        cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Some(dir) = initial.filter(|s| !s.trim().is_empty()) {
+            cmd.env("LINXIQ_PICK_INIT", dir.trim());
+        }
+        cmd.output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn stamp() -> String {
