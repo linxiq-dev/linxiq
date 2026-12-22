@@ -147,6 +147,7 @@ export function sharedStorage({home,server,token,enabled,files,controller,device
     if (currentSession.desktop) {
       await currentSession.desktop.configure(next)
       delete next.root
+      delete next.dirSync
     }
     await currentSession.engine.configure(next)
     await currentSession.engine.sync()
@@ -195,12 +196,16 @@ export function sharedStorage({home,server,token,enabled,files,controller,device
     },
     edit:async data=>{
       const currentSession=await ready()
-      const result=await currentSession.engine.edit(data)
+      const payload={action:data?.action,path:data?.path,baseRev:data?.baseRev,...(data?.to!==undefined?{to:data.to}:{})}
+      const result=await currentSession.engine.edit(payload)
       emitUpdate()
       return result
     },
     grants:async()=>(await ready()).api('grants',{}),
-    grant:async data=>(await ready()).api('grant',data),
+    grant:async data=>{
+      const payload={workspaceId:data?.workspaceId,allowedPrefixes:data?.allowedPrefixes,write:data?.write===true,maxBytes:data?.maxBytes,expiresAt:data?.expiresAt,name:data?.name}
+      return (await ready()).api('grant',payload)
+    },
     revoke:async id=>(await ready()).api('revoke',{id}),
     async putFile(localPath,remotePath,baseRev) {
       const currentSession=await ready()

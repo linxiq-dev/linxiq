@@ -82,7 +82,8 @@ function printStatus(tree, out) {
   const projects = [...new Set(live.map(e => e.path.split('/')[0]))].sort()
   out(`共享存储：${tree.error || '已连接'} · 云端方案：${TIER_LABELS[tree.tier] ?? tree.tier ?? 'bridge'}`)
   out(`本机角色：${MODE_LABELS[s.mode] ?? s.mode ?? 'cache'}${tree.headless ? '（Linux 无头）' : ''} · 已用对象池：${formatBytes(tree.stats?.usedBytes)} / ${formatBytes(s.cacheBytes)} · 自动同步小文件：${formatBytes(s.lightBytes)}`)
-  out(`同步目录：${s.dirSync === false ? '未开启（按需 CLI/对象池模式）' : s.defaultRoot ? `${s.root}（默认）` : s.root}`)
+  const hasRoot = typeof s.root === 'string' && s.root.length > 0
+  out(`同步目录：${s.dirSync === false || !hasRoot ? '未开启（按需 CLI/对象池模式）' : s.defaultRoot ? `${s.root}（默认）` : s.root}`)
   if (s.storeDir) out(`独立对象池：${s.storeDir}`)
   if (s.projects?.length) out(`常驻项目：${s.projects.join('、')}`)
   out(`文件统计：${live.length} 个活跃文件（${projects.length} 个项目），回收站 ${trash.length} 个`)

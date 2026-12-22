@@ -270,7 +270,7 @@ impl Desktop {
         if page == "vault" {
             self.vault = Vault::default();
         }
-        // 服务 and 共享存储 keep their state while the window stays on the home page.
+        // 服务 and 存储 keep their state while the window stays on the home page.
         if page == "workbench" && !matches!(self.page.as_str(), "devices" | "storage") {
             self.services = Services::default();
         }
@@ -456,12 +456,12 @@ impl Desktop {
         signed_in(&self.state["status"]) && self.state["services"] == true
     }
 
-    /// Whether the home page has 共享存储 beside 设备 and 服务.
+    /// Whether the home page has 存储 beside 设备 and 服务.
     fn storage_available(&self) -> bool {
         signed_in(&self.state["status"]) && self.state["status"]["guest"] != true && self.state["storageAvailable"] == true
     }
 
-    /// Home page top tabs: 设备, optional 服务, and native 共享存储.
+    /// Home page top tabs: 设备, optional 服务, and native 存储.
     fn home_tabs(&mut self, ui: &mut Ui, current: &str) {
         let colors = Palette::get(ui);
         let mut tabs: Vec<(&str, &str)> = vec![("devices", "设备")];
@@ -469,7 +469,7 @@ impl Desktop {
             tabs.push(("workbench", "服务"));
         }
         if self.storage_available() {
-            tabs.push(("storage", "共享存储"));
+            tabs.push(("storage", "存储"));
         }
         if tabs.len() == 1 {
             ui.label(RichText::new("我的设备").color(colors.ink).size(24.0).strong());
@@ -536,7 +536,7 @@ impl Desktop {
         }
     }
 
-    /// 共享存储 on the home page: files, multi-device disk contribution, project grants and cloud plans.
+    /// 存储 on the home page: disk composition, local storage contribution, other devices, and open folder.
     fn storage_page(&mut self, ui: &mut Ui) {
         if !self.storage_available() && !self.state.is_null() {
             self.switch_page("devices");
@@ -2165,7 +2165,7 @@ mod theme_tests {
     }
 
     #[test]
-    fn native_storage_tab_renders_files_and_multidevice_nodes() {
+    fn native_storage_tab_renders_composition_and_local_disk() {
         let mut desktop = Desktop::model();
         desktop.state = json!({
             "type": "state", "plugins": true, "services": true, "storageAvailable": true,
@@ -2174,7 +2174,8 @@ mod theme_tests {
         let contains = |o: &egui::FullOutput, expected: &str| o.shapes.iter().any(|s|
             matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == expected && s.clip_rect.contains(t.pos)));
         let home = draw_at_minimum_width(&mut desktop);
-        assert!(contains(&home, "设备") && contains(&home, "服务") && contains(&home, "共享存储"));
+        assert!(contains(&home, "设备") && contains(&home, "服务") && contains(&home, "存储"));
+        assert!(!contains(&home, "共享存储"));
 
         desktop.line(json!({ "type": "focus", "tab": "storage" }));
         assert_eq!(desktop.page, "storage");
@@ -2187,20 +2188,28 @@ mod theme_tests {
                 "device": "dev-win",
                 "tier": "bridge",
                 "canOpen": true,
-                "settings": { "mode": "cache", "root": "C:\\Users\\a\\共享存储", "defaultRoot": true, "storeDir": "", "cacheBytes": 2147483648u64, "lightBytes": 1048576u64, "projects": ["demo"] },
+                "settings": { "mode": "cache", "root": "C:\\Users\\a\\共享存储", "defaultRoot": true, "storeDir": "D:\\linxiq-pool", "cacheBytes": 21474836480u64, "lightBytes": 1048576u64, "projects": ["demo"] },
                 "stats": { "usedBytes": 1024, "objectCount": 1 },
                 "plans": [{ "id": "bridge", "quotaBytes": 10737418240u64, "used": 0, "coldDays": 14 }],
-                "items": [{ "path": "demo/readme.md", "size": 256, "rev": 3, "pin": [], "replicas": ["dev-win"] }],
-                "nodes": [
-                    { "device": "dev-win", "name": "HOME-PC", "platform": "win32", "online": true, "mode": "cache", "usedBytes": 1024, "cacheBytes": 2147483648u64, "projects": ["demo"] },
-                    { "device": "dev-linux", "name": "linux-nas", "platform": "linux", "headless": true, "online": true, "mode": "backup", "storeDir": "/data/pool", "usedBytes": 2048, "cacheBytes": 214748364800u64, "projects": [] }
+                "items": [
+                    { "path": "demo/readme.md", "size": 256, "rev": 3, "pin": [], "replicas": ["dev-win"] },
+                    { "path": "old-trash/gone.txt", "size": 12, "rev": 2, "pin": [], "replicas": [], "deletedAt": 1700000000000u64 }
                 ],
-                "grants": []
+                "nodes": [
+                    { "device": "dev-win", "name": "HOME-PC", "platform": "win32", "online": true, "mode": "cache", "storeDir": "D:\\linxiq-pool", "usedBytes": 1024, "cacheBytes": 21474836480u64, "projects": ["demo"] },
+                    { "device": "dev-linux", "name": "linux-nas", "platform": "linux", "headless": true, "online": true, "mode": "backup", "storeDir": "/data/pool", "usedBytes": 2048, "cacheBytes": 214748364800u64, "projects": [] }
+                ]
             }
         }));
         let rendered = draw_at_minimum_width(&mut desktop);
-        assert!(contains(&rendered, "demo/readme.md"));
-        assert!(contains(&rendered, "设备与供盘（2）"));
+        assert!(contains(&rendered, "打开目录"));
+        assert!(contains(&rendered, "HOME-PC"));
+        assert!(contains(&rendered, "linux-nas"));
+        assert!(contains(&rendered, "D:\\linxiq-pool"));
+        assert!(!contains(&rendered, "文件与项目"));
+        assert!(!contains(&rendered, "设备与供盘"));
+        assert!(!contains(&rendered, "项目授权"));
+        assert!(!contains(&rendered, "云端方案"));
     }
 
     #[test]

@@ -50,7 +50,7 @@ export function desktopMirror({scope,engine,base,token,signal}) {
     clearInterval(tick);clearTimeout(retry);engine.events.off('manifest',sync);child?.stdin?.end()
   },{once:true})
   return {
-    status(){return visible?{root:visible.root,defaultRoot:visible.defaultRoot}:{root:'',defaultRoot:true}},
-    configure:({root,mode,lightBytes,cacheBytes,projects})=>send({root,mode,lightBytes,cacheBytes,projects}),
+    status(){return visible?{root:visible.root,defaultRoot:visible.defaultRoot,dirSync:visible.dirSync!==false}:{root:'',defaultRoot:true,dirSync:false}},
+    configure:({root,mode,lightBytes,cacheBytes,projects,dirSync})=>send({root,mode,lightBytes,cacheBytes,projects,dirSync}),
   }
 }

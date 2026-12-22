@@ -2530,17 +2530,17 @@ async function start() {
     openFolder: path => openInBrowser(pathToFileURL(path).href),
   })
   control.storage = async params => {
-    const op = params?.op
-    if (op === 'tree') return storage.tree({ sync: params.sync === true })
+    const { op, ...rest } = params ?? {}
+    if (op === 'tree') return storage.tree({ sync: rest.sync === true })
     if (op === 'sync') return storage.sync()
-    if (op === 'configure') return storage.configure(params.data ?? params)
-    if (op === 'configureNode') return storage.configureNode(params.device, params.data ?? {})
-    if (op === 'edit') return storage.edit(params)
-    if (op === 'putFile') return storage.putFile(params.local, params.path, params.baseRev)
-    if (op === 'getFile') return storage.getFile(params.path, params.out)
+    if (op === 'configure') return storage.configure(rest.data ?? rest)
+    if (op === 'configureNode') return storage.configureNode(rest.device, rest.data ?? {})
+    if (op === 'edit') return storage.edit(rest)
+    if (op === 'putFile') return storage.putFile(rest.local, rest.path, rest.baseRev)
+    if (op === 'getFile') return storage.getFile(rest.path, rest.out)
     if (op === 'grants') return storage.grants()
-    if (op === 'grant') return storage.grant(params)
-    if (op === 'revoke') return storage.revoke(params.id)
+    if (op === 'grant') return storage.grant(rest)
+    if (op === 'revoke') return storage.revoke(rest.id)
     if (op === 'openFolder') return storage.openFolder()
     throw new Error('未知的共享存储操作')
   }

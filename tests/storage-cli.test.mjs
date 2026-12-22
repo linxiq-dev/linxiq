@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseBytes, runStorageCli } from '../products/linxiq-computer/storage/cli.js'
@@ -91,4 +91,73 @@ test('linxiq storage CLI 覆盖 status、ls、disk set/off、put/get、grant/rev
 
   await run(['revoke', 'g-1'])
   assert.equal(calls.at(-1).op, 'revoke')
+
+  // Active desktop root with dirSync: true displays the synced path instead of headless notice
+  treeState.headless = false
+  treeState.settings.dirSync = true
+  treeState.settings.root = 'C:\\Users\\demo\\共享存储'
+  await run(['status'])
+  assert.ok(lines.some(l => l.includes('同步目录：C:\\Users\\demo\\共享存储（默认）')))
+})
+
+test('sharedStorage edit 与 grant 会过滤多余字段，避免触发服务端 strict 校验拒绝', async t => {
+  const { sharedStorage } = await import('../products/linxiq-computer/storage/index.js')
+  assert.equal(typeof sharedStorage, 'function')
+  // Verify through source behavior on edit/grant payload sanitization using a local mock server
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'storage-strict-')))
+  const http = await import('node:http')
+  const seen = []
+  const server = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+    const op = req.url.split('/').pop()
+    seen.push({ op, body })
+    res.setHeader('content-type', 'application/json')
+    if (op === 'tree') {
+      res.end(JSON.stringify({ device: 'dev-1', workspace: 'a'.repeat(64), tier: 'bridge', region: 'cn', seq: 1, items: [{ path: 'p/a.txt', size: 1, rev: 1, sha256: '0'.repeat(64), pin: [], replicas: ['dev-1'] }], wanted: [], plans: [], nodes: [] }))
+      return
+    }
+    if (op === 'edit') {
+      if ('op' in body) { res.statusCode = 400; res.end(JSON.stringify({ error: { code: 'BAD_REQUEST' } })); return }
+      res.end(JSON.stringify({ path: body.path, rev: body.baseRev + 1, size: 1, sha256: '0'.repeat(64), pin: [], replicas: ['dev-1'] }))
+      return
+    }
+    if (op === 'grant') {
+      if ('op' in body) { res.statusCode = 400; res.end(JSON.stringify({ error: { code: 'BAD_REQUEST' } })); return }
+      res.end(JSON.stringify({ id: 'g-strict', token: 'lxsg_ok' }))
+      return
+    }
+    if (op === 'node' || op === 'grants') { res.end(JSON.stringify(op === 'grants' ? [] : { ok: true })); return }
+    res.statusCode = 404; res.end('{}')
+  })
+  await new Promise(r => server.listen(0, '127.0.0.1', r))
+  const origin = `http://127.0.0.1:${server.address().port}`
+  const s = sharedStorage({
+    home: dir,
+    server: () => origin,
+    token: async () => 'tok',
+    enabled: () => true,
+    files: () => true,
+    controller: async () => ({ connect: async () => { throw new Error('unused') } }),
+    device: () => 'dev-1',
+    check: () => true,
+    open: () => {},
+    service: () => {},
+    system: false,
+  })
+  t.after(async () => {
+    await s.stop()
+    server.closeAllConnections()
+    await new Promise(r => server.close(r))
+    await rm(dir, { recursive: true, force: true })
+  })
+  const edited = await s.edit({ op: 'edit', action: 'delete', path: 'p/a.txt', baseRev: 1 })
+  assert.equal(edited.rev, 2)
+  const granted = await s.grant({ op: 'grant', workspaceId: 'p', allowedPrefixes: ['p'], write: true, maxBytes: 1024, expiresAt: Date.now() + 60000, name: 'Muse' })
+  assert.equal(granted.id, 'g-strict')
+  const editReq = seen.find(x => x.op === 'edit')
+  const grantReq = seen.find(x => x.op === 'grant')
+  assert.deepEqual(Object.keys(editReq.body).sort(), ['action', 'baseRev', 'path'])
+  assert.deepEqual(Object.keys(grantReq.body).sort(), ['allowedPrefixes', 'expiresAt', 'maxBytes', 'name', 'workspaceId', 'write'])
 })

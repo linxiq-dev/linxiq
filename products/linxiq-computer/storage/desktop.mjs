@@ -42,8 +42,8 @@ try {
     try {
       if (settings) await engine.configure(settings)
       engine.wake()
-      const {root,defaultRoot}=engine.status().settings
-      process.stdout.write(JSON.stringify({id,root,defaultRoot})+'\n')
+      const {root,defaultRoot,dirSync}=engine.status().settings
+      process.stdout.write(JSON.stringify({id,root,defaultRoot,dirSync})+'\n')
     } catch {process.stdout.write(JSON.stringify({id,error:true})+'\n')}
   }
 } finally {await engine.close()}
