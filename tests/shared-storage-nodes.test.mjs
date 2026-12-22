@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -9,8 +9,8 @@ import { storageEngine } from '../products/linxiq-computer/storage/sync.js'
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 
 test('Linux 无头默认按需使用（0 自动拉取），切换供盘模式后按角色拉取并写入独立对象池', async t => {
-  const home = await mkdtemp(join(tmpdir(), 'storage-headless-'))
-  const pool = await mkdtemp(join(tmpdir(), 'storage-pool-'))
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'storage-headless-')))
+  const pool = await realpath(await mkdtemp(join(tmpdir(), 'storage-pool-')))
   const stop = new AbortController()
   const payloadA = Buffer.from('alpha-project-content')
   const payloadB = Buffer.from('beta-project-content')
