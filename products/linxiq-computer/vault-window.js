@@ -130,8 +130,8 @@ export function createVaultPage({ vault, secrets, secretsAt = () => secrets, use
         return run('正在加密导入…', async () => {
           if (!batch || batch.owner !== source || m.id !== batch.id || !Array.isArray(m.items) || m.items.length !== batch.items.length) throw new Error('预览已过期，请重新读取配置。')
           const rows = batch.items.flatMap((item, index) => {
-            const { name, hosts, skip } = m.items[index] ?? {}
-            return skip === true ? [] : [{ ...item, name, hosts: hostsFrom(hosts), command: false }]
+            const { name, hosts, command, skip } = m.items[index] ?? {}
+            return skip === true ? [] : [{ ...item, name, hosts: hostsFrom(hosts), command: typeof command === 'boolean' ? command : item.command === true }]
           })
           if (!rows.length) throw new Error('至少选择一条配置。')
           const saved = await secretsAt(source).saveBatch(rows, { replace: false, imported: true })

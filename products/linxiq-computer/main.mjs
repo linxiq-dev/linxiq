@@ -1291,12 +1291,15 @@ async function start() {
   }
   const vaultProposals = vaultImportProposals({ vault, read: readVaultSources,
     notify: () => showNotification('灵栖保险箱有导入提案', '请在这台电脑的灵栖保险箱核对并决定是否导入。') })
-  async function allowSecret(secret, agent, what, signal, unattended = false) {
+  async function allowSecret(secrets, secret, agent, what, signal, unattended = false) {
     signal?.throwIfAborted()
     if (unattended) return
+    if (await secrets.granted(secret.id, agent)) return
     await confirmStep({ kind: 'secret.use', title: `${agent} 想用保险箱里的「${secret.name}」`.slice(0, 120), signal,
-      details: [what.slice(0, 400), '此次同意只用于眼前的操作。'] })
+      details: [what.slice(0, 400), '允许后这个 Agent 以后用它不再问；在灵栖设备窗口的「保险箱」页可以收回。它拿到的是结果，看不到秘密本身。'] })
     signal?.throwIfAborted()
+    await secrets.grant(secret.id, agent, 'account')
+    control.audit({ at: new Date().toISOString(), event: 'secret-granted', secret: secret.id, agent })
   }
   /** The vault as a KeePass file in the person's Downloads (vault-export.js), read back once to check it opens. */
   async function exportVault(password, accountPassword) {
@@ -3352,7 +3355,7 @@ async function start() {
               return vaultProposals.propose(params, agent)
             }
             if (action === 'list') return { device: settings.name, commands: settings.connectors?.computer?.exec === true,
-              secrets: (await secrets.list()).map(({ id, name, kind, hosts, command, note, imported }) => ({ id, name, kind, hosts, command: command && !imported, ...(note ? { note } : {}) })) }
+              secrets: (await secrets.list()).map(({ id, name, kind, hosts, command, note }) => ({ id, name, kind, hosts, command: command === true, ...(note ? { note } : {}) })) }
             if (action === 'request') {
               const secret = await secrets.find(params?.secret)
               let host = ''
@@ -3364,7 +3367,7 @@ async function start() {
                 const policy = await secrets.approval().catch(() => null)
                 const unattended = !!policy && allowsUnattended(secret, policy.unattended) && await ownVaultAgent(peer, scope) &&
                   !await secrets.revoked(secret.id, agent).catch(() => true)
-                await allowSecret(secret, agent, `从 ${settings.name} 发 ${String(params.method ?? 'GET').toUpperCase()} 请求到 ${host}`, signal, unattended)
+                await allowSecret(secrets, secret, agent, `从 ${settings.name} 发 ${String(params.method ?? 'GET').toUpperCase()} 请求到 ${host}`, signal, unattended)
                 scope.check()
                 ownerAllows(peer)
                 const latest = await secrets.find(secret.id)
@@ -3385,17 +3388,29 @@ async function start() {
               const pairs = Object.entries(params?.env ?? {})
               if (!pairs.length || pairs.length > 8 || pairs.some(([name]) => !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name))) throw new RpcError('INVALID_ARGUMENT', 'env maps 1–8 variable names to secrets: { "OPENAI_API_KEY": "openai" }')
               const found = await Promise.all(pairs.map(([, name]) => secrets.find(name)))
-              const refused = found.find(secret => !secret.command || secret.imported)
+              const refused = found.find(secret => !secret.command)
               if (refused) throw new RpcError('SECRET_COMMAND_REFUSED', `「${refused.name}」不允许在命令里用（本人在「保险箱」页设的：只能用在发给 ${refused.hosts.join('、')} 的请求里，用 action request）`)
               const command = String(params?.command ?? '')
               const used = ok => refused => found.forEach(secret => secretUses.record({ agent, secret: secret.id, name: secret.name, mode: 'run', command, ok, ...(refused ? { refused } : {}) }))
               try {
-                for (const secret of found) await allowSecret(secret, agent, `在 ${settings.name} 上执行命令时放进环境变量：${command.slice(0, 300)}`, signal)
+                const policy = await secrets.approval().catch(() => null)
+                const own = policy ? await ownVaultAgent(peer, scope) : false
+                const unattendedFlags = []
+                for (const secret of found) {
+                  const unattended = own && allowsUnattended(secret, policy.unattended) && !await secrets.revoked(secret.id, agent).catch(() => true)
+                  unattendedFlags.push(unattended)
+                  await allowSecret(secrets, secret, agent, `在 ${settings.name} 上执行命令时放进环境变量：${command.slice(0, 300)}`, signal, unattended)
+                }
                 scope.check()
                 ownerAllows(peer)
                 const fresh = await Promise.all(found.map(item => secrets.find(item.id)))
-                if (fresh.some((item, index) => item.updatedAt !== found[index].updatedAt || item.imported || !item.command)) {
-                  throw new RpcError('SECRET_CHANGED', '条目已更改，请重新发起。')
+                const currentPolicy = unattendedFlags.some(Boolean) ? await secrets.approval().catch(() => null) : null
+                for (let index = 0; index < fresh.length; index++) {
+                  const item = fresh[index]
+                  if (item.updatedAt !== found[index].updatedAt || !item.command ||
+                      (unattendedFlags[index] && (!currentPolicy || !allowsUnattended(item, currentPolicy.unattended) || await secrets.revoked(item.id, agent)))) {
+                    throw new RpcError('SECRET_CHANGED', '条目或审批规则已更改，请重新发起。')
+                  }
                 }
                 const values = await secrets.values(fresh)
                 found.forEach((secret, index) => { found[index] = { ...secret, value: values[index] } })

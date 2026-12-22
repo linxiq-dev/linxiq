@@ -97,6 +97,7 @@ test('批量预览从不把值发回窗口，且失败保留预览，成功只�
   f.secrets.saveBatch = async rows => {
     assert.equal(rows[0].value, secret)
     assert.equal(rows[0].name, '调整名称')
+    assert.equal(rows[0].command, true)
     if (!allow) throw new Error('请重试')
     return [{ name: rows[0].name }]
   }
@@ -105,8 +106,9 @@ test('批量预览从不把值发回窗口，且失败保留预览，成功只�
   await page.handle({ type: 'importPreview', text: 'FISH_API_KEY=' + secret })
   const preview = states.at(-1).importPreview
   assert.equal(preview.items[0].hosts[0], 'api.fish.audio')
+  assert.equal(preview.items[0].command, true)
   assert.ok(!JSON.stringify(states).includes(secret))
-  const request = { type: 'secretSaveBatch', id: preview.id, items: [{ name: '调整名称', hosts: 'api.fish.audio' }] }
+  const request = { type: 'secretSaveBatch', id: preview.id, items: [{ name: '调整名称', hosts: 'api.fish.audio', command: true }] }
   await page.handle(request)
   assert.equal(states.at(-1).error, '请重试')
   assert.equal(states.at(-1).importPreview.id, preview.id)

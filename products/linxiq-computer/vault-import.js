@@ -76,7 +76,7 @@ export function parseImport(text, format) {
       throw error('配置项需使用变量名和非空文本值。JSON 请使用一层名称与文本值。')
     }
     const [name, host] = PROVIDERS[key] ?? [key.slice(0, 64), '']
-    return { name, kind: 'api-key', hosts: host ? [host] : [], command: false, value }
+    return { name, kind: 'api-key', hosts: host ? [host] : [], command: true, value }
   })
 }
 
@@ -140,7 +140,7 @@ export function vaultImportProposals({ vault, read, notify = () => {}, now = Dat
         const source = importSource(item.source)
         const host = PROVIDERS[source.var ?? source.key ?? source.field]?.[1]
         const hosts = item.hosts ?? (host ? [host] : [])
-        if (!hosts.length) throw error('请为提案中的每条配置指定允许的域名。')
+        if (!hosts.length && item.command !== true) throw error('请为提案中的每条配置指定允许的域名，或申请用于命令。')
         const { value: _placeholder, ...meta } = checkSecret({ ...item, hosts, value: 'placeholder' })
         return { ...meta, source }
       })

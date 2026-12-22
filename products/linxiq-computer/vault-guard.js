@@ -148,7 +148,7 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
     /** Values only of secrets the person allowed in commands (a command can show them anyway: the page says so). */
     'secrets.values': async ({ secrets }, { names }) => {
       const found = await Promise.all((Array.isArray(names) ? names : []).slice(0, 8).map(name => secrets.find(name)))
-      const refused = found.find(secret => !secret.command || secret.imported)
+      const refused = found.find(secret => !secret.command)
       if (refused) throw fail(`「${refused.name}」 is not allowed in commands`, 'SECRET_COMMAND_REFUSED')
       return found.map(secret => secret.value)
     },

@@ -49,6 +49,7 @@ struct ImportRow {
     include: bool,
     name: String,
     hosts: String,
+    command: bool,
 }
 
 fn import_hosts(item: &Value) -> String {
@@ -108,7 +109,12 @@ impl Vault {
                 if id != self.import_id {
                     self.import_id = id;
                     self.import_rows = message["importPreview"]["items"].as_array().into_iter().flatten()
-                        .map(|row| ImportRow { include: true, name: row["name"].as_str().unwrap_or_default().into(), hosts: import_hosts(row) }).collect();
+                        .map(|row| ImportRow {
+                            include: true,
+                            name: row["name"].as_str().unwrap_or_default().into(),
+                            hosts: import_hosts(row),
+                            command: row["command"].as_bool().unwrap_or(true),
+                        }).collect();
                 }
             }
             self.state = Some(message);
@@ -302,13 +308,20 @@ impl Vault {
                                         format!("{} 中的 {}", source["path"].as_str().unwrap_or_default(),
                                             source["field"].as_str().or_else(|| source["key"].as_str()).unwrap_or_default())
                                     };
-                                    ready &= item["ready"] == true && !import_hosts(item).is_empty();
+                                    ready &= item["ready"] == true && (!import_hosts(item).is_empty() || item["command"] == true);
                                     let kind = item["kind"].as_str().unwrap_or("api-key");
                                     let kind_label = KINDS.iter().find(|(key, _)| *key == kind).map(|(_, label)| *label).unwrap_or("其它");
-                                    ui.label(format!("{} · {kind_label} · {}", item["name"].as_str().unwrap_or_default(),
-                                        if item["ready"] == true { "来源已就绪" } else { "来源尚不可用" }));
-                                    ui.label(RichText::new(format!("{} · 允许域名 {}", where_from, import_hosts(item))).weak());
-                                    if item["command"] == true { ui.label("申请用于命令。导入后只能通过允许的域名发请求。"); }
+                                    line(ui, 26.0, |ui| {
+                                        ui.label(format!("{} · {kind_label} · {}", item["name"].as_str().unwrap_or_default(),
+                                            if item["ready"] == true { "来源已就绪" } else { "来源尚不可用" }));
+                                        if item["command"] == true { panel::chip(ui, "允许在命令里用", Tone::Warning); }
+                                    });
+                                    let hosts_text = import_hosts(item);
+                                    ui.label(RichText::new(if hosts_text.is_empty() {
+                                        format!("{where_from} · 仅用于命令环境变量")
+                                    } else {
+                                        format!("{where_from} · 允许域名 {hosts_text}")
+                                    }).weak());
                                 }
                                 line(ui, 40.0, |ui| {
                                     if panel::device_action(ui, Icon::Check, "确认导入", ActionTone::Primary, !busy && ready).clicked() {
@@ -337,17 +350,20 @@ impl Vault {
                         if state["importPreview"]["id"].as_u64() == Some(self.import_id) {
                             for (index, row) in self.import_rows.iter_mut().enumerate() {
                                 ui.push_id(index, |ui| {
-                                    ui.add_enabled(!busy, egui::Checkbox::new(&mut row.include, "导入这条"));
-                                    panel::field(ui, &mut row.name, "名称", 240.0, false, !busy && row.include);
-                                    panel::field(ui, &mut row.hosts, "允许域名", 320.0, false, !busy && row.include);
+                                    line(ui, 36.0, |ui| {
+                                        ui.add_enabled(!busy, egui::Checkbox::new(&mut row.include, "导入"));
+                                        panel::field(ui, &mut row.name, "名称", 150.0, false, !busy && row.include);
+                                        panel::field(ui, &mut row.hosts, "允许域名（命令用可留空）", 220.0, false, !busy && row.include);
+                                        ui.add_enabled(!busy && row.include, egui::Checkbox::new(&mut row.command, "允许在命令里用"));
+                                    });
                                 });
                             }
-                            ui.label(RichText::new("导入的配置由灵栖代发 HTTP 请求。").weak());
+                            ui.label(RichText::new("勾选「允许在命令里用」后，可通过 link_secrets run 注入技能脚本环境变量（输出自动脱敏）。").weak());
                             line(ui, 40.0, |ui| {
                                 let ready = self.import_rows.iter().any(|row| row.include) &&
-                                    self.import_rows.iter().filter(|row| row.include).all(|row| !row.name.trim().is_empty() && !row.hosts.trim().is_empty());
+                                    self.import_rows.iter().filter(|row| row.include).all(|row| !row.name.trim().is_empty() && (!row.hosts.trim().is_empty() || row.command));
                                 if panel::device_action(ui, Icon::Check, "加密保存", ActionTone::Primary, !busy && ready).clicked() {
-                                    let items: Vec<_> = self.import_rows.iter().map(|row| json!({ "name": row.name, "hosts": row.hosts, "skip": !row.include })).collect();
+                                    let items: Vec<_> = self.import_rows.iter().map(|row| json!({ "name": row.name, "hosts": row.hosts, "command": row.command, "skip": !row.include })).collect();
                                     send = Some(json!({ "type": "secretSaveBatch", "id": self.import_id, "items": items }));
                                 }
                                 if panel::link_action(ui, "取消导入", ActionTone::Secondary, !busy).clicked() {
@@ -359,8 +375,8 @@ impl Vault {
                     if state["approval"].is_object() {
                         ui.collapsing("Agent 使用审批", |ui| {
                             let allowed = state["approval"]["unattended"] == true;
-                            ui.label(format!("当前默认 · {}", if allowed { "本人自有 Agent 可直接使用常规条目发请求" } else { "每次使用均需确认" }));
-                            ui.label(RichText::new("仅适用于本人账号的自有 Agent、常规 API 密钥及指定域名。网站登录、支付和个人信息仍需逐次确认。").weak());
+                            ui.label(format!("当前默认 · {}", if allowed { "本人自有 Agent 可免逐次审批使用常规条目（请求及已放行的命令）" } else { "首次使用需确认（批准后持续生效，可随时收回）" }));
+                            ui.label(RichText::new("仅适用于本人账号的自有 Agent 与常规 API 密钥/令牌（保留输出脱敏、域名限制与使用记录）。网站登录、支付和个人信息仍强制逐次确认。").weak());
                             let entries = state["secrets"].as_array().into_iter().flatten().filter(|item|
                                 matches!(item["kind"].as_str(), Some("api-key" | "token" | "database" | "other")));
                             let selected = entries.clone().find(|item| item["id"].as_str() == Some(self.policy_choice.as_str()));
@@ -377,7 +393,7 @@ impl Vault {
                                     });
                                 if self.policy_choice.is_empty() && self.policy_override.is_none() { self.policy_override = Some(allowed); }
                                 if !self.policy_choice.is_empty() { ui.radio_value(&mut self.policy_override, None, "跟随全局默认"); }
-                                ui.radio_value(&mut self.policy_override, Some(false), "每次确认");
+                                ui.radio_value(&mut self.policy_override, Some(false), "首次确认");
                                 ui.radio_value(&mut self.policy_override, Some(true), "本人自有 Agent 使用时免逐次审批");
                             });
                             line(ui, 40.0, |ui| {
@@ -450,7 +466,7 @@ impl Vault {
                             for grant in &grants {
                                 let (secret, agent) = (grant["secret"].as_str().unwrap_or("").to_string(), grant["agent"].as_str().unwrap_or("").to_string());
                                 line(ui, 30.0, |ui| {
-                                    ui.label(RichText::new(format!("{agent} 曾获准使用「{}」", grant["name"].as_str().unwrap_or(""))).color(colors.ink));
+                                    ui.label(RichText::new(format!("{agent} 可以使用「{}」", grant["name"].as_str().unwrap_or(""))).color(colors.ink));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if panel::link_action(ui, "收回", ActionTone::Destructive, !busy).clicked() { send = Some(json!({ "type": "grantRevoke", "secret": secret, "agent": agent })); }
                                     });
@@ -576,5 +592,32 @@ mod tests {
         vault.line(json!({"type": "cleared", "form": "close"}));
         assert!(vault.close_password.is_empty());
         assert_eq!(vault.export_password, "export");
+    }
+
+    #[test]
+    fn import_preview_keeps_command_flag_across_refresh() {
+        let mut vault = Vault::default();
+        vault.line(json!({
+            "type": "state",
+            "state": "open",
+            "importPreview": {
+                "id": 7,
+                "items": [{ "name": "mimo", "hosts": ["token-plan-cn.xiaomimimo.com"], "command": true }]
+            }
+        }));
+        assert_eq!(vault.import_rows.len(), 1);
+        assert!(vault.import_rows[0].command);
+        vault.import_rows[0].command = false;
+        vault.line(json!({
+            "type": "state",
+            "state": "open",
+            "importPreview": {
+                "id": 7,
+                "items": [{ "name": "mimo", "hosts": ["token-plan-cn.xiaomimimo.com"], "command": true }]
+            }
+        }));
+        assert!(!vault.import_rows[0].command);
+        vault.line(json!({"type": "cleared", "form": "import"}));
+        assert!(vault.import_rows.is_empty());
     }
 }

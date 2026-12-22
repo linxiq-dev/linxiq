@@ -100,7 +100,7 @@ export class VaultSecrets {
       saved = values.map((checked, index) => {
         const existing = byName.get(keys[index])
         if (existing && !replace) throw invalid('有同名保险箱条目，请修改提案或先在保险箱处理原条目', 'SECRET_EXISTS')
-        if (imported && !checked.hosts.length) throw invalid('请为每条导入配置指定允许的域名')
+        if (imported && !checked.hosts.length && !checked.command) throw invalid('请为每条导入配置指定允许的域名，或勾选允许在命令里用')
         const id = existing?.id ?? randomUUID().replaceAll('-', '').slice(0, 16)
         for (const [key, grant] of Object.entries(grants)) if (grant.secret === id && !grant.revoked) delete grants[key]
         const item = { id, ...checked, createdAt: existing?.createdAt ?? now,

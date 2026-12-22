@@ -516,6 +516,8 @@ test('the Mac\'s vault guard keeps the key and the secrets: what reaches linxiq 
     await assert.rejects(secrets.request(await secrets.find('openai'), { url: 'https://example.com/', headers: { authorization: '{{secret}}' } }), { code: 'SECRET_HOST_REFUSED' })
     await assert.rejects(secrets.values([await secrets.find('openai')]), { code: 'SECRET_COMMAND_REFUSED' })
     assert.deepEqual(await secrets.values([await secrets.find('db')]), ['db-password-123'], 'only one the person allowed in commands')
+    await secrets.saveBatch([{ name: 'mimo-imported', kind: 'api-key', value: 'mimo-secret-123', hosts: ['token-plan-cn.xiaomimimo.com'], command: true }], { imported: true })
+    assert.deepEqual(await secrets.values([await secrets.find('mimo-imported')]), ['mimo-secret-123'], 'imported secret explicitly allowed in commands')
     // The keys of the person's AI companies: linxiq puts them in and learns a company's name; out they come for the person alone.
     const { sealLabel } = await import('../core/sdk/company-backup/label.js'), companyId = '5f16a03b-04bf-479a-8a76-ff9835a562f0', item = `company.${companyId}`, companyKey = Buffer.alloc(32, 7)
     await mac.changeCompanyKeys(item, { keep: companyKey.toString('base64url') })
@@ -528,7 +530,7 @@ test('the Mac\'s vault guard keeps the key and the secrets: what reaches linxiq 
     // The KeePass file: only with the account password, made in the guard.
     await assert.rejects(mac.exportKeePass('a file password 123', 'not the password', [], []), { code: 'PASSWORD_INVALID' })
     const made = await mac.exportKeePass('a file password 123', 'a long enough password', [], [])
-    assert.equal((await readKeePass(Buffer.from(made.data, 'base64'), 'a file password 123')).groups['秘密'].length, 2)
+    assert.equal((await readKeePass(Buffer.from(made.data, 'base64'), 'a file password 123')).groups['秘密'].length, 3)
     // An Agent with a token of another device (or account) opens another vault in the guard, never this one.
     const other = client('agent-box')
     assert.equal((await other.status()).open, false)
