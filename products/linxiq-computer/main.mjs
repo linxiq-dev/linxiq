@@ -2571,7 +2571,13 @@ async function start() {
     serviceDisconnect: params => serviceAccess.disconnect(params?.target),
     serviceConnections: () => serviceAccess.connections(),
   }
-  setTimeout(() => { services.start(); void serviceAccess.start().catch(error => console.log(`service entries: ${error.message}`)) }, 10_000).unref?.()
+  setTimeout(() => {
+    services.start()
+    for (const item of services.list().items) {
+      if (item.resident && item.name === '灵栖公司工作台') void services.remove(item.key).catch(() => {})
+    }
+    void serviceAccess.start().catch(error => console.log(`service entries: ${error.message}`))
+  }, 10_000).unref?.()
   /** A web page in the person's default browser (in their session, also from the Windows service). */
   const openInBrowser = url => {
     const [app, args] = process.platform === 'win32' ? [join(process.env.SystemRoot, 'System32', 'rundll32.exe'), ['url.dll,FileProtocolHandler', url]]
