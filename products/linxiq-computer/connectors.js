@@ -74,7 +74,7 @@ const DESCRIPTIONS = {
 /**
  * @param {{ exec?: boolean, files?: boolean, canvas?: object, pages?: object, secureDesktop?: object }} switches  local switches
  *   of the computer connector, the canvas (canvas.js), linxiq's windows that step aside
- *   (company/pages.js) and, in a Windows service install, the Agent on the secure desktop (computer/secure-desktop.js)
+ *   (pages.js) and, in a Windows service install, the Agent on the secure desktop (computer/secure-desktop.js)
  * @returns {Map<string, { type: string, tools: Map<string, { name: string, description: string, inputSchema: object, tool: string }> }>}
  */
 export function createConnectors({ exec = false, files = false, canvas, pages = { unseen: run => run(), deaf: run => run() }, secureDesktop, coordinator } = {}) {

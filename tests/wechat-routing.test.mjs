@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, randomUUID } from 'node:crypto'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,8 +8,40 @@ import { createPluginHost } from '../products/linxiq-computer/plugins/host.js'
 import { createWechatWatch } from '../products/linxiq-computer/wechat-watch.js'
 import { pluginBridge } from '../products/linxiq-computer/plugins/bridge.js'
 import { directOwnerOperation } from '../products/linxiq-computer/peer-kind.js'
-import { createWechatWake, wakeDirectory, wakeExecutor } from '../products/linxiq-computer/wechat-wake.js'
-import { crypto } from './company-cloud.mjs'
+import { createWechatWake, WECHAT_WAKE_CAPABILITY, WECHAT_WAKE_RPC, wakeDirectory, wakeExecutor } from '../products/linxiq-computer/wechat-wake.js'
+
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex')
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
+/** Matches `@local/remote-crypto` (X25519 + HKDF-SHA256 + ChaCha20-Poly1305). */
+const crypto = {
+  generateKeyPair() {
+    const { publicKey, privateKey } = generateKeyPairSync('x25519')
+    return {
+      publicKey: publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url'),
+      privateKey: privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32).toString('base64url'),
+    }
+  },
+  deriveSharedKey(privateKey, peerPublicKey, salt = 'dsh-remote-v1') {
+    const priv = createPrivateKey({ key: Buffer.concat([X25519_PKCS8_PREFIX, Buffer.from(privateKey, 'base64url')]), format: 'der', type: 'pkcs8' })
+    const pub = createPublicKey({ key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(peerPublicKey, 'base64url')]), format: 'der', type: 'spki' })
+    const shared = diffieHellman({ privateKey: priv, publicKey: pub })
+    return new Uint8Array(hkdfSync('sha256', shared, Buffer.from(salt, 'utf8'), Buffer.from('remote-channel', 'utf8'), 32))
+  },
+  encryptFrame(key, plaintext, aad = 'dsh-remote-v1') {
+    const nonce = randomBytes(12)
+    const cipher = createCipheriv('chacha20-poly1305', key, nonce, { authTagLength: 16 })
+    cipher.setAAD(Buffer.from(aad, 'utf8'))
+    const body = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()])
+    return { nonce: nonce.toString('base64url'), ciphertext: body.toString('base64url') }
+  },
+  decryptFrame(key, frame, aad = 'dsh-remote-v1') {
+    const raw = Buffer.from(frame.ciphertext, 'base64url')
+    const decipher = createDecipheriv('chacha20-poly1305', key, Buffer.from(frame.nonce, 'base64url'), { authTagLength: 16 })
+    decipher.setAAD(Buffer.from(aad, 'utf8'))
+    decipher.setAuthTag(raw.subarray(raw.length - 16))
+    return new Uint8Array(Buffer.concat([decipher.update(raw.subarray(0, raw.length - 16)), decipher.final()]))
+  },
+}
 
 const accountId='wechat-account:local',chatId='wechat-chat:client', pluginId='wechat'
 const binding={accountId,resourceId:'wechat-chat:filehelper',receiveEvents:true}
@@ -41,7 +73,7 @@ async function source(t) {
   await restart()
   return {get host(){return host},get count(){return count},restart,writes,send:extra=>send({...event,timestamp:new Date().toISOString(),...extra}),
     apply:async(rule)=>host.admin('route',{...rule,centralAccess:true,expectedRevision:(await host.admin('status')).accessRevision}),
-    invoke:(act,p)=>host.companyEvents(act,p)}
+    invoke:(act,p)=>host.wakeEvents(act,p)}
 }
 const programs=async()=>[{id:'codex',name:'Codex',connected:true,full:true,folder:false}]
 const policy=async()=>({remote:true,access:'full',programs:{}})
@@ -85,10 +117,15 @@ test('自动接管 · 跨设备封装，错误身份拒绝，确认前收回后�
   const options={crypto,policy,programs,runtime,
     session:(signal)=>({signal,current:()=>!signal.aborted}),remote:async()=>({source:{id:sender.id,identity:sender.identity,key:sender.publicKey},target:{id:target.id,identity:target.identity,key:target.publicKey}})}
   const receiver=createWechatWake({...options,identity:()=>({...target,deviceId:target.id})})
+  assert.equal(WECHAT_WAKE_CAPABILITY, 'link.wechat.wake.v1')
+  assert.equal(WECHAT_WAKE_RPC, 'link.wechat.wake')
   const wake=createWechatWake({...options,identity:()=>({...sender,deviceId:sender.id}),
-    controller:async()=>({connect:async()=>({target:{deviceId:target.id,publicKey:target.publicKey},client:{rpc:async(_,msg,signal)=>{
+    controller:async()=>({connect:async()=>({target:{deviceId:target.id,publicKey:target.publicKey},client:{rpc:async(method,msg,signal)=>{
+      assert.equal(method, WECHAT_WAKE_RPC)
       assert.ok(!JSON.stringify(msg).includes('接待'))
       await assert.rejects(receiver.receive(msg,{identity:'other',agent:false},signal))
+      await assert.rejects(receiver.receive(msg,{identity:sender.identity,agent:false,organization:{}},signal))
+      await assert.rejects(receiver.receive(msg,{identity:sender.identity,agent:false,assist:{}},signal))
       denied++
       return receiver.receive(msg,{identity:sender.identity,agent:false},signal)
     }}})}),

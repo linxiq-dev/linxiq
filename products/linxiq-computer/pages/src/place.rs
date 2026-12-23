@@ -246,7 +246,7 @@ pub fn spot(size: (f64, f64), (fx, fy): (f64, f64), taken: &[Rect], screen: &Scr
     tries.first().copied().unwrap_or(base)
 }
 
-/// The company window's remembered place, if enough of it is still on a display to take hold of it.
+/// A web window's remembered place, if enough of it is still on a display to take hold of it.
 pub fn usable(place: Rect, screens: &[Screen]) -> bool {
     let bar = Rect::new(place.x, place.y, place.w, 40.0);
     place.w >= 300.0 && place.h >= 200.0 && screens.iter().any(|s| s.area.shared(&bar) > 100.0 * 20.0)

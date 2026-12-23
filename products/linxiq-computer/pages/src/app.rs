@@ -25,7 +25,7 @@ const INSIDE: &str = include_str!("inside.html");
 const CLEAN: &str = include_str!("clean.js");
 const CARD_WIDTH: f64 = 320.0;
 const WIDE_WIDTH: f64 = 480.0;
-const COMPANY: (f64, f64) = (1100.0, 720.0);
+const WINDOW: (f64, f64) = (1100.0, 720.0);
 /// How much of the display a discussion takes at most, and where its upper edge is until the person moves it.
 const TALK: (f64, f64) = (0.7, 0.14);
 /// The strip over a free drawing where whose it is shows up, as in free.html.
@@ -52,7 +52,7 @@ const RESTING: f64 = 0.10;
 /// How long a drawing waits for its window to come back.
 const LEFT: Duration = Duration::from_secs(30 * 60);
 const FILE_MAX: u64 = 30 * 1024 * 1024;
-/// What a company's page may do: its own files and inline code, pictures of its own; nothing from the network.
+/// What a local web window may do: its own files and inline code, pictures of its own; nothing from the network.
 const RULES: &str = "default-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 /// Where a window's own files are served, as its rules name it and as an address; wry turns linxiq:// into http on Windows.
 const OWN: (&str, &str) = if cfg!(windows) { ("http://linxiq.files", "http://linxiq.files/") } else { ("linxiq:", "linxiq://files/") };
@@ -71,9 +71,9 @@ pub enum Happened {
 type Files = Arc<Mutex<HashMap<String, PathBuf>>>;
 
 /// Marks and boards are a group in the sheet of their display (In: its id), which has the window.
-enum Shown { Company(WebView, Window), Layer(system::Layer), In(String) }
+enum Shown { Window(WebView, Window), Layer(system::Layer), In(String) }
 impl Shown {
-    fn view(&self) -> Option<&WebView> { match self { Shown::Company(view, _) => Some(view), Shown::Layer(layer) => Some(layer.view()), Shown::In(_) => None } }
+    fn view(&self) -> Option<&WebView> { match self { Shown::Window(view, _) => Some(view), Shown::Layer(layer) => Some(layer.view()), Shown::In(_) => None } }
     fn layer(&self) -> Option<&system::Layer> { match self { Shown::Layer(layer) => Some(layer), _ => None } }
     fn sheet(&self) -> Option<&str> { match self { Shown::In(sheet) => Some(sheet), _ => None } }
 }
@@ -154,7 +154,7 @@ fn emit(value: Value) {
 }
 fn problem(id: &str, text: impl std::fmt::Display) { emit(json!({ "error": true, "id": id, "text": text.to_string() })) }
 /// The page's own function for what is sent to it.
-fn heard_by(kind: Kind) -> &'static str { if kind == Kind::Company { "window.linxiq.receive" } else { "hear" } }
+fn heard_by(kind: Kind) -> &'static str { if kind == Kind::Window { "window.linxiq.receive" } else { "hear" } }
 fn call(view: Option<&WebView>, function: &str, value: &Value) { if let Some(view) = view { let _ = view.evaluate_script(&format!("{function}({value})")); } }
 
 struct App {
@@ -219,7 +219,7 @@ pub fn main() {
             Event::UserEvent(Happened::Runs(id, process)) => if let Some(page) = app.pages.get_mut(&id) { page.process = Some(process) },
             Event::UserEvent(Happened::End) => over = true,
             Event::WindowEvent { window_id, event, .. } => {
-                let Some(id) = app.pages.iter().find(|(_, p)| matches!(&p.shown, Shown::Company(_, w) if w.id() == window_id)).map(|(id, _)| id.clone()) else { return };
+                let Some(id) = app.pages.iter().find(|(_, p)| matches!(&p.shown, Shown::Window(_, w) if w.id() == window_id)).map(|(id, _)| id.clone()) else { return };
                 match event {
                     // One that asks first (a program runs in a terminal) is told; pressed once more, it goes.
                     WindowEvent::CloseRequested => match app.pages.get_mut(&id) {
@@ -358,7 +358,7 @@ impl App {
     fn open(&mut self, target: &Target, id: &str, kind: Kind, line: &Value) -> Result<(), String> {
         if self.pages.get(id).is_some_and(|p| p.kind != kind) { return Err("this id is another kind of window".into()) }
         match kind {
-            Kind::Company => self.open_company(target, id, line),
+            Kind::Window => self.open_window(target, id, line),
             Kind::Card => {
                 let typing = line["ask"].is_string();
                 let until = until(line);
@@ -581,9 +581,9 @@ impl App {
         if self.deaf { call(page.shown.view(), "deaf", &json!(true)) }
     }
 
-    fn open_company(&mut self, target: &Target, id: &str, line: &Value) -> Result<(), String> {
+    fn open_window(&mut self, target: &Target, id: &str, line: &Value) -> Result<(), String> {
         let title = line["title"].as_str().unwrap_or("灵栖");
-        if let Some(Shown::Company(_, window)) = self.pages.get(id).map(|p| &p.shown) {
+        if let Some(Shown::Window(_, window)) = self.pages.get(id).map(|p| &p.shown) {
             window.set_title(title);
             window.set_minimized(false);
             window.set_visible(true);
@@ -594,8 +594,7 @@ impl App {
         let file = PathBuf::from(line["file"].as_str().ok_or("file is missing")?);
         let (Some(folder), Some(name)) = (file.parent().map(Path::to_path_buf), file.file_name().and_then(|n| n.to_str())) else { return Err("file is missing".into()) };
         if !file.is_file() { return Err(format!("there is no {}", file.display())) }
-        system::in_dock(target, true);
-        let mut builder = WindowBuilder::new().with_title(title).with_inner_size(LogicalSize::new(COMPANY.0, COMPANY.1)).with_min_inner_size(LogicalSize::new(720.0, 480.0)).with_visible(false);
+        let mut builder = WindowBuilder::new().with_title(title).with_inner_size(LogicalSize::new(WINDOW.0, WINDOW.1)).with_min_inner_size(LogicalSize::new(720.0, 480.0)).with_visible(false);
         let kept = self.places()[id].clone();
         let kept = wire::rect(&kept["at"]).filter(|r| place::usable(*r, &system::screens()));
         if let Some(r) = kept {
@@ -618,35 +617,35 @@ impl App {
             .with_navigation_handler({ let id = id.to_string(); move |url: String| own(&url) || { outside(&id, &url); false } })
             .with_new_window_req_handler({ let id = id.to_string(); move |url: String, _| { outside(&id, &url); wry::NewWindowResponse::Deny } })
             .heard(id, &proxy)
-            .with_url(format!("linxiq://company/{}", name.replace('%', "%25").replace(' ', "%20").replace('#', "%23").replace('?', "%3F")))
+            .with_url(format!("linxiq://page/{}", name.replace('%', "%25").replace(' ', "%20").replace('#', "%23").replace('?', "%3F")))
             .build(&window).map_err(|e| { e.to_string() })?;
         window.set_visible(true);
         window.set_focus();
-        self.pages.insert(id.into(), page(Kind::Company, Shown::Company(view, window), line, Default::default(), Files::default()));
+        self.pages.insert(id.into(), page(Kind::Window, Shown::Window(view, window), line, Default::default(), Files::default()));
         Ok(())
     }
 
-    /// What a page says. Company: { ready } once, then whatever it sends; a card: { up } | { h } (its height) | { button, index } |
-    /// { text } | { close } | { drag }; the others as their files say. All but the company's carry their window's key.
+    /// What a page says. Window: { ready } once, then whatever it sends; a card: { up } | { h } (its height) | { button, index } |
+    /// { text } | { close } | { drag }; the others as their files say. All but ordinary windows carry their window's key.
     fn heard(&mut self, target: &Target, id: &str, message: &Value) {
         let deaf = self.deaf;
         // The press an answer came from may not have been seen yet.
         if message["value"].is_string() || message["pressed"] == true { let held = system::pressed(); self.hover(held); }
         let Some(page) = self.pages.get_mut(id) else { return };
-        if page.kind != Kind::Company && message["key"].as_str() != Some(page.key.as_str()) { return }
-        if message[if page.kind == Kind::Company { "ready" } else { "up" }] == true {
+        if page.kind != Kind::Window && message["key"].as_str() != Some(page.key.as_str()) { return }
+        if message[if page.kind == Kind::Window { "ready" } else { "up" }] == true {
             page.up = true;
             if page.kind == Kind::Free { return self.begin(id) }
             if page.kind == Kind::Sheet { for member in self.members(id) { self.put(&member) } return }
             let view = page.shown.view();
-            if page.kind != Kind::Company { call(view, "show", &App::told(page)) }
+            if page.kind != Kind::Window { call(view, "show", &App::told(page)) }
             for said in page.waiting.drain(..) { call(view, heard_by(page.kind), &said) }
             if matches!(page.kind, Kind::Card | Kind::Discussion) && deaf { call(view, "deaf", &json!(true)) }
-            if page.kind == Kind::Company { emit(self.up(id)) }
+            if page.kind == Kind::Window { emit(self.up(id)) }
             return;
         }
         match page.kind {
-            Kind::Company => emit(json!({ "from": true, "id": id, "message": message })),
+            Kind::Window => emit(json!({ "from": true, "id": id, "message": message })),
             Kind::Sheet => if let Some(group) = message["drawn"].as_str() {
                 if let Some(layer) = page.shown.layer() { if self.hidden { layer.hide(true) } if !page.away { layer.show() } }
                 if self.pages.get(group).is_some_and(|p| p.shown.sheet() == Some(id)) {
@@ -762,7 +761,7 @@ impl App {
     fn up(&self, id: &str) -> Value {
         let Some(page) = self.pages.get(id) else { return json!(null) };
         match &page.shown {
-            Shown::Company(_, window) => json!({ "ready": true, "id": id, "window": system::company_number(window), "rect": wire::written(&system::company_rect(window)) }),
+            Shown::Window(_, window) => json!({ "ready": true, "id": id, "window": system::window_number(window), "rect": wire::written(&system::window_rect(window)) }),
             Shown::Layer(layer) => json!({ "ready": true, "id": id, "window": layer.number(), "rect": wire::written(&layer.rect()) }),
             Shown::In(sheet) => json!({ "ready": true, "id": id, "window": self.pages.get(sheet).and_then(|s| s.shown.layer()).map(|l| l.number()), "rect": wire::written(&page.area) }),
         }
@@ -875,14 +874,13 @@ impl App {
     }
 
     fn close(&mut self, target: &Target, id: &str, by: &str) {
-        if self.pages.get(id).is_some_and(|p| p.kind == Kind::Company) { self.remember() }
+        if self.pages.get(id).is_some_and(|p| p.kind == Kind::Window) { self.remember() }
         // A sheet that goes takes its groups with it; it is linxiq-pages' own, and goes unsaid.
         if self.pages.get(id).is_some_and(|p| p.kind == Kind::Sheet) { for member in self.members(id) { self.close(target, &member, by) } }
         let Some(page) = self.pages.remove(id) else { return };
         let (kind, sheet) = (page.kind, page.shown.sheet().map(str::to_string));
         self.gone(page);
         if let Some(sheet) = sheet { self.leave(target, id, &sheet) }
-        if kind == Kind::Company && !self.pages.values().any(|p| p.kind == Kind::Company) { system::in_dock(target, false) }
         if kind != Kind::Sheet { emit(json!({ "closed": true, "id": id, "by": by })) }
     }
     fn clear(&mut self) { while let Some(id) = self.pages.keys().next().cloned() { if let Some(page) = self.pages.remove(&id) { self.gone(page) } } }
@@ -904,7 +902,7 @@ impl App {
         let drawings = self.pages.values().any(|p| p.free.as_ref().is_some_and(|f| f.drawn) || p.kind == Kind::Ink && !p.away && matches!(p.shown, Shown::In(_)));
         // Something of an Agent's runs, or is about to.
         let runs = self.pages.values().any(|p| p.sent);
-        let shown = self.pages.values().any(|p| p.kind != Kind::Company);
+        let shown = self.pages.values().any(|p| p.kind != Kind::Window);
         system::listen(target, anchored);
         if !shown { self.held = false; return next }
 
@@ -1139,8 +1137,8 @@ impl App {
         let mut places = self.places();
         let before = places.clone();
         for (id, page) in &self.pages {
-            if let Shown::Company(_, window) = &page.shown {
-                if !window.is_minimized() && !window.is_maximized() && window.fullscreen().is_none() { places[id] = json!({ "at": wire::written(&system::company_rect(window)) }) }
+            if let Shown::Window(_, window) = &page.shown {
+                if !window.is_minimized() && !window.is_maximized() && window.fullscreen().is_none() { places[id] = json!({ "at": wire::written(&system::window_rect(window)) }) }
             }
         }
         if places != before { self.store(&places) }
@@ -1188,7 +1186,7 @@ fn pair(value: &Value) -> Option<(f64, f64)> { let list = value.as_array().filte
 /// A point of the screens.
 fn pair_of(value: &Value) -> Option<(f64, f64)> { let list = value.as_array().filter(|l| l.len() == 2)?; Some((list[0].as_f64()?, list[1].as_f64()?)).filter(|at| at.0.is_finite() && at.1.is_finite()) }
 /// linxiq:// as wry serves it (on Windows http://linxiq.<host>).
-fn own(url: &str) -> bool { url.starts_with("linxiq://company/") || url.starts_with("http://linxiq.company/") || url == "about:blank" }
+fn own(url: &str) -> bool { url.starts_with("linxiq://page/") || url.starts_with("http://linxiq.page/") || url == "about:blank" }
 fn outside(id: &str, url: &str) { if url.starts_with("https://") || url.starts_with("http://") { emit(json!({ "link": true, "id": id, "url": url })) } }
 
 /// One of the window's own files, whole or the part asked for (a film is read in parts).

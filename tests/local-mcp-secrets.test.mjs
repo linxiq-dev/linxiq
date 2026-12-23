@@ -156,7 +156,7 @@ test('link_secrets propose 只向明确指定的本账号宿主提交来源指�
   const request = serve(t, controller)
   const tool = args => request('tools/call', { name: 'link_secrets', arguments: { action: 'propose', items: [proposal], ...args } })
   assert.equal((await tool({})).result.isError, true)
-  assert.equal((await tool({ device: 'TOWER-PC', company: 'fixture' })).result.isError, true)
+  assert.equal((await tool({ device: 'MISSING-PC' })).result.isError, true)
   const { result } = await tool({ device: 'TOWER-PC' })
   assert.deepEqual(JSON.parse(result.content[0].text), { outcome: 'pending', count: 1 })
   assert.deepEqual(calls, [['home-id', { action: 'propose', items: [proposal] }]])

@@ -1,7 +1,7 @@
-// Where a passkey was used is told by its browser; which address that should be, by the Server (company/web-origin.js).
+// Where a passkey was used is told by its browser; which address that should be, by the Server (web-origin.js).
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createWebOrigin } from '../products/linxiq-computer/company/web-origin.js'
+import { createWebOrigin } from '../products/linxiq-computer/web-origin.js'
 
 test('a computer signed in at the Server\'s number takes passkeys of the console at its name', async () => {
   let own = { server: 'https://192.0.2.7:20443', account: 'olive@example.test' }, at = 0, says = 'https://linxiq.example:20443', asked = 0

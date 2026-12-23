@@ -62,7 +62,6 @@ import {
   serverStorageDirectory,
   decideTransport,
   installWebSocketFallback,
-  TunnelWebSocket,
   enableDpop, withDpop,
 } from 'linxiq-remote'
 import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
@@ -92,11 +91,8 @@ import { createAssistGuests } from './assist-guests.js'
 import { createAssistTalks } from './assist-talks.js'
 import { alike, colorsAt, libraryFile, pixels } from './canvas/around.js'
 import { compactPicture, laidOver } from './images.js'
-import { createPages } from './company/pages.js'
-import { webRequest } from '../../core/sdk/company-backup/files.js'
-import { createCompanies } from './company/index.js'
-import { folderOperation } from './company/folders.js'
-import { reveal } from './view-files.js'
+import { createPages } from './pages.js'
+import { folderOperation, personalWorkspace } from './folders.js'
 import { directOwnerOperation, readPeerKind } from './peer-kind.js'
 import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
@@ -110,8 +106,7 @@ import { fetchFile, sendFile } from './file-copy.js'
 import { OwnerControl, controlPath } from './control.js'
 import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
-import { chooseCompanyStorage, pickCompanyFolder, pickVaultImportFile } from './company/storage-picker.js'
-import { openTaskDisk, taskDiskRequest, serveTaskDisk } from './company/run-disk.js'
+import { pickAgentFolder, pickVaultImportFile } from './storage-picker.js'
 import { createAsThePerson } from './as-the-person.js'
 import { authLost, healing, onHold } from './agent-auth.js'
 import { executeCommand, FILE_PIECE_BYTES, localFileOperation } from './computer/operations.js'
@@ -145,19 +140,7 @@ import { sharedStorage } from './storage/index.js'
 import { runStorageCli } from './storage/cli.js'
 import { createStoragePage } from './storage-window.js'
 import { createServices } from './services.js'
-import { createResidentApprovals } from './resident-service.js'
-import { createCompanyDiskDevice, companyDiskIntentText } from './company/plugin-disk.js'
-import { openApprovedCompanyFile } from './file-copy.js'
-import { createControllerCompanyDisk } from './company/controller-disk.js'
-import { controllerServiceCall } from './company/service-call.js'
-import { createPluginMigrationTransfer } from './company/plugin-migration.js'
-import { createCompanyRunChannel } from './company-run-channel.js'
-import { COMPANY_PLUGIN_VERSION } from './plugins/company-version.js'
-import { createWechatWake } from './wechat-wake.js'
-import { createCompanyWechat, forwardCompanyWechat } from './company-wechat.js'
-import { companyWorkspace } from './company-workspace.js'
-import { createAcpRunExecutor } from './company-run-acp.js'
-import { RUN_START as COMPANY_RUN_START, RUN_STOP as COMPANY_RUN_STOP } from './company-resident-runs.js'
+import { createWechatWake, WECHAT_WAKE_CAPABILITY, WECHAT_WAKE_RPC } from './wechat-wake.js'
 import { createActivityUpload, createCallCounter } from './activity-upload.js'
 import { abilityOf, createAgentScopes } from './agent-scopes.js'
 import { createDevicePolicy } from './device-policy.js'
@@ -188,7 +171,6 @@ import { useVaultHooks, VaultDevices } from './vault-devices.js'
 import { GUARD_SOCKET, GuardSecrets, GuardVault } from './vault-guard-client.js'
 import { asAdministrator, guardInstalled, installScript, removeScript } from './vault-guard-install.js'
 import { exportKeePass, readKeePass } from './vault-export.js'
-import { COMPANY_USAGE, runCompanyCli } from './company/backup.js'
 import { checkVaultReference, onSites } from '../linxiq-browser/src/flow.js'
 import { deviceCode } from './vault-crypto.js'
 import { describeStep } from '../linxiq-browser/src/flow.js'
@@ -232,11 +214,6 @@ import { createAgentRuntime } from './agent-runtime/client.js'
 import { createAllowedAgents } from './agent-runtime/allowed.js'
 import { askElsewhere, computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
 import { AGENT_RUNTIME_COMMANDS, AGENT_RUNTIME_USAGE, runAgentRuntimeCli } from './agent-runtime/cli.js'
-import { createAgentCompanies } from './company/agent.js'
-import { diskCommand } from './agent-cli/disk.js'
-import { callCompany, ONLINE_USAGE, runOnlineCli } from './company-tool.js'
-import { askPipe, pipePath } from './agent-runtime/pipe.js'
-import { deskClient, installDesk, isMissing, openDesk, uninstallDesk } from './online.js'
 import driverPackage from './computer/driver-deps/package.json' with { type: 'json' }
 import driverLock from './computer/driver-deps/package-lock.json' with { type: 'json' }
 
@@ -263,14 +240,14 @@ function linkConnectionSource(agent) {
 const agentName = (() => {
   const i = process.argv.indexOf('--as'), named = i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined
   const waiting = process.argv[2] === 'plugin' && process.argv[3] === 'wait'
-  if (named || (!waiting && !['online', 'company'].includes(process.argv[2]))) return named
+  if (named || !waiting) return named
   // Only infer the identity when exactly one Agent is configured here.
   let all = []
   try { all = readdirSync(join(baseHome, 'agents')).filter(name => AGENT_NAME.test(name) && existsSync(join(baseHome, 'agents', name, 'settings.json'))) } catch { /* none yet */ }
   return all.length === 1 ? all[0] : undefined
 })()
 if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--as takes a short lowercase name, such as claude or codex'); process.exit(2) }
-const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'files', 'screen', 'status', 'view', 'update', 'feedback', 'agent', 'plugin', 'online', 'company']
+const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'files', 'screen', 'status', 'view', 'update', 'feedback', 'agent', 'plugin']
 if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.filter(name => name !== 'mcp-hub').join(', ')}`); process.exit(2) }
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
 // Where only plain HTTPS gets out (a cloud sandbox: no WebSocket upgrade, no UDP), linxiq's sockets to its Remote go
@@ -686,7 +663,7 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     product: 'linxiq',
     appVersion: VERSION,
     desktopAssistance: 1,
-    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.company.v1', 'link.terminal.v1', ...(extras.agents ? [RUNS_AGENTS] : [])],
+    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', WECHAT_WAKE_CAPABILITY, 'link.terminal.v1', ...(extras.agents ? [RUNS_AGENTS] : [])],
     machineId: settings.machineId,
     platform: platform(),
     // Whether it has a screen to be seen and operated: no Linux computer has one for linxiq (dsh-screen runs on Windows and macOS).
@@ -742,8 +719,7 @@ async function start() {
   mkdirSync(home, { recursive: true, mode: 0o700 })
   if (!managedDeviceDrivers().desktop) console.warn('The desktop driver is not installed; run linxiq drivers. Until then the computer connector reports that it is unavailable.')
   const logger = new SafeLogger({ debug: () => {}, info: line => console.log(line), warn: line => console.warn(line), error: line => console.error(line) }, process.env.LINXIQ_LOG_LEVEL || 'info', 'dsh-remote')
-  // The company's window and the canvas Agents draw on (company/pages.js, canvas.js): link_canvas. The web
-  // control's data and the window's place are the person's own files (a service install's home is SYSTEM's).
+  // The canvas and local desktop web windows (pages.js, canvas.js): link_canvas and remote terminal.
   const pages = createPages({ log: line => console.log(line), openUrl: url => openInBrowser(url),
     data: () => { const local = desktopSession()?.localAppData; return local ? join(local, 'linxiq', 'pages') : join(home, 'pages') } })
   const canvasFolder = join(home, 'canvas')
@@ -1274,12 +1250,12 @@ async function start() {
   useVaultHooks({ devices: vaultDevices, vault: () => vault(), account: () => settings.account })
   const secretsAt = source => guarded() ? new GuardSecrets(() => source) : new VaultSecrets({ vault: () => source, device: () => settings.name })
   async function ownVaultAgent(peer, scope) {
-    if (peerGrant(peer) || agentScopes.limited(peer.deviceId) || agentScopes.companyOnly(peer.deviceId)) return false
+    if (peerGrant(peer) || agentScopes.limited(peer.deviceId)) return false
     const identity = await peerKind(peer.deviceId, peer.signal).catch(() => null)
     if (identity?.agent !== true || !identity.user || identity.enrollTokenId) return false
     const verified = await agentScopes.freshAllows(peer.deviceId, null)
     scope.check()
-    return verified && !peer.signal?.aborted && !agentScopes.limited(peer.deviceId) && !agentScopes.companyOnly(peer.deviceId)
+    return verified && !peer.signal?.aborted && !agentScopes.limited(peer.deviceId)
   }
   const readVaultSources = request => {
     if (SERVICE && !desktopSession()) throw new RpcError('NO_PERSON', '请先登录这台 Windows 电脑。')
@@ -1429,7 +1405,7 @@ async function start() {
   const install = SERVICE ? file => writeFileSync(join(home, 'service', 'install-request.json'), JSON.stringify({ file, at: Date.now() })) : undefined
   const updater = createUpdater({ home, version: VERSION, filesAllowed: () => settings.connectors?.computer?.files === true, ...(install ? { run: install } : {}) })
   // The Agents' links of this person's `linxiq mcp` processes, one per Agent (agent-links.js); not as the service.
-  const agentLinks = SERVICE ? null : createAgentLinks({ baseHome, readSettings: file => readSettings(file), serverRequest, serviceCall: controllerServiceCall,
+  const agentLinks = SERVICE ? null : createAgentLinks({ baseHome, readSettings: file => readSettings(file), serverRequest,
     createLink: async ({ home: agentHome, server, name, agent }) => {
       await reachServer(server)
       const link = new LinkController({ home: agentHome, server, name: name ?? hostname(), logger: quietLogger(), connectionSource: linkConnectionSource(agent) })
@@ -1873,10 +1849,10 @@ async function start() {
     const ownerHolds = screen?.holder === 'human' && screen.human?.viewer === 'owner:local'
     if (screen && !ownerHolds && (screen.agent.active || screen.agent.running || (screen.holder === 'human' && screen.human?.viewer !== 'owner:local')))
       throw new Error('这台电脑正在被远程控制，暂时不能修改权限')
-    const session = migrationSession()
+    const session = deviceSession()
     const path = '/api/v1/device/tool-permissions'
     const permissions = desktop ? await serviceSharing.change(path, 'PUT', patch, () => current === runtime)
-      : await residentRemote(path, patch, session.signal, session.current, 'PUT')
+      : await deviceRemote(path, patch, session.signal, session.current, 'PUT')
     if (current !== runtime) throw new Error('账号连接已更换，请重试')
     applyToolPermissions(current, permissions)
   }
@@ -1924,7 +1900,7 @@ async function start() {
     const permitted = await directOwnerOperation({ server, host, peer, ability, read: peerKind,
       current: () => runtime === connection && host === hostId && settings.server === server &&
         !settings.pendingLogout && !connection.hostStatus().accountRequired &&
-        !agentScopes.companyOnly(peer.deviceId) && agentScopes.allows(peer.deviceId, ability) })
+        agentScopes.allows(peer.deviceId, ability) })
     if (!permitted) return false
     ownerAllows(peer)
     control.audit({ at: new Date().toISOString(), event: 'owner-operation', peer: peer.deviceId,
@@ -1954,77 +1930,50 @@ async function start() {
     record: ({ event, by, peer, who, host, label, amount }) => control.audit({ at: new Date().toISOString(), event: `held-payment-${event}`, peer, peerName: who, target: [host, label, amount].filter(Boolean).join(' · ').slice(0, 200), action: by }) })
   // On Windows services even the plugin store and callbacks live on the person's side of session-link.
   let plugins
-  const localPlugins = SERVICE ? null : userPluginSession({ home, onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}),
-    onResidentWechat: (envelope, permitted) => forwardCompanyWechat(envelope, permitted, part => companyWechat.event(part, permitted)),
-  })
+  const localPlugins = SERVICE ? null : userPluginSession({ home, onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}) })
   sessions?.onPluginNotify(event => void plugins?.handleResourceNotification(event).catch(() => {}))
-  // The plugins that are linxiq's own programs (residents.js) run here, also in the service: not in the person's session,
-  // and from the start on, before the server is reached.
-  async function residentRemote(path, input, signal, authorized, method = 'POST', { raw = false } = {}) {
+  // Authenticated device API helper for personal device policy, tool permissions and WeChat wake.
+  async function deviceRemote(path, input, signal, authorized, method = 'POST') {
     const host = runtime, server = settings.server, account = settings.account
     const current = () => host === runtime && settings.server === server && settings.account === account && authorized() && !signal.aborted
-    if (!host || !server || !current()) throw new Error('公司服务会话已结束')
+    if (!host || !server || !current()) throw new Error('设备会话已结束')
     const token = await host.hostAccessToken()
-    if (!current()) throw new Error('公司服务会话已结束')
-    const binary = input instanceof Uint8Array, bounded = raw || binary ? 22_000 : 4500
-    const response = await fetch(new URL(path, server), { method, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(bounded)]),
-      headers: { authorization: `Bearer ${token}`, 'content-type': binary ? 'application/octet-stream' : 'application/json' },
-      ...(input !== undefined && { body: binary ? input : JSON.stringify(input) }) })
-    if (raw && response.ok) {
-      const length = Number(response.headers.get('content-length'))
-      if (!Number.isSafeInteger(length) || length <= 0 || length > 1024 * 1024) { await response.body?.cancel(); throw new Error('迁移分片长度不对') }
-      const chunks = [], reader = response.body.getReader()
-      let size = 0
-      try {
-        for (;;) { const { value, done } = await reader.read(); if (done) break; if ((size += value.length) > length) throw new Error('迁移分片过大'); chunks.push(value) }
-      } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
-      if (!current() || size !== length) throw new Error('公司迁移会话已结束或分片不完整')
-      return Buffer.concat(chunks, size)
-    }
+    if (!current()) throw new Error('设备会话已结束')
+    const response = await fetch(new URL(path, server), { method, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(4500)]),
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      ...(input !== undefined && { body: JSON.stringify(input) }) })
     const result = await response.json().catch(() => ({}))
-    if (!current()) throw new Error('公司服务会话已结束')
-    if (!response.ok) throw Object.assign(new Error('无法核对公司操作'), { code: result?.error?.code })
+    if (!current()) throw new Error('设备会话已结束')
+    if (!response.ok) throw Object.assign(new Error('无法核对设备操作'), { code: result?.error?.code })
     return result
   }
-  const migrationSession = (signal = new AbortController().signal) => {
+  const deviceSession = (signal = new AbortController().signal) => {
     const host = runtime, server = settings.server, account = settings.account
     return { signal, scope: createHash('sha256').update(JSON.stringify([server, account, hostId])).digest('hex'),
       current: () => !!host && host === runtime && !!server && server === settings.server && account === settings.account && !settings.pendingLogout &&
         !!host.hostStatus().online && !stopping && !control.paused && !signal.aborted }
   }
-  const pluginMigration = createPluginMigrationTransfer({ crypto: remoteCrypto,
-    folder: session => join(home, 'company-plugin-transfer', session.scope),
-    identity: () => runtime.currentIdentity(),
-    call: (method, path, body, session, options) => residentRemote(path, body, session.signal, session.current, method, options),
-    source: id => companies.here.home(id),
-    keys: { list: id => companies.pluginKeys.list(id), keep: (id, key) => companies.pluginKeys.keep(id, key) },
-    log: message => console.warn(`company migration: ${message}`),
-  })
-  setInterval(() => void pluginMigration.tick(migrationSession()), 10_000).unref()
-  // Reuse the computer's existing ACP runtime. Its keeper owns the Agent programs, directory/access modes,
-  // waits and stopping; the company channel only adds explicit owner grants and this task's lease/watchdog.
-  let runChannelState, openingRunChannel
-  const companyFolders = companyWorkspace(() => SERVICE ? desktopSession()?.localAppData : homedir(),
-    () => settings.companyWorkspaces?.[migrationSession().scope])
+  // Personal workspace root for local ACP Agents (executionPrograms, WeChat wake and native Agent page).
+  const agentFolders = personalWorkspace(() => SERVICE ? desktopSession()?.localAppData : homedir(),
+    () => settings.agentWorkspaces?.[deviceSession().scope] ?? settings.companyWorkspaces?.[deviceSession().scope])
   const deviceAgentPolicy = async (message = {}) => {
-    const session = migrationSession()
+    const session = deviceSession()
     if (!session.current()) throw new Error('请先登录灵栖并保持设备在线。')
     const endpoint = '/api/v1/services/agent-policy'
-    const current = await residentRemote(endpoint, undefined, session.signal, session.current, 'GET')
+    const current = await deviceRemote(endpoint, undefined, session.signal, session.current, 'GET')
     if (!message.policy) return current
     if (message.revision !== undefined && message.revision !== current.revision) throw new Error('设备设置已变化，请刷新。')
-    return residentRemote(endpoint, { revision: current.revision, policy: message.policy }, session.signal, session.current)
+    return deviceRemote(endpoint, { revision: current.revision, policy: message.policy }, session.signal, session.current)
   }
   control.agentPolicy = deviceAgentPolicy
-  const companyAgent = (request, signal) => control.runAgent(request, signal, agentRuntime?.company)
-  // Use the same capability discovery for the native page, company relay and web grants.
+  const inspectAgents = (request, signal) => control.runAgent(request, signal, agentRuntime?.handle)
   // Reading the default root does not create it or start a turn.
   const listPrograms = async () => {
-    const session = migrationSession()
+    const session = deviceSession()
     const status = runtime?.hostStatus()
     if (!agentRuntime || !(settings.account ?? status?.account) || status?.guest || status?.accountRequired || !session.current()) return undefined
-    const { agents, diagnostics, limit } = await companyAgent({ action: 'agents' }, AbortSignal.timeout(5000))
-    const root = await companyFolders.root().catch(() => undefined)
+    const { agents, diagnostics, limit } = await inspectAgents({ action: 'agents' }, AbortSignal.timeout(5000))
+    const root = await agentFolders.root().catch(() => undefined)
     if (!session.current() || runtime.hostStatus().account !== status?.account) return undefined
     return { agents, ...(Array.isArray(diagnostics) && diagnostics.length ? { diagnostics } : {}), root, limit }
   }
@@ -2039,64 +1988,23 @@ async function start() {
       connected: connected.has(a.id) || a.source === 'plugin' || a.id === 'muse', ...(root && { root }),
     }))
   }
-  async function companyRuns() {
-    const session = migrationSession()
-    if (!session.current()) return undefined
-    if (runChannelState?.scope === session.scope && runChannelState.current()) return runChannelState.channel
-    if (openingRunChannel) return openingRunChannel
-    openingRunChannel = (async () => {
-      const old = runChannelState; runChannelState = undefined
-      if (old) { old.stop.abort(); await old.channel.close() }
-      if (!session.current()) return undefined
-      if (!agentRuntime && !residents.running('company')) return undefined
-      const stop = new AbortController(), principal = await residentRemote('/api/v1/services/principal', undefined, stop.signal, session.current, 'GET')
-      if (!session.current()) return undefined
-      const folder = join(home, 'company-runs', session.scope)
-      await privateFolder(folder, { service: SERVICE })
-      if (!session.current()) return undefined
-      const host = runtime
-      const current = () => !stop.signal.aborted && session.current() && host === runtime
-      const executor = agentRuntime ? createAcpRunExecutor({ deviceId: principal.deviceId,
-        runtime: companyAgent, prepareWorkspace: companyFolders.prepare, openDisk: openTaskDisk }) : undefined
-      const channel = createCompanyRunChannel({ crypto: remoteCrypto, executor,
-        listPrograms: executionPrograms, file: join(folder, 'fences.sqlite'),
-        target: { deviceId: principal.deviceId, ownerUserId: principal.userId }, current, lifetime: stop.signal,
-        identity: () => ({ ...host.currentIdentity(), deviceId: principal.deviceId }),
-        call: (path, input, signal) => residentRemote(path, input, signal, current),
-        residentReady: (companyId, serviceId) => services?.residentActive({ slot: companyId, id: serviceId, scope: residents.scope() }) === true,
-        residentCall: (method, params, signal) => residents.ask('company', method.slice('linxiq/'.length), params, { signal, timeoutMs: 4800 }),
-      })
-      runChannelState = { channel, scope: session.scope, stop, current }
-      return channel
-    })().finally(() => { openingRunChannel = undefined })
-    return openingRunChannel
+  let reportingAgentDirectory = null
+  const reportAgentDirectory = () => {
+    if (reportingAgentDirectory) return reportingAgentDirectory
+    const session = deviceSession()
+    const status = runtime?.hostStatus()
+    if (!agentRuntime || !session.current() || !(settings.account ?? status?.account) || status?.guest || status?.accountRequired) return Promise.resolve()
+    reportingAgentDirectory = (async () => {
+      try {
+        const programs = await executionPrograms()
+        if (!session.current()) return
+        await deviceRemote('/api/v1/services/agent-directory', { programs }, session.signal, session.current, 'POST')
+      } catch { /* older servers or transient offline */ }
+    })().finally(() => { reportingAgentDirectory = null })
+    return reportingAgentDirectory
   }
-  setInterval(() => {
-    const stale = runChannelState
-    if (stale && !stale.current()) { runChannelState = undefined; stale.stop.abort(); void stale.channel.close().catch(() => {}) }
-    void (agentRuntime || residents.running('company') ? companyRuns() : Promise.resolve(undefined))
-      .then(channel => channel?.poll(residents.running('company'))).catch(() => {})
-  }, 650).unref()
-  async function sendCompanyRun(method, order, context) {
-    if (context.pluginId !== 'company' || context.accountScope !== residents.scope() || context.signal.aborted ||
-        !services?.residentActive({ slot: order?.companyId, id: order?.serviceId, scope: context.accountScope })) throw new Error('公司服务没有派活权限')
-    const channel = await companyRuns()
-    if (!channel || context.signal.aborted) throw new Error('公司派活通道还未就绪')
-    return channel.command(method, order, context.signal)
-  }
-  const companyWechat = createCompanyWechat({
-    session: migrationSession, crypto: remoteCrypto, remote: residentRemote, controller: desktopController,
-    identity: () => ({ ...runtime.currentIdentity(), deviceId: hostId }),
-    source: packet => plugins.residentWechat(packet),
-    sourceLive: scope => plugins.residentWechatScope(scope),
-    siteLive: p => !!runtime?.hostStatus().online && !control.paused && !stopping &&
-      services?.residentActive({ slot: p.companyId, id: p.serviceId, scope: residents.scope() }),
-    deliver: (envelope, signal) => residents.ask('company', 'companyWechatEvent', envelope, { signal, timeoutMs: 5000 }),
-    sendReply: (companyId, message, signal) => companies.pluginReply(companyId, message, signal),
-  })
-  sessions?.onCompanyWechat(companyWechat.event)
   const wechatWake = createWechatWake({
-    session: migrationSession, crypto: remoteCrypto, remote: residentRemote, controller: desktopController,
+    session: deviceSession, crypto: remoteCrypto, remote: deviceRemote, controller: desktopController,
     identity: () => ({ ...runtime.currentIdentity(), deviceId: hostId }),
     programs: executionPrograms, policy: async () => (await deviceAgentPolicy()).policy,
     runtime: (request, signal, ceiling) => control.runAgent(request, signal,
@@ -2106,147 +2014,6 @@ async function start() {
         '由 ' + rule.wake.agentName + ' 拟稿，仅发送这一次。' + (rule.chatId.endsWith('@chatroom') ? '群内所有人都能看到。' : '')],content }),
     audit: result => control.audit({at:new Date().toISOString(),event:'wechat-wake-'+result}),
   })
-  // Native selections may outlast one HTTP round trip. Only the same signed-in
-  // desktop, company and operation can collect this result, once, before expiry.
-  let storagePicker
-  const residentApprovals = createResidentApprovals({
-    activeOffice: (companyId, serviceId, scope) => !!scope && scope === residents.scope() && !!runtime?.hostStatus().online &&
-      !control.paused && !stopping && services?.residentActive({ slot: companyId, id: serviceId, scope }) === true,
-    dispatch: (id, scope, params, signal) => residents.serviceRequest(id, scope, params, { signal }),
-    remote: residentRemote,
-    async storage(packet, { current }) {
-      const start = desktopSession()?.session
-      const session = migrationSession()
-      const allowed = () => {
-        if (!session.current() || stopping || control.paused || desktopSession()?.session !== start) return false
-        const screen = connectors.screens?.status('local', 'desktop')
-        return !!screen && (screen.holder === 'human' && screen.human?.viewer === 'owner:local' ||
-          !screen.agent.active && !screen.agent.running && screen.holder !== 'human')
-      }
-      if (!current() || !allowed()) throw new Error('请在本机接管后操作')
-      if (packet.attempt && ['r2','local'].includes(packet.kind)) {
-        const key = JSON.stringify([session.scope,start,packet.companyId,packet.serviceId,packet.kind,packet.attempt,packet.quotaGiB,packet.visibility])
-        if (storagePicker) {
-          if (storagePicker.key !== key) return { failure:'busy' }
-          if (!storagePicker.result) return { pending:true }
-          const item=storagePicker
-          storagePicker=undefined
-          clearInterval(item.watch)
-          return item.failed || !allowed() ? {failure:'cancel'} : item.result
-        }
-        if (packet.collect) return {failure:'expired'}
-        const item = storagePicker = {key}
-        const expires=Date.now()+300_000
-        item.watch=setInterval(()=>{
-          if (!allowed()) item.failed=true
-          if (storagePicker!==item || Date.now()>=expires) {
-            clearInterval(item.watch)
-            if(storagePicker===item) storagePicker=undefined
-          }
-        },300).unref()
-        void asTheirs('companyStorage',packet,chooseCompanyStorage)
-          .then(value=>{ if(storagePicker===item) item.result=value??{failure:'cancel'} },
-            ()=>{ if(storagePicker===item) item.result={failure:'cancel'} })
-        return {pending:true}
-      }
-      let blocked = false
-      const watch = setInterval(() => { if (!allowed()) blocked = true }, 300).unref()
-      try {
-        const result = await asTheirs('companyStorage', packet, chooseCompanyStorage)
-        if (!current() || blocked || !allowed()) throw new Error('设备控制或会话已改变')
-        return result
-      } finally { clearInterval(watch) }
-    },
-    async disk(packet, { signal, current }) {
-      const { actor, serviceId, companyId, phase, intent, runId, taskId, requestId, operation, params, origin, tickets, size, upload, path, sha256 } = packet
-      const device = await residentRemote('/api/v1/services/resident-device', { service: serviceId, company: companyId, user: actor.user, device: actor.device,
-        identity: actor.identity }, signal, current)
-      const proof = params.intentProof, time = Date.now()
-      if (device.target !== actor.device || !Number.isSafeInteger(proof?.expires) || proof.expires <= time || proof.expires > time + 120_000 ||
-          typeof proof.signature !== 'string' || !remoteCrypto.verifyIdentity(device.key, companyDiskIntentText(packet), proof.signature)) throw new Error('未经员工设备签署的公司盘操作')
-      if (phase === 'authorize') return { authorized: true }
-      if (!Array.isArray(tickets) || tickets.length < 1 || tickets.length > 4) throw new Error('公司盘短票范围无效')
-      const expires = Math.min(...tickets.map(ticket => {
-        const url = new URL(ticket.url)
-        if (url.origin !== origin || url.username || url.password || url.hash || !['GET', 'PUT'].includes(ticket.method) || !Number.isSafeInteger(ticket.expiresAt))
-          throw new Error('公司盘短票来源不符')
-        return ticket.expiresAt
-      }))
-      const sender = device.sender, publicKey = runtime.currentIdentity().publicKey
-      if (!current() || !sender || publicKey !== device.senderKey || expires <= time || expires > time + 120_000) throw new Error('无法核验公司盘发布宿主')
-      const id = `disk:${intent}:${requestId}`
-      const sealed = remoteCrypto.sealLetter({ company: companyId, id, expires }, device.key, { from: sender, privateKey: runtime.currentIdentity().privateKey },
-        { companyId, serviceId, actor, runId, taskId, requestId, intent, operation, params, origin, size, upload, path, sha256, tickets })
-      return { authorized: true, delivery: { id, sender, target: device.target, expires, sealed } }
-    },
-    wechat: companyWechat.command,
-    async migrate(params, { user, signal, current }) {
-      const { op, companyId } = params, self = await residentRemote('/api/v1/services/principal', undefined, signal, current, 'GET')
-      if (self.userId !== user) throw new Error('只有公司负责人可迁移其旧公司')
-      if (op === 'list') {
-        const { items } = await residentRemote('/api/v1/company-plugin-migrations', undefined, signal, current, 'GET')
-        const local = new Map(companies.here.homes().map(({ id, home }) => [id, home.name]))
-        return { companies: items.filter(item => (item.target || item.source) && item.owner === user).map(item => ({ id: item.id,
-          name: local.get(item.id) || item.name || `${item.sourceName} · ${item.id.slice(-8)}`, sourceName: item.sourceName, remote: !item.source,
-          source: item.source === true, target: item.target === true, targetName: item.targetName ?? null,
-          stage: item.migration?.stage ?? null, installed: item.migration?.installed === true })) }
-      }
-      const path = `/api/v1/companies/${companyId}/plugin-migration`, read = () => residentRemote(path, undefined, signal, current, 'GET')
-      const send = data => residentRemote(path, data, signal, current)
-      const state = await read()
-      if (state.owner !== user) throw new Error('公司迁移所属账号不符')
-      if (op === 'status') {
-        const { migration, cancelled } = state
-        const local = state.source ? await companies.here.home(companyId).then(home => home.pluginFreezeStatus()).catch(() => null) : null
-        return { owner: state.owner, epoch: state.epoch, sourceName: state.sourceName, targetName: state.targetName ?? null,
-          sourceDevice: state.sourceDevice ?? null, source: state.source === true, target: state.target === true,
-          cancelled: cancelled ? { id: cancelled.id, epoch: cancelled.epoch, source: cancelled.source === true } : null,
-          migration: migration && { id: migration.id, stage: migration.stage, digest: migration.digest ?? null, seq: migration.seq ?? null,
-            size: migration.size ?? null, sealedUntil: migration.sealedUntil ?? null, serviceId: migration.serviceId ?? null,
-            endpoint: migration.endpoint ?? null, target: migration.target ?? null, installed: migration.installed === true },
-          local, expiresAt: migration?.sealedUntil ?? null }
-      }
-      if (op === 'prepare') return send({ op, epoch: state.epoch })
-      const migration = state.migration
-      if (!migration && op === 'cancel') {
-        const source = await companies.here.home(companyId), frozen = source.pluginFreezeStatus()
-        if (!current() || !state.cancelled?.source || state.cancelled.id !== params.migrationId || !frozen || frozen.id !== params.migrationId || frozen.epoch !== state.epoch) throw new Error('没有可恢复的旧公司迁移')
-        await source.releasePluginFreeze(frozen.id, frozen.epoch)
-        await send({ op: 'resumed', migrationId: frozen.id })
-        return { cancelled: true }
-      }
-      if (!migration || migration.id !== params.migrationId || !state.target) throw new Error('尚未邮件批准或迁移已经变化')
-      if (!state.source && op === 'cancel') return send({ op, migrationId: migration.id })
-      if (!state.source && op === 'freeze') {
-        if (migration.stage === 'approved') await send({ op: 'export', migrationId: migration.id })
-        if (migration.stage === 'approved' || migration.stage === 'exporting') return { id: migration.id, stage: 'exporting', receiving: true }
-        if (!current()) throw new Error('公司迁移会话已结束')
-        return pluginMigration.fetch(companyId, migration, migrationSession())
-      }
-      if (op === 'installed') {
-        const result = await send({ op, migrationId: migration.id })
-        if (!state.source) await pluginMigration.done(migration, migrationSession(signal))
-        return result
-      }
-      if (op === 'commit') return send({ op, migrationId: migration.id, digest: params.digest, seq: params.seq, serviceId: params.serviceId })
-      const source = await companies.here.home(companyId)
-      if (!current()) throw new Error('公司迁移会话已结束')
-      if (op === 'cancel') {
-        await send({ op, migrationId: migration.id })
-        const after = await read()
-        if (after.epoch !== migration.epoch || after.migration || after.cancelled?.id !== migration.id || !after.cancelled.source) throw new Error('无法确认是否可以恢复旧公司')
-        await source.releasePluginFreeze(migration.id, migration.epoch)
-        await send({ op: 'resumed', migrationId: migration.id })
-        return { cancelled: true }
-      }
-      if (op !== 'freeze') throw new Error('不支持的公司迁移操作')
-      const handoff = await source.freezeForPlugin({ migrationId: migration.id, epoch: migration.epoch })
-      if (!current()) throw new Error('公司迁移会话已结束')
-      const frozen = migration.stage === 'active' && migration.digest === handoff.digest && migration.seq === handoff.seq ? migration :
-        await send({ op: 'freeze', migrationId: migration.id, digest: handoff.digest, seq: handoff.seq })
-      return { ...frozen, file: handoff.file, key: handoff.key, name: source.name }
-    },
-  })
   const residents = createResidents({ home, service: SERVICE, log: line => console.log(line),
     identity: async () => {
       const status = runtime?.hostStatus(), account = settings.account ?? status?.account
@@ -2254,87 +2021,21 @@ async function start() {
       return [settings.server, account, hostId ?? (await identities(settings).loadOrCreate(settings.name)).deviceId]
     },
     onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}),
-    // What such a program may ask of linxiq (linxiq/<name> requests; docs/design/plugin-runner.md).
     methods: {
       sharedStorage: async () => ({ available: true }),
-      companyApproval: residentApprovals.approve,
-      companyStorage: residentApprovals.storage,
-      companyBackup: (params, context) => companies.pluginCopies(params, context, () =>
-        context.pluginId === 'company' && context.accountScope === residents.scope() && !!runtime?.hostStatus().online &&
-        !control.paused && !stopping && !context.signal.aborted &&
-        services?.residentActive({ slot: params?.companyId, id: params?.serviceId, scope: context.accountScope }) === true),
-      companyCandidates: async (params, context) => {
-        return residentApprovals.candidates(params, context)
-      },
-      async companyMemberTry({ companyId, serviceId, user, reach }, context) {
-        const current = () => !context.signal.aborted && context.pluginId === 'company' && context.accountScope === residents.scope() &&
-          !!runtime?.hostStatus().online && !control.paused && !stopping && services?.residentActive({ slot: companyId, id: serviceId, scope: context.accountScope })
-        if (!current() || !['online', 'computer'].includes(reach?.by)) return { ok: false, why: '公司执行入口或已批准的设备不可用' }
-        const result = await residentRemote('/api/v1/services/resident-candidates', { company: companyId, service: serviceId, user, reach }, context.signal, current)
-        if (current() && result.ok === true && reach.by === 'computer') {
-          const channel = await companyRuns()
-          const ready = await channel?.probe({ companyId, serviceId, reach }, context.signal).catch(() => false)
-          return current() && ready === true ? { ok: true } : { ok: false, why: '目标电脑未确认 Agent、工作目录或执行权限，请检查两端版本与授权' }
-        }
-        return current() && result.ok === true ? { ok: true } : { ok: false, why: '等待 Agent 上线或机主的派活授权就绪' }
-      },
-      companyRunStart: (order, context) => sendCompanyRun(COMPANY_RUN_START, order, context),
-      companyRunStop: (order, context) => sendCompanyRun(COMPANY_RUN_STOP, order, context),
-      companyDiskDelivery: residentApprovals.disk,
-      companyWechatConnect: residentApprovals.wechat,
-      async companyWechatReply(params, context) {
-        if (context.pluginId !== 'company') throw new Error('只有公司服务可使用微信回复')
-        const session = migrationSession(context.signal)
-        return companyWechat.command({ ...params, op: 'reply' }, { signal: context.signal,
-          current: () => session.current() && context.accountScope === residents.scope() })
-      },
-      companyMigration: residentApprovals.migration,
-      companyWriter: async ({ companyId, needKey }, context) => {
-        if (context.pluginId !== 'company' || !/^[0-9a-f-]{36}$/.test(companyId)) throw new Error('公司编号无效')
-        const current = () => context.accountScope === residents.scope() && !!runtime?.hostStatus().online && !control.paused && !stopping
-        const { migration, source, target } = await residentRemote(`/api/v1/companies/${companyId}/plugin-migration`, undefined, context.signal, current, 'GET')
-        if (!target) throw new Error('这台电脑不是批准的目标宿主')
-        if (needKey !== true) return migration && { ...migration, envelope: undefined }
-        if (migration?.stage !== 'active' || !current()) throw new Error('不能读取旧公司钥匙')
-        if (!source) {
-          const key = await pluginMigration.key(companyId, migration, migrationSession(context.signal))
-          try { if (!current()) throw new Error('公司写入会话已结束'); return { ...migration, envelope: undefined, key: key.toString('base64url') } }
-          finally { key.fill(0) }
-        }
-        const old = await companies.here.home(companyId)
-        const secret = await old.keyForFrozenPlugin({ migrationId: migration.id, epoch: migration.epoch, digest: migration.digest })
-        if (!current() || context.signal.aborted) throw new Error('公司写入会话已结束')
-        return { ...migration, key: secret }
-      },
-      about: async (_params, { pluginId }) => {
+      about: async () => {
         const connected = !!runtime?.hostStatus().online
-        const principal = pluginId === 'company' && connected ? await serviceSharing.change('/api/v1/services/principal', 'GET') : undefined
-        return { version: VERSION, platform: platform(), service: SERVICE, device: settings.name, deviceId: hostId, ...principal,
+        return { version: VERSION, platform: platform(), service: SERVICE, device: settings.name, deviceId: hostId,
           online: connected, paused: control.paused }
-      },
-      servicePublish: ({ key, name }, context) => {
-        if (!services || !runtime?.hostStatus().online || control.paused || context.pluginId !== 'company') throw new Error('只有已连接的公司常驻插件能注册公司服务')
-        return services.publishResident({ pluginId: context.pluginId, slot: key, name, scope: context.accountScope }, context.signal)
-      },
-      companySite: async ({ service, companies }, context) => {
-        if (!services || !runtime?.hostStatus().online || control.paused || stopping || context.pluginId !== 'company' ||
-            typeof service !== 'string' || !service || !Array.isArray(companies)) throw new Error('只有已连接的公司常驻插件能登记公司站点')
-        const current = () => context.accountScope === residents.scope() && !!runtime?.hostStatus().online && !control.paused && !stopping
-        if (!current()) throw new Error('公司站点会话已结束')
-        if (companies.length > 32) throw new Error('公司站点最多登记 32 家公司')
-        return residentRemote('/api/v1/services/site', { service, companies }, context.signal, current)
       },
     } })
   plugins = pluginBridge({
     // The person in this client's own windows changes their computer's plugins directly; Agents stay checked by the
     // normal plugin/Agent permissions.
     session: request => residents.session(request, theirs => asPerson('plugins', theirs, localPlugins)),
-    beforeCompanyWechatWrite: companyWechat.beforeWrite,
     onWake: wechatWake.pulse,
     residents: { has: residents.has, any: residents.any, enabled: () => !!runtime?.hostStatus().online && !control.paused && !stopping },
     peers: async () => pluginPeers({server:remoteServer(),hostId,token:await runtime.hostAccessToken()}),
-    // Where a plugin's events may begin work (company/events.js).
-    companies: { list: () => companies.events.list(), take: given => companies.events.take(given) },
     deviceId: () => hostId,
     onResourceNotification: async event => {
       const frame = eventFrame('plugin.resource', { connector: `plugin:${event.pluginId}`, method: event.method, ...(event.uri ? { uri: event.uri } : {}) })
@@ -2364,7 +2065,7 @@ async function start() {
       try { control.check({deviceId:id}); return agentScopes.allows(id,'plugins') } catch { return false }
     },
     freshAllows: id => agentScopes.freshVerdict(id,'plugins'),
-    onToolsChanged: () => { announceTools('plugins'); runChannelState?.channel?.refreshPrograms() },
+    onToolsChanged: () => { announceTools('plugins') },
     onSubscriptionsEnded: items => {
       for (const { peer, connectionId, connector, uri } of items) {
         const sender = peerSenders.get(connectionId)
@@ -2395,22 +2096,17 @@ async function start() {
       } catch (error) { record('refused'); throw error }
     },
   })
-  const pluginMutates = new Set(['install', 'installCatalog', 'enable', 'disable', 'uninstall', 'remove', 'rollback', 'configure', 'settingsSet'])
-  control.plugins = async request => {
-    const result = await plugins.owner(request)
-    if (pluginMutates.has(request?.action)) runChannelState?.channel?.refreshPrograms()
-    return result
-  }
+  control.plugins = request => plugins.owner(request)
   const selectAgentRoot = async () => {
-      const valid = () => {
-        const screen = connectors.screens?.status('local', 'desktop')
-        return !!runtime?.hostStatus().online && !stopping && !control.paused && !control.status().active &&
-          !screen?.agent?.active && !screen?.agent?.running && (!screen?.holder || screen.holder !== 'human' || screen.human?.viewer === 'owner:local')
-      }
-      if (!valid()) return null
-      const result = await asTheirs('companyFolder', { kind: 'workspace' }, pickCompanyFolder)
-      return valid() ? result : null
+    const valid = () => {
+      const screen = connectors.screens?.status('local', 'desktop')
+      return !!runtime?.hostStatus().online && !stopping && !control.paused && !control.status().active &&
+        !screen?.agent?.active && !screen?.agent?.running && (!screen?.holder || screen.holder !== 'human' || screen.human?.viewer === 'owner:local')
     }
+    if (!valid()) return null
+    const result = await asTheirs('agentFolder', {}, pickAgentFolder)
+    return valid() ? result : null
+  }
   const syncPluginAccess = createPluginAccessSync({ connection: () => runtime?.hostStatus().online && !stopping ? runtime : undefined,
     call: (method, path, body, host) => serviceSharing.change(path, method, body, () => runtime === host && !!host.hostStatus().online),
     chooseFolder: selectAgentRoot, listDestinations: wechatWake.directory,
@@ -2435,12 +2131,10 @@ async function start() {
   }
   setInterval(() => void syncPluginAccess(), 15_000).unref()
   setTimeout(() => { void syncPluginAccess(); void watchPluginAccess() }, 1200).unref()
+  setInterval(() => void reportAgentDirectory(), 10_000).unref()
+  setTimeout(() => void reportAgentDirectory(), 1500).unref()
   const pluginsPage = createPluginsPage({
-    invoke: async (action, params) => {
-      const result = await plugins.owner({ action, params })
-      if (pluginMutates.has(action)) runChannelState?.channel?.refreshPrograms()
-      return result
-    },
+    invoke: (action, params) => plugins.owner({ action, params }),
     scope: () => {
       const status = runtime?.hostStatus()
       if (!runtime || !settings.server || status?.accountRequired || !(settings.account ?? status?.account)) {
@@ -2449,10 +2143,10 @@ async function start() {
       return JSON.stringify([settings.server, settings.account ?? status.account, hostId])
     },
   })
-  control.pluginsChanged = () => { runChannelState?.channel?.refreshPrograms(); return plugins.pulse().catch(() => {}) }
+  control.pluginsChanged = () => plugins.pulse().catch(() => {})
   void agentRuntime?.resume()
   // The account's notices on this screen (notices.js): a new device signed in, a step waiting for the person.
-  const notices = createNotices({ onHosted: count => companies.hosted(count), server: () => runtime && settings.server && !runtime.hostStatus().accountRequired ? remoteServer() : undefined,
+  const notices = createNotices({ server: () => runtime && settings.server && !runtime.hostStatus().accountRequired ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   /** Agents admitted here once (agent.new), and Agents allowed on a signed-in browser lately (browser.agentUse). */
   const admittedFile = join(home, 'admitted-agents.json')
@@ -2502,61 +2196,14 @@ async function start() {
       await held('command.each', asks(await who(), `要在 ${settings.name || defaultName()} 上运行一条命令`), [...(typeof args.description === 'string' ? [`用来做什么：${args.description.slice(0, 300)}（它自己说的）`] : []), '你在这台电脑的设置里打开了“每条命令都问我”，所以来问你。同意只管这一条。'], peer, command)
     }
   }
-  // The service workbench (services.js): web services of this computer, opened from anywhere signed in to linxiq.
-  services = createServices({ direct: url => storage.direct(url), resident: {
-    available: (id, scope) => scope === residents.scope() && residents.running(id) && !!runtime?.hostStatus().online && !control.paused && !stopping,
-    request: residentApprovals.request,
-  }, onCall: (name, claims) => serviceCalls.count(name, claims), onTurn: (turned, told) => companies.events.turned(turned, told), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
+  // The service workbench (services.js): web services of this computer, opened via domestic `*.app.linxiq.cn:20444`.
+  services = createServices({ direct: url => storage.direct(url),
+    onCall: (name, claims) => serviceCalls.count(name, claims), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line),
-    // The tunnel's protocol, this computer's choice (HTTP/2 unless the person picks QUIC or auto).
-    protocol: () => settings.services?.protocol ?? 'http2',
-    setProtocol: value => { settings.services = { ...settings.services, protocol: value }; writeSettings(settings) },
-    // The channel where no tunnel connects: a WebSocket, or the same over long polls where a proxy strips WebSockets.
-    Tunnel: TunnelWebSocket,
     // Three states the person (or an Agent) tells apart: not signed in, signed out there, still connecting.
     notReady: () => !settings.server ? '这台电脑还没有登录灵栖账号（linxiq login；Agent 可以直接用 link_services，device 填 "here"）'
       : runtime?.hostStatus().accountRequired ? '这台电脑在灵栖的登录已失效（可能在账号的设备里被删掉了），请重新登录'
       : '灵栖还在连接服务器，请过几秒再试' })
-  let diskDevice, diskScope
-  async function companyDiskHere(args, caller, callerSignal) {
-    const stop = callerSignal instanceof AbortSignal ? callerSignal : new AbortController().signal
-    const session = migrationSession(stop), { company, service, run, task, transfer, path, workspaceFile } = args
-    const host = runtime
-    const workspace = () => { const folders = settings.companyDisk?.pluginFolders; return folders && Object.hasOwn(folders, company) ? folders[company] : undefined }
-    const root = workspace()
-    const allowed = () => session.current() && settings.connectors?.computer?.files === true && agentScopes.allows(caller.deviceId, 'files') &&
-      (transfer !== 'put' || workspace() === root)
-    if (!allowed() || !host || !/^[0-9a-f-]{36}$/.test(company) || !/^[0-9a-f-]{36}$/.test(service) || !/^LX-[0-9]{1,14}$/.test(task) ||
-        !/^r[0-9a-f]+\.[A-Za-z0-9_-]{27}$/.test(run) || !['get','put'].includes(transfer)) throw new Error('这台电脑未授权本次公司盘传输')
-    if (transfer === 'put' && typeof root !== 'string') throw new Error('机主还没有为这家公司指定上传工作区')
-    const [publisher, principal] = await Promise.all([
-      residentRemote('/api/v1/services/resident-publisher', { company, service }, stop, allowed),
-      residentRemote('/api/v1/services/principal', undefined, stop, allowed, 'GET'),
-    ])
-    if (!allowed() || publisher.userId !== principal.userId) throw new Error('公司盘账号已改变')
-    if (diskScope !== session.scope) {
-      const dir = join(home, 'company-plugin-disk', session.scope)
-      await privateFolder(dir, { service: SERVICE })
-      if (!allowed()) throw new Error('公司盘账号已改变')
-      diskDevice = createCompanyDiskDevice({ spool: dir, home, crypto: remoteCrypto,
-        identity: () => ({ ...host.currentIdentity(), device: principal.deviceId }) })
-      diskScope = session.scope
-    }
-    const binding = { companyId: company, serviceId: service, taskId: task, runId: run.split('.')[0], actor: { kind: 'agent', user: principal.userId, device: principal.deviceId,
-      identity: caller.deviceId }, publisher: publisher.publisher, current: allowed }
-    let source
-    try {
-      if (transfer === 'put') source = await openApprovedCompanyFile(root, workspaceFile, homedir())
-      return await diskDevice.transfer({ binding, operation: transfer, path, source, signal: stop,
-        async call(command, signal) {
-          if (!allowed() || signal.aborted) throw new Error('公司盘会话已结束')
-          const result = await serviceAccess.call({ target: publisher.url, method: 'POST', path: '/api', actor: caller.deviceId, body: { ...command, run, company }, signal })
-          if (!allowed() || signal.aborted || result.status !== 200) throw Object.assign(new Error('公司盘操作未获批准或当前不可用'), { code: 'COMPANY_DISK_UNAVAILABLE' })
-          return JSON.parse(result.body).result
-        },
-      })
-    } finally { await source?.close() }
-  }
   const storage = sharedStorage({
     home, server: remoteServer, token: () => runtime.hostAccessToken(), controller: desktopController, device: () => hostId,
     system: SERVICE, online: () => runtime?.hostStatus().online === true, enabled: () => Boolean(runtime && settings.server && !settings.pendingLogout && !stopping && !control.paused &&
@@ -2564,7 +2211,7 @@ async function start() {
     files: () => settings.connectors?.computer?.files === true,
     check(peer, ability) {
       ownerAllows(peer)
-      return !peerGrant(peer) && !agentScopes.limited(peer.deviceId) && !agentScopes.companyOnly(peer.deviceId) &&
+      return !peerGrant(peer) && !agentScopes.limited(peer.deviceId) &&
         agentScopes.allows(peer.deviceId,ability)
     },
     open: url => openInBrowser(url), service: services.peer,
@@ -2606,7 +2253,6 @@ async function start() {
     servicePublish: params => services.publish(params ?? {}, { localOnly: true, by: { kind: 'cli', name: '命令行' } }),
     serviceRemove: params => services.remove(String(params?.key ?? params?.name ?? ''), { by: { kind: 'cli', name: '命令行' } }),
     servicePause: params => services.setPaused(String(params?.key ?? ''), params?.paused === true),
-    serviceProtocol: params => services.setProtocol(String(params?.protocol ?? '')),
     serviceToken: params => serviceAccess.accessToken(params?.target),
     serviceConnect: params => serviceAccess.connect(params?.target, params?.port),
     serviceDisconnect: params => serviceAccess.disconnect(params?.target),
@@ -2614,9 +2260,6 @@ async function start() {
   }
   setTimeout(() => {
     services.start()
-    for (const item of services.list().items) {
-      if (item.resident && item.name === '灵栖公司工作台') void services.remove(item.key).catch(() => {})
-    }
     void serviceAccess.start().catch(error => console.log(`service entries: ${error.message}`))
   }, 10_000).unref?.()
   /** A web page in the person's default browser (in their session, also from the Windows service). */
@@ -2629,7 +2272,6 @@ async function start() {
   const servicesPage = createServicesPage({
     list: () => services.list(), publish: request => services.publish(request, desktopServices),
     remove: key => services.remove(key), pause: (key, paused) => services.setPaused(key, paused, desktopServices),
-    protocol: value => services.setProtocol(value),
     sharing: serviceSharing,
     canShare: () => runtime && accountManage.organizationServicesAvailable(),
     // The workbench of the account's Remote (only where it has one: /api/v1/auth/methods says services).
@@ -2660,42 +2302,8 @@ async function start() {
     pages: { account: () => accountPage, browsers: () => browsersPage, proxies: () => proxiesPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, add: () => addPage, services: () => servicesPage, workbench: () => servicesPage, storage: () => storagePage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites,
       assist: () => assistHost.page }, log: line => console.warn(line) })
-  // The account's AI companies (company/): those that live on this computer, their window, notes and the person's signature.
-  // What speaks for the person comes from that window and those notes alone: the control pipe only opens it.
   // Folders are the person's: on a service install seen through their own session, never as SYSTEM.
   const asTheirs = createAsThePerson({ service: SERVICE, desktopSession, asPerson, nobody: () => Object.assign(new Error('那台电脑上还没有人登录 Windows，看不到它的文件夹。登录后再选，或者直接写路径'), { code: 'OFFLINE' }) })
-  const companies = createCompanies({
-    home, name: () => settings.name || defaultName(), log: line => console.log(`company: ${line}`), letters: remoteCrypto,
-    account: () => settings.server && settings.account && !settings.pendingLogout ? { server: settings.server, account: settings.account } : undefined,
-    request: webRequest({ origin: () => settings.server, timeout: 30_000, async auth() {
-      if (!runtime || !settings.server) throw Object.assign(new Error('灵栖还没连上灵栖服务器'), { code: 'SERVER_AWAY' })
-      return { authorization: `Bearer ${await runtime.hostAccessToken()}` }
-    } }),
-    host: () => {
-      const status = runtime?.hostStatus()
-      if (!status?.endpointId) return undefined
-      const { publicKey, privateKey } = runtime.currentIdentity()
-      return { device: status.deviceId, endpoint: status.endpointId, publicKey, privateKey }
-    },
-    hostKnows: endpoint => runtime?.identities.trustedPeer(endpoint)?.publicKey, refusal: device => vaultDevices.refusal(device),
-    link: async () => {
-      const link = await desktopController(), { identities } = link.runtime
-      return { devices: () => link.listed(), connect: async device => (await link.connect(device)).client, drop: device => link.drop(device), knows: endpoint => identities.trustedPeer(endpoint)?.publicKey,
-        self: async () => { const { deviceId: endpoint, privateKey } = identities.current(); return { endpoint, privateKey } }, post: (path, body) => serverRequest(link, 'POST', path, body) }
-    },
-    keeper: localKeeper({ home }), vault: () => vault(), prepare: folder => privateFolder(folder, { service: SERVICE }), pages, notes: canvas,
-    agents: async (device, params, signal) => {
-      const status = runtime?.hostStatus()
-      if (device === hostId || device === status?.deviceId) return control.handle('agentRuntime', params, signal)
-      return askElsewhere(agentsOver(await desktopController(), device), params, signal)
-    },
-    confirm: step => confirmStep({ kind: 'agent.new', waitMs: 10 * 60_000, ...step }),
-    notify: showNotification, openVault: () => desktopWindow.show('vault'), openUrl: url => openInBrowser(url), reveal: path => reveal(path),
-    plugins: { offers: company => plugins.companyOffers(company) }, services: () => services.published(), 
-    folders: request => asTheirs('folders', request, folderOperation),
-  })
-  // `linxiq company`: what moves a company or deletes a copy of it, the person allows on the account's page first.
-  control.company = params => params?.op === 'taskDisk' ? taskDiskRequest(params) : companies.command(params, { confirmStep, audit: entry => control.audit(entry) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
   // window of another computer open here.
@@ -2719,7 +2327,6 @@ async function start() {
     },
   })
   control.updates = autoUpdate
-  // Legacy resident AI company auto-update has been retired.
   // The desktop pet 小糯米 (pet.js): off until the person switches it on in the tray; its frames download on demand.
   // They are read openly or with this computer's device sign-in (a credential of its own, like the sign-in check).
   const petAuthorization = async () => {
@@ -2819,7 +2426,6 @@ async function start() {
     await storage.close()
     await plugins.disconnect().catch(() => {})
     void residents.sync()
-    if (!stopping) await companies.sync().catch(error => console.warn(`companies: ${error.message}`))
     resetToolPermissions()
     assistHost.stop()
     talks?.stop()
@@ -2842,8 +2448,6 @@ async function start() {
     assistGrants.add(grantId)
     await Promise.race([assistHost.refresh(true).catch(() => {}), new Promise(resolve => setTimeout(resolve, 4_000))])
   }
-  /** Who is behind each connection, for the companies here (link.company). */
-  const companyPeers = new Map()
   async function connectRemote() {
     const groupServers = new Map()
     const flowRuns = new Map()
@@ -2856,9 +2460,9 @@ async function start() {
         if (!grant) result.connectors.push(...await plugins.describe(peer))
         return result
       },
-      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', 'link.company.v1', 'link.terminal.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
+      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', WECHAT_WAKE_CAPABILITY, 'link.terminal.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
-      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); terminalSenders.delete(peer.connectionId); terminals.peerClosed(peer.connectionId); companyPeers.delete(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) { void assistHost.refresh(true); if (talkPeers.get(peer.assist.grantId) === peer.connectionId) mirrors.away(peer.assist.grantId) } groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId) },
+      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); terminalSenders.delete(peer.connectionId); terminals.peerClosed(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) { void assistHost.refresh(true); if (talkPeers.get(peer.assist.grantId) === peer.connectionId) mirrors.away(peer.assist.grantId) } groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId) },
       methods: {
         ...storage.methods,
         'link.browserVerification': async (params, peer) => {
@@ -3535,16 +3139,14 @@ async function start() {
          */
         'link.agents': async (params, peer) => {
           const grant = peerGrant(peer)
-          if (grant && !foreignMethodAllowed('link.agents', grant, params)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
+          if (grant) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
           ownerAllows(peer)
           if (!agentRuntime) throw new RpcError('AGENTS_UNSUPPORTED', `${settings.name} 上的灵栖不能启动 Agent`)
           const by = control.peerName(peer.deviceId)
           let policy
-          if (!grant) {
-            try { policy = (await deviceAgentPolicy()).policy }
-            catch (error) {
-              if (error.code !== 'METHOD_NOT_FOUND') throw new RpcError('PERMISSION_DENIED', '暂时无法确认设备的 Agent 权限。')
-            }
+          try { policy = (await deviceAgentPolicy()).policy }
+          catch (error) {
+            if (error.code !== 'METHOD_NOT_FOUND') throw new RpcError('PERMISSION_DENIED', '暂时无法确认设备的 Agent 权限。')
           }
           if (!policy && settings.connectors?.computer?.exec !== true)
             throw new RpcError('PERMISSION_DENIED', `${settings.name} 没有打开「执行命令」。可单独在「Agent 接入」允许本人其他设备调用。`)
@@ -3557,9 +3159,7 @@ async function start() {
               ownerAllows(peer)
               result = await runOwnedAgent({ params, peer, signal: peer.signal, runtime: agentRuntime, policy, programs, by })
             } else {
-              result = grant
-                ? await agentRuntime.shared({ grant, device: peer.deviceId }, { ...params, by }, peer.signal)
-                : await agentRuntime.handle({ ...params, by }, peer.signal, { elsewhere: true, peer })
+              result = await agentRuntime.handle({ ...params, by }, peer.signal, { elsewhere: true, peer })
             }
             if (['start', 'stop', 'close'].includes(params?.action)) control.audit({ at: new Date().toISOString(), event: `agent-${params.action}`,
               peer: peer.deviceId, peerName: by, agent: result.session?.agent, session: result.session?.id,
@@ -3568,21 +3168,16 @@ async function start() {
           })
         },
         /**
-         * The AI companies here (company/; docs/ai-team/design.md 5 in linxiq-remote): `{ op, company, … }`. Who asks is what the
-         * Server says of the connecting device, once for each connection; only a computer of a person's, and only for its
-         * own window (`as`), may speak for that person.
+         * Personal WeChat cross-device Agent wake RPC (link.wechat.wake): restricted to the same account's own desktop
+         * devices, verified with source/target identity keys and per-rule E2E encryption.
          */
-        'link.company': async (params, peer) => {
-          if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接没有 AI 公司的权限')
-          if (!companyPeers.has(peer.connectionId)) companyPeers.set(peer.connectionId, peerKind(peer.deviceId, peer.signal).catch(error => { companyPeers.delete(peer.connectionId); throw error }))
-          const kind = await companyPeers.get(peer.connectionId).catch(() => { throw new RpcError('OFFLINE', '没问到是谁在连，过一会儿再试') })
-          if (!kind.user) throw new RpcError('ELSEWHERE', '灵栖服务器还不支持 AI 公司')
+        [WECHAT_WAKE_RPC]: async (params, peer) => {
+          if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接没有微信唤醒权限')
+          ownerAllows(peer)
+          const kind = await peerKind(peer.deviceId, peer.signal).catch(() => { throw new RpcError('OFFLINE', '没问到是谁在连，过一会儿再试') })
+          if (!kind.user || kind.agent !== false) throw new RpcError('PERMISSION_DENIED', '仅同账号本人桌面可发起微信唤醒')
           try {
-            if (params?.op === 'resident.wechat') return await companyWechat.receive(params, kind, peer.signal)
-            if (params?.op === 'wechat.wake') return await wechatWake.receive(params, kind, peer.signal)
-            if (params?.op === 'take' && kind.agent === false) control.audit({ at: new Date().toISOString(), event: 'company-take', peer: peer.deviceId, peerName: control.peerName(peer.deviceId) })
-            return await companies.device(params, { user: kind.user, name: kind.name, identity: kind.identity, ...(kind.enrollTokenId ? { enrollTokenId: kind.enrollTokenId } : {}), agent: kind.agent !== false, person: kind.agent === false && kind.person === true && params?.as === 'window',
-              endpoint: peer.deviceId, key: runtime?.identities.trustedPeer(peer.deviceId)?.publicKey }, peer.signal)
+            return await wechatWake.receive(params, kind, peer.signal)
           } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'BROKEN', error.message, error.details) }
         },
         'link.terminal': async (params, peer) => {
@@ -3660,11 +3255,6 @@ async function start() {
       await newAssist(peer)
       const grant = peerGrant(peer)
       if (grant && !foreignMethodAllowed(name, grant, params)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
-      // Here for the company only (a limited Agent, agent-scopes.js): the company, nothing else of this computer.
-      if (!grant && name !== 'link.company' && name !== 'link.end' && agentScopes.companyOnly(peer.deviceId)) {
-        control.audit({ at: new Date().toISOString(), event: 'scope-refused', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), action: name })
-        throw new RpcError('PERMISSION_DENIED', '这个 Agent 只能在这台电脑上的 AI 公司里干活，不能用这台电脑的别的东西。需要的话，请本人在灵栖的「权限」里放开。')
-      }
       // Let in with the least (agent-scopes.js limited): not the account notebook or the 做法库, from here either.
       if (!grant && (name === 'link.conventions' || name === 'link.flows') && agentScopes.limited(peer.deviceId)) {
         control.audit({ at: new Date().toISOString(), event: 'scope-refused', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), action: name })
@@ -3689,7 +3279,7 @@ async function start() {
       clientVersion: LEGACY_CLIENT_VERSION,
       connectionSource: deviceHost.connectionSource,
       connectionsPerPeer: DEVICE_HOST_CONNECTIONS_PER_PEER,
-      capabilities: deviceHost.capabilities, companyPages: channel => companies.page(channel),
+      capabilities: deviceHost.capabilities,
       createPeerRouter: (context, send) => {
         if (!context.assist && !context.organization) peerSenders.set(context.connectionId, { deviceId: context.peerDeviceId, send })
         terminalSenders.set(context.connectionId, send)
@@ -3712,7 +3302,6 @@ async function start() {
       notices.start()
       checkDeviceContinuity(current)
       void reportSystem(current)
-      void companies.sync().catch(error => console.warn(`companies: ${error.message}`))
     }
     void assistHost.start()
     // Assistances this computer gives already: their discussions go on.
@@ -3819,7 +3408,7 @@ async function start() {
     pet.close()
     await storage.stop()
     services?.close()
-    try { await companies.close().catch(() => {}); await Promise.all([disconnectRemote(), residents.close()]) } finally { clearTimeout(deadline); process.exit(exitCode) }
+    try { await Promise.all([disconnectRemote(), residents.close()]) } finally { clearTimeout(deadline); process.exit(exitCode) }
   }
   try { await control.start() } catch (e) {
     if (e.code === 'EADDRINUSE') { console.error('This linxiq home is already running.'); process.exit(73) }
@@ -3925,31 +3514,28 @@ async function start() {
   const asThePerson = createAsThePerson({ service: SERVICE, desktopSession, asPerson,
     nobody: () => new RpcError('NO_PERSON', '这台电脑上还没有人登录 Windows：登录后再接入 Agent') })
   control.agentSetup = {
-    agentSetup: async params => {
-      const result = await asThePerson('agents', { ...(params ?? {}), op: params?.op ?? 'list' }, agentsOperation)
-      if (['setup','remove'].includes(params?.op)) runChannelState?.channel.refreshPrograms()
-      return result
-    },
+    agentSetup: params => asThePerson('agents', { ...(params ?? {}), op: params?.op ?? 'list' }, agentsOperation),
     jev: params => asThePerson('jev', { ...(params ?? {}), op: params?.op ?? 'status' }, jevOperation),
   }
   agentsPage = createAgentsPage({ agents: args => control.agentSetup.agentSetup(args), jev: args => control.agentSetup.jev(args), ...(agentRuntime ? { allowed: allowedAgents } : {}),
     listPrograms,
     // The desktop window owns this callback. Neither the control pipe nor remote callers can select it.
     devicePolicy: async change => {
+      void reportAgentDirectory()
       if (!change) return deviceAgentPolicy()
-      const session = migrationSession()
+      const session = deviceSession()
       return serviceSharing.change('/api/v1/services/agent-policy', 'POST', change, session.current)
     },
     selectRoot: async () => {
-      const session = migrationSession()
+      const session = deviceSession()
       const choice = await selectAgentRoot()
       if (!choice || !session.current()) return false
-      settings.companyWorkspaces = { ...settings.companyWorkspaces, [session.scope]: choice }
+      settings.agentWorkspaces = { ...settings.agentWorkspaces, [session.scope]: choice }
       writeSettings(settings)
-      runChannelState?.channel?.refreshPrograms()
+      void reportAgentDirectory()
       return true
     },
-    refreshPrograms: () => runChannelState?.channel?.refreshPrograms(), command: linxiqCommand, log: line => console.log(line) })
+    command: linxiqCommand, log: line => console.log(line) })
   if (!SERVICE && !LAB) writeShim()
   // The skill copies linxiq installed follow this version; Jev comes on by itself with a key that works.
   setTimeout(() => {
@@ -4088,8 +3674,6 @@ async function start() {
     return { stopping: true, pid: process.pid }
   }
   control.desktop = {
-    // Compatibility entry opens the local window only. No operation or identity comes from the pipe.
-    companyWindow: () => companies.show(),
     offerHelp: async ({ deviceId, endpointId, physicalDeviceId, invitation }) => {
       const uuid = v => typeof v === 'string' && /^[a-f\d-]{36}$/i.test(v)
       if (typeof deviceId === 'string' && invitation?.phase === 'browser' && uuid(invitation.id) &&
@@ -4223,10 +3807,9 @@ async function sessionHost() {
   await runSessionHost({
     port, token, role, session: Number(process.env.LINXIQ_SESSION_ID) || null, user,
     folders: role === 'screen' ? {} : { profile: homedir(), desktop: await desktopFolder().catch(() => null) },
-    handlers: role === 'screen' ? {} : { companyFolder: pickCompanyFolder, companyStorage: chooseCompanyStorage, files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation, download: saveDownload, folders: folderOperation, vaultImportSources: readImportSources, vaultImportFile: pickVaultImportFile },
-    setupHandlers: role === 'screen' ? undefined : ({ notifyPlugin, forwardCompanyWechat: forward }) => ({
-      plugins: userPluginSession({ home: personHome(), onNotify: notifyPlugin,
-        onResidentWechat: (envelope, permitted) => forwardCompanyWechat(envelope, permitted, forward) }),
+    handlers: role === 'screen' ? {} : { agentFolder: pickAgentFolder, files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation, download: saveDownload, folders: folderOperation, vaultImportSources: readImportSources, vaultImportFile: pickVaultImportFile },
+    setupHandlers: role === 'screen' ? undefined : ({ notifyPlugin }) => ({
+      plugins: userPluginSession({ home: personHome(), onNotify: notifyPlugin }),
     }),
     log: line => console.log(line),
     // The tray, once per session (it refuses a second copy of itself).
@@ -4412,8 +3995,6 @@ async function serverRequest(link, method, path, body, { signal, timeoutMs = 30_
   const data = await response.json().catch(() => ({}))
   if (response.ok) return data
   const code = data?.error?.code ?? `HTTP_${response.status}`
-  // What a company itself answers is said as it is.
-  if (path.startsWith('/api/v1/compan')) throw Object.assign(new Error(data?.error?.message ?? code), { code, status: response.status, ...(data?.error?.details ? { details: data.error.details } : {}) })
   throw Object.assign(new Error(code === 'METHOD_NOT_FOUND' ? 'The linxiq Server does not take this request (not there, or not for this account)'
     : `The linxiq Server refused the request (${code})${data?.error?.message ? `: ${data.error.message}` : ''}`), { code })
 }
@@ -4596,15 +4177,12 @@ const USAGE = `linxiq — 灵栖
   mcp [--as <名称>]                      给 Agent 用的 MCP 服务（不带 --as 时按 Agent 自报的名字区分身份）
 
   agent list [--json]                    这台电脑上的 Agent，以及灵栖在其中的接入状态
-  agent setup [--agent <id>]... [--mcp-only | --skills-only] [--share-with mine|devices|companies|off --access read|folder|full]
-  agent policy [--share-with mine|devices|companies|off] [--access read|folder|full]   无头设备查看或调整默认使用范围
+  agent setup [--agent <id>]... [--mcp-only | --skills-only] [--share-with mine|devices|off --access read|folder|full]
+  agent policy [--share-with mine|devices|off] [--access read|folder|full]   无头设备查看或调整默认使用范围
                                          为 Agent 写入灵栖的 MCP 服务和 linxiq skill（默认：检测到的全部）
   agent remove <id> | --shared           移除灵栖的 MCP 服务和 skill（--shared：~/.agents/skills 里的通用 skill）
   agent config                           其他 Agent 手动添加用的 MCP 配置和 skill 位置
 ${AGENT_RUNTIME_USAGE}
-${COMPANY_USAGE}
-
-${ONLINE_USAGE}
 
   jev [status]                           Jev 增强的状态：开或关、key 从哪来、上次检查
   jev on | off | auto                    打开、关闭、恢复默认（有可用的 key 就开）
@@ -4619,8 +4197,8 @@ ${ONLINE_USAGE}
                                          给灵栖团队的反馈：发一条、看本账号的反馈和回复（Agent 用 link_feedback）
   feedback all [--status new|seen|planned|done|declined] | answer <id> [--status <状态>] [--reply <回复>]
                                          管理员：看所有账号的反馈、标状态、写回复（账号看得到回复）；--json、--limit N
-  service [list | publish|update <名称> --url http://127.0.0.1:<端口> [--authorization -] | publish|update <名称> --command "<命令>" [--cwd <目录>]
-          | pause|resume|remove <名称> | protocol <http2|quic|auto>]   --command：只支持 stdio 的 MCP 服务，每个会话在这台电脑上运行一份命令
+  service [list | publish|update <名称> --url http://127.0.0.1:<端口> [--slug <前缀>] [--authorization -] | publish|update <名称> --command "<命令>" [--cwd <目录>] [--slug <前缀>]
+          | pause|resume|remove <名称> | connect <服务> [--port N] | disconnect <服务> | connections | mcp <服务>]   --command：只支持 stdio 的 MCP 服务，每个会话在这台电脑上运行一份命令
                                          账号记事本：scope 是 general、task、server、computer:<电脑>、browser:<电脑>/<浏览器>；不记密码和钥匙
                                          Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
   control <method> [<json>]              灵栖窗口和托盘用的控制管道；没有窗口的电脑（Linux）用它开关远程命令和文件：
@@ -4640,13 +4218,13 @@ async function agentCommand() {
   const [sub = 'list', target] = positional
   const applyPolicy = async () => {
     const value = option('--share-with'), level = option('--access')
-    if (value && !['mine','devices','companies','off'].includes(value) || level && !['read','folder','full'].includes(level))
+    if (value && !['mine','devices','off'].includes(value) || level && !['read','folder','full'].includes(level))
       fail('请核对 --share-with 和 --access。')
     const current = await requestControl('agentPolicy', {}, baseHome)
     if (!value && !level) { console.log(JSON.stringify(current?.policy ?? null)); return }
     if (!current) fail('请先运行并登录这台电脑上的灵栖。')
-    const policy = current.policy ?? { remote:false, company:false, access:'full', programs:{} }
-    if (value) { policy.remote = ['mine','devices'].includes(value); policy.company = ['mine','companies'].includes(value) }
+    const policy = current.policy ?? { remote:false, access:'full', programs:{} }
+    if (value) { policy.remote = ['mine','devices'].includes(value) }
     if (level) policy.access = level
     const result = await requestControl('agentPolicy', { revision: current.revision, policy }, baseHome)
     console.log(result?.approvalRequired ? '设置已提交，请在账号邮箱确认。' : '已更新本机 Agent 设置。')
@@ -4766,119 +4344,6 @@ async function jevCommand() {
     if (!['status', 'on', 'off', 'auto', 'test'].includes(sub)) fail('Usage: linxiq jev [status | on | off | auto | test | stats [--days N] [--on | --off] | key [--clear] | proxy [system | none | <地址>]]')
     show(await jevOperation({ op: sub }))
   } catch (error) { fail(error.message) }
-}
-
-// ── An Agent's companies (company-tool.js, online.js) ──────────────────────────────────────────────────────────────────
-
-const LETTERS = remoteCrypto
-const controllerDisks = new WeakMap()
-/** Keep keys and file handles in the CLI/MCP process; neither the control pipe nor the tool receives a ticket. */
-async function controllerDisk(link, ...args) {
-  let disk = controllerDisks.get(link)
-  if (!disk) {
-    const identity = () => {
-      try { const keys = link.runtime.identities.current(); return { ...keys, device: keys.deviceId } } catch { return undefined }
-    }
-    disk = createControllerCompanyDisk({ home, proxyHome: baseHome, crypto: remoteCrypto, identity,
-      publisher: (body, signal) => serverRequest(link, 'POST', '/api/v1/services/resident-publisher', body, { signal }),
-    })
-    controllerDisks.set(link, disk)
-  }
-  return disk(...args)
-}
-/** Over a controller of this process alone; opened when it is first needed, and anew when its sign-in had to be renewed. */
-function ownCompanies(options = {}) {
-  let link
-  const opened = () => {
-    if (!readSettings()?.controller?.server) throw Object.assign(new Error('这个 Agent 还没有登录灵栖'), { code: 'AGENT_NOT_SIGNED_IN' })
-    return link ??= controller().catch(error => { link = undefined; throw error })
-  }
-  const healed = healing({ open: opened, drop: async stale => { if (link && await link.catch(() => null) === stale) link = undefined; await stale.close().catch(() => {}) },
-    signInAgain: () => signInThroughLinxiq({ renew: true }), help: `请本人重新登录：${commandOfThis()} connect --as ${agentName}` })
-  const made = createAgentCompanies({ home, letters: LETTERS, server: healed(serverRequest), serviceCall: healed(controllerServiceCall), diskTransfer: async (...args) => controllerDisk(await opened(), ...args), connect: healed(async (current, device) => (await current.connect(device)).client), drop: device => void link?.then(current => current.drop(device), () => {}),
-    self: async () => { const { identities } = (await opened()).runtime, { deviceId: endpoint, privateKey } = identities.current(); return { endpoint, privateKey, knows: id => identities.trustedPeer(id)?.publicKey } }, ...options })
-  return { ...made, async close() { made.close(); await (await link?.catch(() => null))?.close() } }
-}
-/** Starts the program that waits for this Agent's work (online.js openDesk), on its own from then on. */
-function startDesk({ stay = false } = {}) {
-  const proxy = hostProxy(), log = join(home, 'online', 'desk.log')
-  mkdirSync(dirname(log), { recursive: true, mode: 0o700 })
-  const out = openSync(log, 'w', 0o600)
-  spawn(process.execPath, [process.argv[1], 'online', '--desk', ...(stay ? ['--stay'] : []), '--as', agentName], { detached: true, stdio: ['ignore', out, out], windowsHide: true,
-    env: { ...process.env, LINXIQ_HOME: baseHome, ...(proxy ? { NODE_USE_ENV_PROXY: '1' } : {}) } }).unref()
-  closeSync(out)
-}
-const deskHere = async ({ stay = false, log = () => {}, onEnd } = {}) => {
-  const companies = ownCompanies({ box: true, log })
-  try {
-    const desk = await openDesk({ home, version: VERSION, stay, log, places: companies.places, look: companies.look, keep: companies.request, stored: companies.stored, proxy: process.env.NODE_USE_ENV_PROXY === '1' && !!hostProxy(), onEnd })
-    void desk.done.then(() => companies.close())
-    return desk
-  } catch (error) { await companies.close(); throw error }
-}
-const myDesk = () => deskClient({ home, version: VERSION, proxy: !!hostProxy(), start: () => startDesk({ stay: existsSync(join(home, 'online', 'installed.json')) }), here: () => deskHere() })
-const systemRun = (file, args, input) => new Promise(resolve => {
-  const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'pipe'] })
-  let out = ''
-  for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { out += data })
-  child.stdin.on('error', () => {}); child.stdin.end(input ?? '')
-  child.once('error', () => resolve({ code: 127, out })); child.once('close', code => resolve({ code: code ?? 1, out }))
-})
-const deskInstall = () => {
-  if (process.platform !== 'linux') throw new Error('这是给云端的 Linux 电脑用的。在你自己的电脑上，运行 linxiq online 时它自己会在后台等着。')
-  return installDesk({ home, baseHome, name: agentName, node: process.execPath, script: resolve(process.argv[1]), user: userInfo().username, userHome: homedir(), isRoot: process.getuid?.() === 0, run: systemRun, start: () => startDesk({ stay: true }) })
-}
-/** Installed on this computer, or on the one it was before, and not here: put up again, behind. */
-const bringBack = async () => { if (isMissing(home)) process.platform === 'linux' ? await deskInstall() : startDesk() }
-
-/** The Agent has a sign-in here: its own, or now one through linxiq on this computer. Else what the person has to do. */
-async function memberSignedIn() {
-  if (!agentName) { console.error('写明是哪个 Agent：--as <名称>，比如 --as muse'); return false }
-  if (readSettings()?.controller?.server) return true
-  await signInThroughLinxiq().catch(() => null)
-  if (readSettings()?.controller?.server) return true
-  console.error(`还没有登录灵栖。运行 ${commandOfThis()} connect --as ${agentName} --auth url，把打印出来的链接和确认码给本人，他在浏览器里点“允许”以后再来。`)
-  return false
-}
-async function onlineCommand() {
-  const args = process.argv.slice(3), log = line => console.error(`${new Date().toISOString()} ${line}`)
-  if (args.includes('--desk')) {
-    const stay = args.includes('--stay')
-    if (!readSettings()?.controller?.server) { log('not signed in'); process.exit(3) }
-    for (;;) {
-      try { const desk = await deskHere({ stay, log }); for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => void desk.close()); await desk.done; break } catch (error) {
-        if (error.code !== 'EADDRINUSE') throw error
-        // Another one is here already. The one that stays takes the place of one that does not, and waits for its like to end.
-        if (!stay) break
-        const other = await askPipe(pipePath(join(home, 'online'), 'desk'), 'hello').catch(() => undefined)
-        if (other && !other.stay) await askPipe(pipePath(join(home, 'online'), 'desk'), 'quit').catch(() => {})
-        await new Promise(done => setTimeout(done, other?.stay ? 5000 : 500))
-      }
-    }
-    await ServerCredentialStore.settled?.(5_000)
-    process.exit(0)
-  }
-  const offline = ['--once', '--hook', '--status', '--uninstall'].some(flag => args.includes(flag))
-  if (offline ? !agentName && !await memberSignedIn() : !await memberSignedIn()) return process.exit(3)
-  const desk = myDesk(), stop = new AbortController()
-  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, () => stop.abort())
-  try {
-    process.exitCode = await runOnlineCli({ args, name: agentName, home, command: commandOfThis(), desk, signal: stop.signal, print: line => console.log(line), tell: line => console.error(line), up: bringBack, install: deskInstall,
-      uninstall: () => uninstallDesk({ home, name: agentName, userHome: homedir(), isRoot: process.getuid?.() === 0, run: systemRun }) })
-  } catch (error) { console.error(error.message); process.exitCode = 1 }
-  await desk.close(); await ServerCredentialStore.settled?.(5_000)
-  process.exit(process.exitCode)
-}
-/** link_company from a terminal: `linxiq company '<json>'`, or the JSON on standard input. */
-async function companyCommand(given) {
-  if (!await memberSignedIn()) process.exit(3)
-  const companies = ownCompanies(), desk = myDesk()
-  try { given ??= JSON.parse(positional[0] ?? await readStdin()) } catch { fail(`用法：linxiq company '{"action":"work"}' --as ${agentName}`) }
-  const answer = await callCompany(given, { companies, desk, keep: (company, request) => desk.store(company, request), mine: async () => (await pipeCall('agentRuntime', { action: 'depth', caller: process.pid })).work,
-    next: run => `接着等下一件：在后台运行 ${commandOfThis()} online --after ${run} --as ${agentName}` })
-  console[answer.isError ? 'error' : 'log'](answer.content[0].text)
-  await companies.close(); await desk.close(); await ServerCredentialStore.settled?.(5_000)
-  process.exit(answer.isError ? 1 : 0)
 }
 
 const command = process.argv[2]
@@ -5095,7 +4560,7 @@ else if (command === 'service' || command === 'services') {
   const [what = 'list', first] = positional
   const at = process.argv.indexOf('--url'), url = at > 0 ? process.argv[at + 1] : undefined
   // An MCP server that speaks only stdio: its command, run here for each MCP session (service-stdio.js).
-  const run = option('--command'), cwd = option('--cwd')
+  const run = option('--command'), cwd = option('--cwd'), slug = option('--slug')
   // The app's own Authorization, which the gateway adds (a cloud connector's carries linxiq's token): --authorization -
   // reads it from stdin (not in the shell's history); --no-authorization takes it away.
   let authorization = process.argv.includes('--no-authorization') ? '' : option('--authorization')
@@ -5103,17 +4568,17 @@ else if (command === 'service' || command === 'services') {
   if (authorization === '-') authorization = (await new Promise(resolve => { let text = ''; process.stdin.on('data', chunk => { text += chunk }); process.stdin.on('end', () => resolve(text)) })).trim()
   const request = what === 'list' ? ['services', {}, 10_000]
     : ['publish', 'update'].includes(what) && first && (url || run) ? ['servicePublish', { name: first, ...(run ? { command: run, ...(cwd ? { cwd: resolve(cwd) } : {}) } : { url }), key: option('--key'),
+      ...(slug ? { slug } : {}),
       ...(directPaths !== undefined && { directPaths }),
       ...(authorization !== undefined ? { authorization } : {}) }, 10 * 60_000]
     : what === 'remove' && first ? ['serviceRemove', { key: first }, 60_000]
     : ['pause', 'resume'].includes(what) && first ? ['servicePause', { key: first, paused: what === 'pause' }, 60_000]
-    : what === 'protocol' && first ? ['serviceProtocol', { protocol: first }, 30_000]
     : what === 'connect' && first ? ['serviceConnect', { target: first, ...(option('--port') ? { port: Number(option('--port')) } : {}) }, 60_000]
     : what === 'disconnect' && first ? ['serviceDisconnect', { target: first }, 30_000]
     : what === 'connections' ? ['serviceConnections', {}, 10_000] : null
-  if (!request) fail('用法：linxiq service [list | publish|update <名称> --url http://127.0.0.1:<端口> | publish|update <名称> --command "<命令>" [--cwd <目录>]\n'
+  if (!request) fail('用法：linxiq service [list | publish|update <名称> --url http://127.0.0.1:<端口> [--slug <前缀>] | publish|update <名称> --command "<命令>" [--cwd <目录>] [--slug <前缀>]\n'
     + '  网页服务可选 --direct-paths /media/,/poster.jpg，或 --no-browser-direct\n'
-    + '  | pause|resume|remove <名称> | protocol <http2|quic|auto>'
+    + '  | pause|resume|remove <名称>'
     + '  | connect <服务名或 https 地址> [--port N] | disconnect <服务> | connections | mcp <服务> [--path /mcp]]')
   try {
     const reply = await requestControl(request[0], request[1], home, request[2])
@@ -5124,12 +4589,12 @@ else if (command === 'service' || command === 'services') {
     }
     if (what === 'publish' || what === 'update') {
       console.log(`已登记「${reply.name}」：${reply.url}`)
+      if (reply.directPaths?.length) console.log(`浏览器直连路径：${reply.directPaths.join(', ')}`)
       if (reply.command) console.log(`这是一个 stdio 的 MCP 服务：MCP 客户端填这个地址（远程 MCP，Streamable HTTP）；账号里的电脑用 linxiq service mcp ${reply.name}`)
       if (reply.note) console.log(reply.note)
     }
     else if (what === 'pause' || what === 'resume') console.log(`${what === 'pause' ? '已暂停' : '已恢复'}「${reply.name}」`)
     else if (what === 'remove') console.log(`已移除「${reply.removed}」`)
-    else if (what === 'protocol') console.log(`隧道协议改为 ${reply.protocol}，隧道正在重连`)
     else if (what === 'connect') console.log(`「${reply.name}」的本机入口：${reply.url}  →  https://${reply.host}（程序和 MCP 客户端直接用这个地址，不用令牌）`)
     else if (what === 'disconnect') console.log(`已断开「${reply.removed}」的本机入口`)
     else if (what === 'connections') {
@@ -5137,11 +4602,13 @@ else if (command === 'service' || command === 'services') {
       for (const item of reply.items) console.log(`${item.url}  →  https://${item.host}  ${item.name ?? ''}${item.listening ? '' : '（没在监听）'}`)
     }
     else {
-      console.log(`访问：${reply.reach === 'channel' ? '经灵栖通道（这里连不上 Cloudflare 隧道）' : reply.reach === 'tunnel' ? '经 Cloudflare 隧道' : '还没连上'}`)
-      const tunnel = reply.tunnel ?? {}
-      console.log(`隧道：${tunnel.protocol ?? '?'}${tunnel.connected ? `（已连接 ${tunnel.connections} 条，${tunnel.connected.protocol} · ${tunnel.connected.location}）` : tunnel.running ? '（正在连接）' : '（未运行）'}`)
-      if (!reply.items.length) console.log('还没有发布服务。用 linxiq service publish <名称> --url http://127.0.0.1:<端口> 发布。')
-      for (const item of reply.items) console.log(`${item.name}  ${item.url ?? '（还没发布成功）'}  → ${item.command ? `命令（stdio MCP）：${item.command}` : item.target}  ${item.status}${item.error ? `（${item.error}）` : ''}`)
+      const channel = reply.channel ?? {}
+      console.log(`访问：${reply.reach === 'workbench' ? '国内共享通道（已连接）' : channel.running ? '国内共享通道（正在连接）' : '未连接'}`)
+      if (!reply.items.length) console.log('还没有发布服务。用 linxiq service publish <名称> --url http://127.0.0.1:<端口> [--slug <前缀>] 发布。')
+      for (const item of reply.items) {
+        const direct = item.directPaths?.length ? `  直连：${item.directPaths.join(',')}` : ''
+        console.log(`${item.name}  ${item.url ?? '（还没发布成功）'}  → ${item.command ? `命令（stdio MCP）：${item.command}` : item.target}  ${item.status}${item.error ? `（${item.error}）` : ''}${direct}`)
+      }
     }
   } catch (error) { fail(error.message) }
 }
@@ -5178,7 +4645,6 @@ else if (command === 'browsers') {
     }
   } catch (error) { fail(error.message) }
 }
-else if (command === 'company-disk-mcp') await serveTaskDisk(params => requestControl('company', { op: 'taskDisk', ...params }, baseHome, 14_000))
 else if (command === 'mcp' && !agentName) process.exit(await launchAgentMcp())
 else if (command === 'mcp' || command === 'mcp-hub') {
   // One Agent session, over stdio (`mcp`) or one of those mcp-hub.js serves in one process for every window of an Agent.
@@ -5331,10 +4797,6 @@ else if (command === 'mcp' || command === 'mcp-hub') {
   // A computer this Agent added here in an earlier session: kept running from the start.
   const kept = readSettings(join(baseHome, 'settings.json'))
   if (kept?.addedBy || kept?.supervisor === 'systemd') keepHere()
-  // … and so is its waiting for work, where that was installed: this may be a new computer with the old home.
-  const knownCompanies = () => { try { return JSON.parse(readFileSync(join(home, 'companies.json'), 'utf8')).items.length } catch { return 0 } }
-  const stays = agentName && setInterval(() => void bringBack().catch(() => {}), 60_000).unref()
-  if (agentName) void bringBack().catch(error => console.error(`linxiq online: ${error.message}`))
   const preview = createAgentPreview({
     controller: ownLink, name: agentName ?? 'Agent',
     canUseDesktop: async device => {
@@ -5349,15 +4811,9 @@ else if (command === 'mcp' || command === 'mcp-hub') {
   })
   // Jev for this Agent's intent and goal calls: the person's choice on this computer, or on with a key that works.
   const jev = createJevControl({ home: baseHome, dshFile: dshJevFile() })
-  let membership
   try {
     const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
     const localSettings = readSettings(join(baseHome, 'settings.json'))
-    const membershipCompanies = agentName && createAgentCompanies({ home, server: healed((link, ...args) => link.shared ? link.server(...args) : serverRequest(link, ...args)), serviceCall: healed(controllerServiceCall),
-      diskTransfer: async (...args) => controllerDisk(await ownLink(), ...args), connect: healed(async (link, device) => (await link.connect(device)).client), drop: device => link?.drop(device) })
-    membership = agentName && { desk: myDesk(), known: () => knownCompanies() > 0 || membershipCompanies.known(), signedIn: () => Boolean(readSettings()?.controller?.server),
-      companies: membershipCompanies,
-      mine: async () => local?.agentRuntime ? (await pipeCall('agentRuntime', { action: 'depth', caller })).work : undefined }
     await serveLocalMcp({ version: VERSION, preview, jev, caller,
       masterName: local?.name || localSettings?.name || hostname(),
       masterId: local?.machineId || localSettings?.machineId,
@@ -5431,8 +4887,6 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       assistJoined: params => requestControl('assistJoined', params, baseHome, 15_000).catch(() => null),
     } })
   } finally {
-    clearInterval(stays)
-    await membership?.desk.close()
     preview?.close()
     heldSubscriptions.close()
     ownSubscriptions.close()
@@ -5608,35 +5062,7 @@ else if (command === 'reload') await withController(async link => {
   }
   console.log(`${computer.name}/${browser.name}: not back within a minute`); process.exitCode = 1
 })
-else if (command === 'company' && process.argv[3] === 'disk' && process.argv[4] === 'connect') {
-  try {
-    if (process.stdin.isTTY || process.argv.includes('--as') || ![5, 7].includes(process.argv.length) ||
-        process.argv.length === 7 && (process.argv[5] !== '--company' || !process.argv[6])) throw new Error('请在放公司的电脑上通过标准输入传入 R2 钥匙文件，可用 --company 指定公司')
-    let input = ''
-    for await (const chunk of process.stdin) {
-      input += chunk
-      if (input.length > 8192) throw new Error('钥匙文件过大')
-    }
-    let keys
-    try { keys = JSON.parse(input) } catch { throw new Error('请传入 R2 钥匙 JSON 文件') }
-    const result = await requestControl('company', { op: 'offerDisk', keys, which: process.argv[6] }, baseHome, 6 * 60_000)
-    if (!result?.connected) throw new Error('请启动本机桌面版灵栖')
-    console.log(JSON.stringify(result))
-  } catch (error) { console.error(error.message); process.exitCode = 1 }
-}
-else if (command === 'company' && process.argv[3] === 'disk') {
-  try {
-    const given = await diskCommand(process.argv.slice(4))
-    if (given) await companyCommand(given)
-  } catch (error) { console.error(error.message); process.exitCode = 1 }
-}
-else if (command === 'company' && !process.argv[3]?.trimStart().startsWith('{')) {
-  try { process.exitCode = await runCompanyCli({ args: process.argv.slice(3), password, request: params => requestControl('company', params, home, 11 * 60_000) }) }
-  catch (error) { console.error(error.message); process.exitCode = 1 }
-}
 else if (command === 'agent') await agentCommand()
-else if (command === 'online') await onlineCommand()
-else if (command === 'company') await companyCommand()
 else if (command === 'jev') await jevCommand()
 else if (command === 'help' || command === '--help' || command === '-h') console.log(USAGE)
 else { console.log(USAGE); process.exitCode = command ? 1 : 0 }

@@ -25,9 +25,7 @@ import { createHash } from 'node:crypto'
 import { chmodSync, chownSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
-import { openLabel } from '../../core/sdk/company-backup/label.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
-import { bytesOf, changeKeys, COMPANY_ITEM } from './company/keys.js'
 import { AccountVault, localKeeper, vaultFile } from './vault.js'
 import { fromB64u, openItem } from './vault-crypto.js'
 import { exportKeePass, readKeePass } from './vault-export.js'
@@ -35,9 +33,8 @@ import { requestWithSecret, VaultSecrets } from './vault-secrets.js'
 
 const fail = (message, code) => Object.assign(new Error(message), { code })
 const SECRETS_ITEM = 'secrets'
-/** What may never leave the guard as it is: the secrets, and the keys of the person's AI companies (company/keys.js). */
-const withheld = id => id === SECRETS_ITEM || COMPANY_ITEM.test(id)
-const company = id => { if (!COMPANY_ITEM.test(id)) throw fail('Not a company', 'INVALID_ARGUMENT'); return id }
+/** What may never leave the guard directly: personal secrets and any retired legacy namespace items. */
+const withheld = id => id === SECRETS_ITEM || (typeof id === 'string' && id.startsWith('company.'))
 
 /**
  * @param {{ state: string, socket: string, uid?: number, version: string, log?: (line: string) => void, request?: typeof fetch }} options
@@ -114,17 +111,6 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
       for (const item of live) openItem(bytes, { id: item.id }, item.box)
       await vault.keepHere(bytes, keyVersion)
       return { adopted: true }
-    },
-    /** A company's keys, to bring it back here: the person says it is them. Adding one needs nobody: it gives nothing away. */
-    'company.keys': async ({ vault }, { id, password, passkey }, session) => {
-      await vault.confirmPerson(passkey ? { openUrl: url => session.call('open', { url }) } : { password })
-      return (await vault.read(company(id))).value ?? null
-    },
-    'company.change': async ({ vault }, { id, change }) => { await vault.update(company(id), doc => changeKeys(doc, change)); return null },
-    /** The company's name, which the Server has sealed with its key: to show the person which is which. */
-    'company.label': async ({ vault }, { id, label }) => {
-      for (const key of bytesOf((await vault.read(company(id))).value)) try { return openLabel(key, id.slice('company.'.length), label) } catch { /* another key */ }
-      return null
     },
     'secrets.list': ({ secrets }) => secrets.list(),
     'secrets.find': async ({ secrets }, { name }) => { const { value: _value, ...shown } = await secrets.find(name); return shown },

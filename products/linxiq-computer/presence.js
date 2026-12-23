@@ -1,4 +1,4 @@
-/** Which of a person's computers they are at: the one somebody touched last and that is not locked. Asked by what wants to be seen by them (company/reminders.js, link_canvas). */
+/** Which of a person's computers they are at: the one somebody touched last and that is not locked. Asked by link_canvas. */
 
 /** Whether a computer has a screen to show something on, as it says itself. One with an older linxiq does not say: no Linux has one. */
 export const hasScreen = device => device.describe?.desktop ?? (device.describe?.platform ?? device.platform) !== 'linux'

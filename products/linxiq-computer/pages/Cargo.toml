@@ -2,7 +2,7 @@
 name = "linxiq-pages"
 version = "0.1.0"
 edition = "2021"
-description = "linxiq's web windows on this computer: the company's pages and the canvas Agents draw on (cards, marks, free drawings, the board). The system's own web control (WKWebView, WebView2), no port."
+description = "linxiq's web windows on this computer: desktop web windows and the canvas Agents draw on (cards, marks, free drawings, the board). The system's own web control (WKWebView, WebView2), no port."
 publish = false
 
 [dependencies]

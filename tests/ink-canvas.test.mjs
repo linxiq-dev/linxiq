@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { createPages } from '../products/linxiq-computer/company/pages.js'
+import { createPages } from '../products/linxiq-computer/pages.js'
 import { createCanvas, LINK_CANVAS } from '../products/linxiq-computer/canvas.js'
 import { keepHere, seconds } from '../products/linxiq-computer/canvas/inking.js'
 

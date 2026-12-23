@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import test from 'node:test'
-import { pluginBridge } from '../products/linxiq-computer/plugins/bridge.js'
 import { createEventRouter } from '../products/linxiq-computer/plugins/event-router.js'
 
 function event(overrides = {}) {
@@ -337,41 +336,14 @@ test('默认路由（fallback）与按会话自定义路由、屏蔽（drop）�
   assert.equal(await router.poll('agent-vip'), null)
 })
 
-test('给 AI 公司的事件：灵栖自己来取，没说收好就再给，也过得了重启；说永远不收就不再给；别的接收方不受影响', async t => {
-  t.mock.timers.enable({ apis: ['Date'] })
-  const { make, disk } = await workspace(t), company = '0a1b2c3d-0000-4000-8000-000000000001', handed = []
-  const options = { rules: [rule('c', `company:${company}`, { includeText: true }), rule('l', 'local')], deliver: async (...given) => { handed.push(given) }, peerLeaseMs: 40 }
-  const router = make(options)
-  assert.deepEqual(await router.publish(event()), { accepted: true, queued: 2 })
-  const first = await router.companyNext()
-  assert.deepEqual([first.company, first.event.text, first.event.senderId], [company, 'internal question', 'approved-sender'])
-  assert.equal(await router.companyNext(), null, 'lent for a while'); assert.equal(router.companyDue(), false)
-  assert.equal(await router.poll(company), null, 'no Agent gets it'); assert.equal(await router.ack(company, first.deliveryId), false)
-  await until(() => handed.length, 'the other receiver'); t.mock.timers.tick(50); assert.equal(router.companyDue(), true); await router.close()
-
-  const after = make(options), again = await after.companyNext()
-  assert.equal(again.deliveryId, first.deliveryId); assert.equal(handed.length, 1)
-  assert.equal(await after.companySettled(again.deliveryId, true), true); assert.equal(await after.companySettled(again.deliveryId, true), false)
-  await after.publish(event({ eventId: 'message-2' })); await after.companySettled((await after.companyNext()).deliveryId, false)
-  const { delivered, failed, pending } = await after.status(); await until(async () => (await after.status()).delivered === 3, 'all settled')
-  assert.equal(failed, 1); assert.ok(delivered >= 2 && pending <= 1); assert.ok(!JSON.stringify(await disk()).includes('internal question'))
-})
-
-test('写错的公司编号不算目标', async t => {
-  const { make } = await workspace(t), router = make({ rules: [rule('c', 'company:nonsense')], deliver: async () => assert.fail('nobody') })
+test('已退役的 company: 路由目标一律拒绝且不入队', async t => {
+  const { make } = await workspace(t)
+  const router = make({
+    rules: [
+      rule('c1', 'company:0a1b2c3d-0000-4000-8000-000000000001'),
+      rule('c2', 'company:nonsense'),
+    ],
+    deliver: async () => assert.fail('retired company target must never deliver'),
+  })
   assert.equal((await router.publish(event())).reason, 'unmatched')
-})
-
-test('一家公司送不到，不耽误另一家的：它剩下的等下一轮', async t => {
-  const { make } = await workspace(t), [away, there] = [1, 2].map(n => `0a1b2c3d-0000-4000-8000-00000000000${n}`), asked = []
-  const router = make({ rules: [rule('a', `company:${away}`), rule('b', `company:${there}`, { chatId: 'other' })], peerLeaseMs: 20 })
-  const session = async ({ kind, act, params }) => kind === 'companyEvents' ? act === 'next' ? router.companyNext(params.except) : router.companySettled(params.deliveryId, params.taken) : {}
-  // Each try at the one that is away lasts longer than an event is lent for: what was lent first is due again by then.
-  const bridge = pluginBridge({ session, identity: () => ['test'], allowed: () => true, freshAllows: async () => true, isEnabled: () => true,
-    companies: { list: async () => [], async take({ company }) { asked.push(company); if (asked.length > 20) throw Object.assign(new Error('given up'), { never: true }); if (company === away) { await sleep(40); throw new Error('no answer') } } } })
-  t.after(() => bridge.close())
-  for (const eventId of ['1', '2', '3']) await router.publish(event({ eventId }))
-  await router.publish(event({ eventId: '4', chatId: 'other' }))
-  await bridge.handleResourceNotification({ method: 'linxiq/company-event' })
-  assert.deepEqual(asked, [away, there]); assert.equal((await router.status()).pending, 3)
 })

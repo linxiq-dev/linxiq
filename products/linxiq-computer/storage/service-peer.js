@@ -93,7 +93,7 @@ export function directServices({connect,lookup,enabled,device}) {
   async function open(url) {
     const target=new URL(url)
     if (!enabled() || target.protocol!=='https:') return
-    const service=await lookup(target.hostname)
+    const service=await lookup(target.host.toLowerCase())
     if (!service.device || service.device===device()) return
     const {client}=await connect(service.device)
     if (!direct(client.getStats().mode)) return

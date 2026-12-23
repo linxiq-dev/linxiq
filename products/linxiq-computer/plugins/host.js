@@ -20,14 +20,14 @@ import { isDeepStrictEqual } from 'node:util'
 import { createPluginStore, createPluginRunner } from './runner.js'
 import { pluginStorage } from './paths.js'
 import { createDestinations } from './destinations.js'
-import { exactAgentSource, isCompany, isWake, sourceKey, validWake } from './event-router.js'
+import { exactAgentSource, isWake, sourceKey, validWake } from './event-router.js'
 import { pluginOwnerError, pluginOwnerHint, pluginResourceDiagnostics } from './hints.js'
 import { createPluginLog } from './log.js'
+import { isRetiredPluginId } from './lxp.js'
 import { createWrites, writeName } from './writes.js'
 import { bindingFor, bindingsOf, check, checkBindings, checkPluginPolicy, digest, displayText, emptyPolicy, isId as id, isObject as obj,
-  isPluginId as pluginId, resourceKey, ruleScope, withoutAccess } from './policy.js'
+  isPluginId as pluginId, resourceKey, ruleScope, stripRetiredPolicy, withoutAccess } from './policy.js'
 import { applyHostChange, isHostChange, managedPage, ownPage, plainPage, sharedSections } from './settings-page.js'
-import { companyWechatEventAtSource } from '../company-resident-wechat-source.js'
 import { lookupPluginDirectory } from '../plugin-access-sync.js'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 
@@ -186,52 +186,23 @@ function toLocalUri(uri, key, hostDeviceId) {
  * `resident` ({ runner }): this host keeps the programs of linxiq itself (residents.js), and only those; it trusts
  * `builtinKeys` alone, whatever its policy says. `runner` goes to each runner: how to spawn, and what they may ask.
  */
-export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification, onToolsChanged, onCompanyEvent, onResidentWechat,
+export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification, onToolsChanged,
   makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, makeLog = createPluginLog, builtinKeys = {}, resident }) {
-  const file = join(directory, 'policy.json'), companyWechats = join(directory, 'resident-wechat.json')
-  const wechatState = () => {
-    try { return JSON.parse(readFileSync(companyWechats, 'utf8')) }
-    catch (error) { if (error.code === 'ENOENT') return {}; throw error }
-  }
-  const residentRoute = rule => rule?.id.startsWith('resident-wx-') && rule.pluginId === 'wechat' && rule.name === 'message.received' &&
-    isCompany(rule.targetId) && rule.includeText === true && /^wechat-account:[\w.@-]{1,160}$/.test(rule.accountId) && /^wechat-chat:[\w.@-]{1,160}$/.test(rule.chatId)
+  const file = join(directory, 'policy.json')
   const sameSource = (rule, other, targets = policy.targets) => exactAgentSource(rule, targets) && rule.pluginId === other.pluginId &&
     rule.name === other.name && rule.accountId === other.accountId && rule.chatId === other.chatId
   const sameChat = (rule, other) => sameSource(rule, { pluginId: 'wechat', name: 'message.received', accountId: other.accountId, chatId: other.chatId })
-  const belongs = (rule, binding) => residentRoute(rule) && sameChat(rule, binding) &&
-    rule.id === binding.approvedBindingId && rule.targetId === `company:${binding.companyId}` && binding.sourceDeviceId === deviceId()
-  /** Legacy policies may contain both a direct route and an unactivated company grant.
-   * Never promote the pending grant or silently choose a winner by order. */
   function wechatAssignments() {
-    const groups = new Map(), states = new Map(), blocked = []
+    const groups = new Map(), states = new Map()
     for (const rule of policy.rules.filter(r => exactAgentSource(r, policy.targets))) {
       const k = sourceKey(rule)
       if (!groups.has(k)) groups.set(k, [])
       groups.get(k).push(rule)
     }
-    let active, saved
     for (const rules of groups.values()) {
-      const company = rules.some(residentRoute)
-      if (company && !active) {
-        try { saved = Object.values(wechatState()); active = saved.filter(b => b?.state === 'active' && b.expiresAt > now()) }
-        catch { active = [] }
-      }
-      const live = rules.filter(rule => !residentRoute(rule) || active.some(b => belongs(rule, b)))
-      if (company && (live.length !== 1 || residentRoute(live[0]))) blocked.push(rules[0])
-      for (const rule of rules) {
-        const stopped = !live.includes(rule) && saved?.some(b => b && belongs(rule, b) && (b.state === 'disabled' || b.expiresAt <= now()))
-        states.set(rule.id, !live.includes(rule) ? stopped ? 'disabled' : 'pending' : live.length > 1 ? 'conflict' : 'active')
-      }
+      for (const rule of rules) states.set(rule.id, rules.length > 1 ? 'conflict' : 'active')
     }
-    return { states, blocked }
-  }
-  const currentWechat = binding => {
-    if (!available() || !policy.enabled.includes('wechat')) return false
-    const exact = policy.rules.filter(rule => sameChat(rule, binding))
-    const route = exact.find(rule => belongs(rule, binding))
-    return !!route && receives(policy, instances.get('wechat'), route) && (exact.length === 1 ||
-      binding.state === 'active' && wechatState()[binding.subscriptionId]?.state === 'active' &&
-      wechatAssignments().states.get(route.id) === 'active')
+    return { states, blocked: [] }
   }
 
   const auditFile = join(directory, 'activity.ndjson')
@@ -707,14 +678,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const { resourceId, ...fields } = event
     return { ...fields, chatId: address.resourceId }
   }
-  /**
-   * What plugins here have for the AI companies of the account (company/events.js): linxiq itself fetches it, as an Agent
-   * does (events/next), and settles it once the company has it. A name for what the IDs stand for goes with it, for people.
-   */
-  async function companyEvents(act, params = {}) {
+  /** Personal WeChat cross-device wake queue, reachable only from the signed-in host's bridge. */
+  async function wakeEvents(act, params = {}) {
     check(available(), denied)
-    const named = (key, accountId, chatId) => ({ title: displayText(instances.get(key)?.manifest.title, 60) || key, of: [accountId, chatId].includes('*') ? undefined : digest([accountId, chatId]).slice(0, 24),
-      label: displayText(bindingFor(policy, key, accountId, chatId)?.label, 80) || undefined })
     switch (act) {
       // This private queue is reachable only from the signed-in host's bridge. Never take
       // a caller-supplied chat, account, tool, or policy as authority to send a reply.
@@ -748,83 +714,12 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         audit(verified ? 'reply.verified' : 'reply.unknown', { pluginId:'wechat', peer:digest(peer) })
         return { state: verified ? 'verified' : 'unknown' }
       }
-      case 'residentWechat': {
-        const { op, companyId, serviceId, approvedBindingId, subscriptionId } = params
-        check(typeof onResidentWechat === 'function' && isCompany(`company:${companyId}`) && id(serviceId), denied)
-        if (op === 'owns') return { owned: policy.rules.some(r => residentRoute(r) && r.id === approvedBindingId && r.targetId === 'company:' + companyId) }
-        if (op === 'list') {
-          if (instances.get('wechat')?.state !== 'ready') return { bindings: [], reason: '微信插件尚未就绪，请确认源设备已登录并启用插件。' }
-          const allowed = rule => residentRoute(rule) && rule.targetId === `company:${companyId}` && receives(policy, instances.get('wechat'), rule)
-          if (!policy.rules.some(allowed)) return { bindings: [] }
-          const { accounts } = await discover('wechat')
-          const state = wechatState(), sourceDeviceId = deviceId(), assignments = wechatAssignments()
-          const bindings = policy.rules.flatMap(rule => {
-            if (!allowed(rule)) return []
-            const { accountId, chatId, id: approvedBindingId } = rule
-            const key = `wx-${digest([companyId, serviceId, approvedBindingId, sourceDeviceId]).slice(0, 48)}`
-            const saved = state[key]
-            const blocked = policy.rules.some(other => other.id !== rule.id && sameChat(other, rule)) &&
-              assignments.states.get(rule.id) !== 'active'
-            const available = saved && currentWechat(saved) && saved.expiresAt > now()
-            const account = accounts.find(item => item.id === accountId)
-            const resource = account?.resources.find(item => item.id === chatId)
-            const name = displayText((resource?.label !== chatId && resource?.label) || bindingFor(policy, 'wechat', accountId, chatId)?.label, 80) || undefined
-            const accountName = account?.label !== accountId ? displayText(account?.label, 80) || undefined : undefined
-            return [{ accountId, accountName, chatId, name, approvedBindingId, sourceDeviceId,
-              state: blocked ? 'disabled' : !saved ? 'available' : available ? saved.state : 'disabled',
-              ...(saved && { subscriptionId: key, expiresAt: saved.expiresAt }) }]
-          })
-          return { bindings }
-        }
-        check(id(approvedBindingId), denied)
-        const state = wechatState(), key = `wx-${digest([companyId, serviceId, approvedBindingId, deviceId()]).slice(0, 48)}`
-        const before = state[key]
-        if (op === 'activate') {
-          check(before?.subscriptionId === subscriptionId && key === subscriptionId && before.state !== 'disabled' && before.expiresAt > now() && currentWechat(before), denied)
-          writeFileAtomic(companyWechats, JSON.stringify({ ...state, [key]: { ...before, state: 'active' } }), 0o600)
-          return { state: 'active', subscriptionId }
-        }
-        if (op === 'verifyReply' || op === 'verifyEvent') {
-          check(before?.subscriptionId === subscriptionId && key === subscriptionId && before.state === 'active' && before.expiresAt > now() && currentWechat(before), denied)
-          return before
-        }
-        if (op === 'disconnect') {
-          check(before?.subscriptionId === subscriptionId && key === subscriptionId, denied)
-          writeFileAtomic(companyWechats, JSON.stringify({ ...state, [key]: { ...before, state: 'disabled' } }), 0o600)
-          return { state: 'disabled', subscriptionId }
-        }
-        check(op === 'connect', denied)
-        const route = policy.rules.find(rule => residentRoute(rule) && rule.id === approvedBindingId && rule.targetId === `company:${companyId}`)
-        check(route && (!before || before.state !== 'disabled' && before.expiresAt > now()), denied)
-        const binding = before ?? { companyId, serviceId, approvedBindingId, subscriptionId: key, sourceDeviceId: deviceId(), state: 'active', ownerApproved: true,
-          accountId: route.accountId, chatId: route.chatId, ...(route.chatId.endsWith('@chatroom') ? {} : { senderId: route.chatId }),
-          notBefore: now(), expiresAt: now() + 30 * 86_400_000 }
-        check(currentWechat(binding), denied)
-        if (!before) {
-          check(Object.keys(state).length < 256, '公司微信接入数量已满')
-          writeFileAtomic(companyWechats, JSON.stringify({ ...state, [key]: { ...binding, state: 'pending' } }), 0o600)
-        }
-        return { ...binding, state: 'active', requiresActivation: true }
-      }
-      case 'next': {
-        const given = await destinations?.companyNext(Array.isArray(params.except) ? params.except : [])
-        return given ? { ...given, ...named(given.event.pluginId, given.event.accountId, given.event.chatId) } : null
-      }
-      case 'settled': return { settled: await destinations?.companySettled(params.deliveryId, params.taken === true) === true }
-      // What could begin something in this company, and the plugins that have events but give it none yet.
-      case 'offers': {
-        const able = [...instances.values()].filter(({ manifest }) => policy.enabled.includes(manifest.id) && manifest.events.length), target = `company:${params.company}`
-        const given = destinationPlan(policy).rules.filter(rule => rule.targetId === target)
-        return { events: given.map(rule => ({ plugin: rule.pluginId, name: rule.name, text: rule.includeText, ...named(rule.pluginId, rule.accountId, rule.chatId) })),
-          others: able.filter(({ manifest }) => !given.some(rule => rule.pluginId === manifest.id)).map(({ manifest }) => named(manifest.id).title) }
-      }
       default: throw new Error(denied)
     }
   }
   function destinationPlan(settings) {
     const rules = settings.rules.filter(rule => {
       const item = instances.get(rule.pluginId)
-      if (residentRoute(rule)) return false // This company route never writes an event to the generic delivery queue.
       return settings.enabled.includes(rule.pluginId) && item?.manifest.events.includes(rule.name) && receives(settings, item, rule)
     })
     const used = new Set(rules.map(rule => rule.targetId))
@@ -850,7 +745,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       const manifests = store.list({ onUnavailable(key, { code } = {}) {
         if (!pluginId(key)) return
         unavailable.set(key, code === 'PLUGIN_UNTRUSTED_SIGNER' ? code : 'PLUGIN_INVALID_REVISION')
-      } })
+      } }).filter(manifest => !isRetiredPluginId(manifest.id))
       for (const manifest of manifests) if (!unavailable.has(manifest.id) && !!manifest.resident !== !!resident) unavailable.set(manifest.id, 'PLUGIN_RESIDENT')
       policy = withoutAccess(next, unavailable)
       if (persisted && !isDeepStrictEqual(next, policy)) persist(policy)
@@ -906,29 +801,12 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
             },
             onEvent: async event => {
               if (!available() || generation !== epoch || !manifest.events.includes(event.name)) return false
-              if (key === 'wechat' && event.name === 'message.received' && typeof onResidentWechat === 'function') {
-                for (const binding of Object.values(wechatState())) {
-                  if (binding.state !== 'active' || !currentWechat(binding)) continue
-                  const sourceDeviceId = deviceId()
-                  const envelope = companyWechatEventAtSource(binding, { pluginId: key, ...event }, { sourceDeviceId, now: now() })
-                  if (!envelope) continue
-                  const began = revision
-                  const delivered = await onResidentWechat({ ...envelope, approvedBindingId: binding.approvedBindingId },
-                    () => generation === epoch && currentWechat(binding) && binding.expiresAt > now() && wechatState()[binding.subscriptionId]?.state === 'active')
-                  if (!['ignored', 'accepted'].includes(delivered?.state)) return false
-                  // A grant changed mid-flight must not hand this event to a newly selected
-                  // recipient. Otherwise continue to unrelated, non-Agent notification sinks.
-                  if (revision !== began || generation !== epoch || !currentWechat(binding)) return true
-                  break
-                }
-              }
               const routed = routedEvent(item, event)
               if (!routed) return true
               const result = await destinations?.publish({ ...routed, pluginId: key })
               // This plugin owns its inbound stream. An unselected or stale delivery must not
               // block newer messages or be delivered retroactively after a rule change.
               if (result?.accepted || result?.reason === 'expired') {
-                if (result.queued && policy.rules.some(rule => rule.pluginId === key && isCompany(rule.targetId))) onCompanyEvent?.()
                 audit(result.queued ? 'event.accepted' : 'event.skipped', { pluginId: key, event: digest(event.eventId), count: result.queued, reason:result.reason })
                 return true
               }
@@ -1044,11 +922,17 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     } finally { endTransition() }
   }
   const start = () => serial(async () => {
-    if (existsSync(file)) await load(checkPluginPolicy(JSON.parse(readFileSync(file,'utf8'))), { persisted:true })
-    else await load(emptyPolicy())
+    if (existsSync(file)) {
+      const raw = JSON.parse(readFileSync(file, 'utf8'))
+      const cleaned = stripRetiredPolicy(raw)
+      const checked = checkPluginPolicy(cleaned)
+      await load(checked, { persisted: true })
+      if (!isDeepStrictEqual(raw, cleaned)) persist(policy)
+    } else await load(emptyPolicy())
   })
   /** The person allowed an Agent's writes with a plugin (bridge.js, after they confirmed on their account). Nothing running stops for it. */
   const admitWriter = ({ pluginId: key, peerId, scopes, by }) => serial(async () => {
+    if (isRetiredPluginId(key)) throw pluginOwnerError('PLUGIN_RETIRED')
     const item = instances.get(key)
     check(item && id(peerId) && Array.isArray(scopes), denied)
     // Only what they were asked about, and only as far as the plugin still declares it.
@@ -1082,6 +966,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const { method, params = {}, id: rpcId } = message
     if (rpcId === undefined) return null
     const key = connector.slice(7)
+    if (isRetiredPluginId(key)) throw pluginOwnerError('PLUGIN_RETIRED')
     if (key === 'events') {
       const routes = destinations
       if (method === 'events/cancel') {
@@ -1199,7 +1084,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   async function status() {
     const plugins = [...instances.values()].map(({manifest,state,problem}) => ({
-      id:manifest.id, ...(manifest.id === 'wechat' && { wechatBatch: true, wakeAgent:true }), managed:isManaged(manifest), accessRevision:policyStamp(), version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id), settings:true,
+      id:manifest.id, ...(manifest.id === 'wechat' && { wakeAgent:true }), managed:isManaged(manifest), accessRevision:policyStamp(), version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id), settings:true,
       ...(isV2(manifest) && { manifestVersion:2, title:displayText(manifest.title, 160) || manifest.id, resources:hasResources(manifest) }),
       ...(problem && { problem:pluginOwnerHint(problem) }), ...(manifest.resident && { resident:true }),
       tools:manifest.tools.map(({name,scope,effect,prepares,approval}) => ({name,scope,effect,...(prepares && {prepares}),...(approval && {approval})})), events:manifest.events,
@@ -1261,9 +1146,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const peers = Array.isArray(raw?.peers)
       ? raw.peers.filter(p => obj(p) && id(p.id)).slice(0, 256).map(p => ({ id: p.id, name: displayText(p.name, 128) || p.id }))
       : []
-    const companies = Array.isArray(raw?.companies) ? raw.companies.filter(one => obj(one) && isCompany(`company:${one.id}`)).slice(0, 64) : []
-    return { peers, targets: [...policy.targets.map(({ id: tid, type }) => ({ id: tid, type })),
-      ...companies.map(one => ({ id: `company:${one.id}`, type: 'company', name: displayText(one.name, 60) || 'AI 公司' }))] }
+    return { peers, targets: policy.targets.map(({ id: tid, type }) => ({ id: tid, type })) }
   }
   /**
    * What a plugin's own page decided about its resources and where its events go. Returns what the person has to know when
@@ -1297,14 +1180,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     }
     if (Array.isArray(result.sync.routes)) {
       const targetIds = new Set(next.targets.map(t => t.id))
-      // A settings refresh may replace only the plugin's own routes. The exact resident
-      // grants belong to the permission center and cannot be minted or replaced by sync.
-      next.rules = next.rules.filter(r => r.pluginId !== key || residentRoute(r) || exactAgentSource(r, next.targets))
-      const protectedRoutes = new Set(next.rules.filter(residentRoute).map(r => digest(ruleScope(r))))
-      const isRoute = route => obj(route) && id(route.id) && !route.id.startsWith('resident-wx-') &&
-        !protectedRoutes.has(digest(ruleScope({ ...route, pluginId: key }))) && item.manifest.events.includes(route.name) &&
+      next.rules = next.rules.filter(r => r.pluginId !== key || exactAgentSource(r, next.targets))
+      const isRoute = route => obj(route) && id(route.id) &&
+        item.manifest.events.includes(route.name) &&
         id(route.accountId) && id(route.chatId) && id(route.targetId) &&
-        (route.targetId === 'drop' || route.targetId.startsWith('peer:') || isCompany(route.targetId) || targetIds.has(route.targetId))
+        (route.targetId === 'drop' || route.targetId.startsWith('peer:') || targetIds.has(route.targetId))
       const routes = result.sync.routes.filter(isRoute).slice(0, 512)
       // Its author would never see why these events go nowhere.
       const skipped = result.sync.routes.length - routes.length
@@ -1382,12 +1262,16 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       check(typeof params.sourceDir === 'string' && isAbsolute(params.sourceDir))
       const inspected = store.inspect(params.sourceDir, { receipt:true })
       key = inspected.manifest.id
+      if (isRetiredPluginId(key)) throw pluginOwnerError('PLUGIN_RETIRED')
       expectedDigest = inspected.digest
       if (!!inspected.manifest.resident !== !!resident) throw pluginOwnerError(resident ? 'PLUGIN_NOT_RESIDENT' : 'PLUGIN_RESIDENT')
       check(pluginId(key) && inspected.manifest.tools.every(t => t.name.startsWith(key + '_')), '插件名或工具前缀不合法')
       // The same publisher's other version keeps what the person decided. A write scope it adds is asked when first used.
       keeps = !unavailable.has(key) && store.samePublisher?.(key, params.sourceDir, expectedDigest) === true
-    } else check(pluginId(key))
+    } else {
+      if (action === 'rollback' && isRetiredPluginId(key)) throw pluginOwnerError('PLUGIN_RETIRED')
+      check(pluginId(key))
+    }
     if (action === 'rollback' && !canRollback(key)) throw pluginOwnerError('PLUGIN_NO_ROLLBACK')
     if (!keeps) {
       const known = instances.has(key) || unavailable.has(key)
@@ -1431,7 +1315,6 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       check(!next.rules.some(rule => rule.id === params.id && rule.pluginId !== params.pluginId), '没有这项插件转发')
     }
     if (action === 'route' && isWake(params.targetId)) check(params.centralAccess === true && validWake(params.wake), denied)
-    if (action === 'route' && params.id.startsWith('resident-wx-')) check(params.centralAccess === true && residentRoute(params), denied)
     if (action === 'route' && params.centralAccess === true) check(!next.rules.some(rule => rule.id === params.id), '已有同编号的转发')
     next.rules = next.rules.filter(r => r.id !== params.id)
     if (action === 'route') {
@@ -1439,7 +1322,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       check(item?.manifest.events.includes(params.name),'未声明的事件')
       if (!receives(policy, item, params)) throw pluginOwnerError('PLUGIN_RECEIVE_FIRST')
       if (params.centralAccess === true) {
-        check(params.targetId === 'drop' || residentRoute(params) || (isWake(params.targetId) && validWake(params.wake)) || /^peer:[^\s]{1,251}$/.test(params.targetId) || next.targets.some(t => t.id === params.targetId), '没有这个接收方')
+        check(params.targetId === 'drop' || (isWake(params.targetId) && validWake(params.wake)) || /^peer:[^\s]{1,251}$/.test(params.targetId) || next.targets.some(t => t.id === params.targetId), '没有这个接收方')
         const { centralAccess: _internal, id, pluginId, name, accountId, chatId, targetId, includeText } = params
         if (isWake(targetId)) {
           check(bindingsOf(policy,'wechat').some(b => b.accountId === accountId && b.receiveEvents && !b.readOnly), '请先开启微信新消息报告')
@@ -1450,6 +1333,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   async function admin(action, params = {}) {
     check(!stopped && obj(params))
+    if (isRetiredPluginId(params.id) || isRetiredPluginId(params.pluginId)) throw pluginOwnerError('PLUGIN_RETIRED')
     if (action === 'status') return status()
     if (action === 'resources' && params.directory === true) {
       return lookupPluginDirectory(params.id, await discover(params.id, false, true))
@@ -1542,24 +1426,6 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           editRoute(next, action, params)
           key = undefined
           break
-        case 'wechatBatch': {
-          const rows = params.routes
-          if (key !== 'wechat' || params.centralAccess !== true || !params.expectedRevision || !Array.isArray(rows) ||
-              !rows.length || rows.length > 12 || !policy.enabled.includes('wechat') ||
-              new Set(rows.map(row => row?.chatId)).size !== rows.length) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
-          // A delayed approval must still match live resources, including
-          // plugins that administer their own account bindings.
-          const directory = lookupPluginDirectory('wechat', await discover('wechat', false, true))
-          for (const row of rows) {
-            if (!obj(row) || !id(row.id) || !residentRoute(row) || row.targetId !== rows[0].targetId ||
-                row.accountId !== rows[0].accountId || !Array.isArray(row.replace)) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
-            if (!directory.items.some(r => r.accountId === row.accountId && r.resourceId === row.chatId))
-              throw pluginOwnerError('PLUGIN_RESOURCE_STALE')
-            editRoute(next, 'route', { ...row, centralAccess: true, expectedRevision: params.expectedRevision })
-          }
-          if (next.rules.length > 128) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
-          break
-        }
         default: throw new Error(denied)
       }
       if (action === 'enable' || action === 'disable') await save(next)
@@ -1579,9 +1445,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       return runner.ask(name, params, options)
     },
     tell: (key, name, params) => running(key)?.tell(name, params) === true,
-    /** Something waits for a company now (bridge.js looks with every pulse, in case it was not told). */
     wakeDue: () => available() && destinations?.wakeDue?.() === true,
-    companyDue: () => available() && destinations?.companyDue?.() === true, companyEvents,
+    wakeEvents,
     rpc, peerClosed, revokePeerSubscriptions, unsubscribe, adoptSubscriptions, tellNotices, description, status, policyStamp,
     subscriptionCount: () => totalSubscriptions,
     matchesCatalog: (key, sha256) => store?.matchesArchive?.(key, sha256) === true,

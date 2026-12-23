@@ -12,6 +12,7 @@ pub struct Services {
     state: Option<Value>,
     name: String,
     address: String,
+    slug: String,
     /// The form publishes a command (an MCP server that speaks only stdio) instead of an address.
     command: bool,
     /// The publish form, opened by 发布服务 (always shown while there is nothing published).
@@ -23,7 +24,6 @@ pub struct Services {
     selected_organization: Option<(String, String)>,
 }
 
-const PROTOCOLS: [(&str, &str); 3] = [("http2", "HTTP/2（推荐）"), ("auto", "自动（先试 QUIC）"), ("quic", "QUIC")];
 const CARD_MIN_WIDTH: f32 = 300.0;
 const GAP: f32 = 12.0;
 
@@ -212,13 +212,14 @@ impl Services {
             if let Some(error) = state["shareError"].as_str() {
                 ui.label(RichText::new(error).weak());
             }
-            self.tunnel(ui, &state["tunnel"], busy, &mut send);
+            self.channel_status(ui, &state["channel"], &locals);
         });
         if let Some(message) = send {
             // A publish that worked clears the form (the state that follows says so).
             if message["type"] == "publish" {
                 self.name.clear();
                 self.address.clear();
+                self.slug.clear();
                 self.form = false;
             }
             emit(json!({ "type": "panel-action", "tab": "workbench", "data": message }));
@@ -273,9 +274,22 @@ impl Services {
                 ui.add_space(6.0);
                 publish = (panel::device_action(ui, Icon::Check, "发布", ActionTone::Primary, !busy && ready).clicked() || enter) && ready;
             }
+            ui.add_space(4.0);
+            line(ui, 34.0, |ui| {
+                ui.label(RichText::new("固定短域名").weak().size(12.0));
+                let slug_width = (ui.available_width() - 12.0).clamp(160.0, 260.0);
+                let slug_field = panel::field(ui, &mut self.slug, "可选，如 xiaoshuo（留空自动分配）", slug_width, false, !busy);
+                if ready && slug_field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    publish = true;
+                }
+            });
             if publish {
-                let (name, value) = (self.name.trim(), self.address.trim());
-                *send = Some(if command { json!({ "type": "publish", "name": name, "command": value }) } else { json!({ "type": "publish", "name": name, "url": value }) });
+                let (name, value, slug) = (self.name.trim(), self.address.trim(), self.slug.trim());
+                let mut payload = if command { json!({ "type": "publish", "name": name, "command": value }) } else { json!({ "type": "publish", "name": name, "url": value }) };
+                if !slug.is_empty() {
+                    payload["slug"] = json!(slug);
+                }
+                *send = Some(payload);
             }
             if command {
                 ui.label(RichText::new("填在终端里启动它的那行命令。灵栖先试运行一次，确认它按 MCP 回答，再发布成一个地址：MCP 客户端直接填这个地址（远程 MCP），账号里的电脑也可以用 linxiq service mcp。每个连接会在这台电脑上以你的身份运行一份这条命令。").weak().size(12.0));
@@ -304,6 +318,9 @@ impl Services {
                         panel::chip(ui, label, tone);
                         if card.local.is_some() {
                             panel::chip(ui, "本机", Tone::Accent);
+                        }
+                        if card.get("directPaths").as_array().is_some_and(|paths| !paths.is_empty()) {
+                            panel::chip(ui, "支持直连", Tone::Success);
                         }
                     });
                     if auto_url.is_none() {
@@ -513,31 +530,20 @@ impl Services {
         });
     }
 
-    /// The tunnel: how it connects, and the choice of protocol.
-    fn tunnel(&mut self, ui: &mut egui::Ui, tunnel: &Value, busy: bool, send: &mut Option<Value>) {
+    /// Domestic streaming channel and direct-connect status, in plain language only.
+    fn channel_status(&self, ui: &mut egui::Ui, channel: &Value, locals: &[Value]) {
         ui.add_space(6.0);
-        let current = tunnel["protocol"].as_str().unwrap_or("http2").to_string();
-        let mut chosen = current.clone();
-        line(ui, 34.0, |ui| {
-            let connected = &tunnel["connected"];
-            let state = if tunnel["running"] != true { "隧道：没有本机服务时不运行".to_string() }
-                else if tunnel["connections"].as_u64().unwrap_or(0) > 0 {
-                    format!("隧道：已连接 {} 条 · {} · {}", tunnel["connections"], connected["protocol"].as_str().unwrap_or("?"), connected["location"].as_str().unwrap_or("?"))
-                } else { "隧道：正在连接…".to_string() };
+        let direct_ready = locals.iter().any(|item| item["directPaths"].as_array().is_some_and(|paths| !paths.is_empty()));
+        line(ui, 28.0, |ui| {
+            let state = if channel["running"] != true {
+                "服务通道：没有本机服务时不运行"
+            } else if channel["connected"] == true {
+                if direct_ready { "服务通道：中继在线 · 已开启浏览器优先直连" }
+                else { "服务通道：中继在线" }
+            } else {
+                "服务通道：正在连接中继…"
+            };
             ui.label(RichText::new(state).weak().size(12.0));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = PROTOCOLS.iter().find(|(key, _)| *key == chosen).map_or(chosen.clone(), |(_, label)| label.to_string());
-                ui.add_enabled_ui(!busy, |ui| {
-                    let combo = egui::ComboBox::from_id_salt("service_protocol").selected_text(label).show_ui(ui, |ui| {
-                        for (key, label) in PROTOCOLS { ui.selectable_value(&mut chosen, key.to_string(), label); }
-                    });
-                    named(&combo.response, "隧道协议");
-                    combo.response.on_hover_text("HTTP/2 走 TCP，在国内网络上通常更稳；QUIC 走 UDP，常被限速、空闲时容易断开。改了立即重连，已打开的页面会断一下。");
-                });
-            });
         });
-        if chosen != current {
-            *send = Some(json!({ "type": "protocol", "protocol": chosen }));
-        }
     }
 }

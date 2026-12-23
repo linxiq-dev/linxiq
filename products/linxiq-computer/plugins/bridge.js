@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { createPluginHost, UNKNOWN_END } from './host.js'
 import { pluginOwnerError, pluginOwnerHint } from './hints.js'
 import { createDistribution } from './catalog.js'
+import { isRetiredPluginId } from './lxp.js'
 import { resolveAccountFolder } from './paths.js'
 import { digest } from './policy.js'
 
@@ -14,8 +15,6 @@ const UPDATED = 'notifications/resources/updated'
 /** Requests that only end subscriptions. */
 const LETS_GO = new Set(['peerClosed', 'revokePeer', 'unsubscribe'])
 export const TOOLS_CHANGED = 'notifications/tools/list_changed'
-/** A plugin here has something for an AI company (company/events.js). */
-const COMPANY_EVENT = 'linxiq/company-event'
 
 /**
  * The folder of one account's plugins. Earlier versions named it by the whole hash, so long that on some Windows
@@ -38,7 +37,7 @@ function accountFolder(home, scope) {
 
 // The service never opens the interactive user's policy, credentials, store or plugin executables.
 // Only this module, on the signed-in user's side of session-link, owns the instances.
-export function userPluginSession({ home, create = createPluginHost, now = Date.now, distribution = createDistribution(), onNotify, onResidentWechat }) {
+export function userPluginSession({ home, create = createPluginHost, now = Date.now, distribution = createDistribution(), onNotify }) {
   let instance, instanceId, scope, ready, directory, expires = 0, permits = false, hostDeviceId
   let switchTask = Promise.resolve()
   const live = () => permits && expires > now()
@@ -70,10 +69,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
         scope = req.scope
         instanceId = randomUUID()
         instance = create({ directory, enabled: live, builtinKeys: distribution.builtinKeys, deviceId: () => hostDeviceId,
-          onResourceNotification: event => onNotify?.(event), onToolsChanged: () => onNotify?.({ method: TOOLS_CHANGED }),
-          onResidentWechat: onResidentWechat && ((envelope, permitted) =>
-            onResidentWechat({ ...envelope, accountScope: req.scope }, () => scope === req.scope && live() && permitted())),
-          onCompanyEvent: () => onNotify?.({ method: COMPANY_EVENT }) })
+          onResourceNotification: event => onNotify?.(event), onToolsChanged: () => onNotify?.({ method: TOOLS_CHANGED }) })
         ready = instance.start().then(() => true, () => false)
       }
       return instance
@@ -90,7 +86,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
       throw Error('插件未配置')
     }
     // Which one answers: a new one knows nothing of the subscriptions the last one had (pluginBridge restore).
-    if (req.kind === 'pulse') { active.tellNotices?.(); return { instance: instanceId, ...(active.wakeDue?.() && { wakeDue:true }), ...(active.companyDue?.() && { companyDue: true }) } }
+    if (req.kind === 'pulse') { active.tellNotices?.(); return { instance: instanceId, ...(active.wakeDue?.() && { wakeDue:true }) } }
     // After what was sent before it (adoptSubscriptions, a subscribe), which waits for the plugins: those would come back for nobody.
     if (LETS_GO.has(req.kind)) await ready
     if (req.kind === 'peerClosed') { await active.peerClosed?.(req.peer, req.connectionId ?? ''); return { ok: true } }
@@ -110,7 +106,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
     if (!live()) throw Error('插件已暂停')
     if (req.kind === 'adoptSubscriptions') return active.adoptSubscriptions(req.items)
     if (req.kind === 'describe') return active.description(req.peer)
-    if (req.kind === 'companyEvents') return active.companyEvents(req.act, req.params)
+    if (req.kind === 'wakeEvents') return active.wakeEvents(req.act, req.params)
     if (req.kind === 'rpc') {
       const stamp = active.policyStamp()
       if (!stamp) throw forbidden()
@@ -130,11 +126,9 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
  * away, which `onSubscriptionsEnded([{ peer, connectionId, connector, uri }])` is for telling.
  * `confirm({ peer, ask, signal })` has the person allow one write on their account and resolves { by }, or throws
  * NOT_CONFIRMED with what to tell the Agent. `residents` (residents.js) are linxiq's own programs among the plugins: they
- * stay usable while the person has taken over the desktop (`enabled` says when). `companies` ({ list, take }): the account's
- * AI companies, to choose one for a plugin's events, and where such an event goes; take() resolves once it is safely on its
- * way, or throws, with `never` where asking again is of no use.
+ * stay usable while the person has taken over the desktop (`enabled` says when).
  */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, autoAdmitStandingWrites, directWatchReply, authorizeOwner, centralOwner = false, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, companies, beforeCompanyWechatWrite, onWake }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, autoAdmitStandingWrites, directWatchReply, authorizeOwner, centralOwner = false, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, onWake }) {
   let ownerRevision = 0
   const scope = () => {
     const key = identity()
@@ -187,32 +181,14 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
         await restore(host, state[host]).catch(() => {}) // tried again with the next pulse
         for (const [key, event] of [...owed]) if (hostOf(event.pluginId) === host) { owed.delete(key); void push(event).catch(() => {}) }
       }
-      if (state?.companyDue) void fetchEvents()
       if (state?.wakeDue && onWake && key === scope()) {
         const invoke = (act, params) => {
           if (scope() !== key || !isEnabled()) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
-          return send({ kind:'companyEvents', act, params })
+          return send({ kind:'wakeEvents', act, params })
         }
         void onWake(invoke, () => key === scope() && isEnabled()).catch(() => {})
       }
     } else if (last) { last = null; await session({ kind:'disconnect' }) }
-  }
-  /** Brings the companies what waits for them, one after the other. What is not settled comes again (event-router.js). One
-   *  that cannot be had now, which may take its time to show, holds up none of the others: the rest of its own waits too. */
-  let fetching, again = false
-  function fetchEvents() {
-    again = true
-    return fetching ??= (async () => {
-      while (again && companies) {
-        again = false
-        const except = []
-        for (let given; (given = await send({ kind:'companyEvents', act:'next', params:{ except } }));) {
-          const taken = await companies.take(given).then(() => true, error => error?.never === true ? false : undefined)
-          if (taken === undefined) except.push(given.company)
-          else await send({ kind:'companyEvents', act:'settled', params:{ deliveryId:given.deliveryId, taken } })
-        }
-      }
-    })().catch(() => {}).finally(() => { fetching = undefined })
   }
   const timer = setInterval(() => void pulse().catch(() => {}), 4000)
   timer.unref()
@@ -313,12 +289,6 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       // The person's session ended under the call (Windows signed out): the plugin may have carried it out.
       const unknown = () => ({ jsonrpc:'2.0', id:message.id, result:{ isError:true, content:[{ type:'text', text:UNKNOWN_END }] } })
       const ask = async sent => {
-        const requestId = message?.params?._meta?.['linxiq.com/requestId']
-        if (beforeCompanyWechatWrite && connector === 'plugin:wechat' && message?.method === 'tools/call' &&
-          message.params?.name === 'wechat_send' && /^wx:[0-9a-f]{64}$/.test(requestId)) {
-          await beforeCompanyWechatWrite(requestId, message.params.arguments)
-          if (!permitted()) throw forbidden()
-        }
         return send(sent).catch(cause => {
           if (cause?.sent === true && message?.method === 'tools/call') return unknown()
           // The host refuses like this while plugins start again.
@@ -387,35 +357,26 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       if (!active(event.pluginId)) { if (event.method === UPDATED) for (const target of event.targets ?? []) owe(event, target); return }
       if (event.method === UPDATED && Array.isArray(event.targets)) { await push(event); return }
       if (event.method === TOOLS_CHANGED) { await onToolsChanged?.(); return }
-      if (event.method === COMPANY_EVENT) { await fetchEvents(); return }
       if (event.method === 'notifications/resources/list_changed') {
         await onResourceNotification?.(event)
       }
     },
-    /** What plugins here can begin in this company; nothing while they are away. */
-    companyOffers: company => send({ kind:'companyEvents', act:'offers', params:{ company } }).catch(() => null),
-    /** Only the authenticated host can call these. Neither is exposed through control or Agent tools. */
-    residentWechatScope: expected => !!expected && scope() === expected && isEnabled(),
-    residentWechat: params => send({ kind: 'companyEvents', act: 'residentWechat', params }),
     async applyAccess(operation, { reduction = false, expectedRevision } = {}) {
       const current = scope(), { action, pluginId, resources, peerId, rule, event, accountId, resourceId, targetId, includeText, replace } = operation ?? {}
+      if (isRetiredPluginId(pluginId)) throw pluginOwnerError('PLUGIN_RETIRED')
       if (!current || typeof pluginId !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(pluginId)) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
       if (replace !== undefined && (action !== 'route' || typeof event !== 'string' || !event ||
           accountId === '*' || resourceId === '*' || !Array.isArray(replace) || replace.length > 128 ||
           !replace.every(id => typeof id === 'string' && /^[^\s\p{C}]{1,256}$/u.test(id)) ||
           new Set(replace).size !== replace.length)) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
       if (replace?.length && !expectedRevision) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
-      const params = action === 'wechatBatch' && !reduction && expectedRevision && pluginId === 'wechat' && Array.isArray(operation.routes) ?
-        { id: pluginId, centralAccess: true, routes: operation.routes.map(row => ({
-          id: 'resident-wx-' + row.rule, pluginId: row.pluginId, name: row.event, accountId: row.accountId,
-          chatId: row.resourceId, targetId: row.targetId, includeText: row.includeText, replace: row.replace,
-        })) } :
+      const params =
         action === 'enable' && !reduction || action === 'disable' ? { id: pluginId, centralAccess: true } :
         action === 'bind' && Array.isArray(resources) ? { id: pluginId, resources, centralAccess: true, restrictAccess: reduction } :
         action === 'revoke' && typeof peerId === 'string' ? { pluginId, peerId, centralAccess: true } :
         action === 'unroute' && typeof rule === 'string' ? { id: rule, pluginId, centralAccess: true } :
-        action === 'route' && !reduction && [rule, event, accountId, resourceId, targetId].every(value => typeof value === 'string') ?
-          { id: targetId.startsWith('company:') ? `resident-wx-${rule}` : rule, pluginId, name: event, accountId, chatId: resourceId, targetId,
+        action === 'route' && !reduction && [rule, event, accountId, resourceId, targetId].every(value => typeof value === 'string') && !targetId.startsWith('company:') ?
+          { id: rule, pluginId, name: event, accountId, chatId: resourceId, targetId,
             includeText: includeText === true, centralAccess: true, ...(operation.wake && { wake:operation.wake }), ...(replace !== undefined && { replace: [...replace] }) } : undefined
       if (!params) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
       ++ownerRevision
@@ -428,13 +389,11 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       // This flag is supplied only by the bridge, not the control pipe or the window payload.
       const { centralAccess: _internal, restrictAccess: _restrict, expectedRevision: _expected, ...given } = params
       params = given
-      if (action === 'wechatBatch') throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+      if (isRetiredPluginId(params.id) || isRetiredPluginId(params.pluginId)) throw pluginOwnerError('PLUGIN_RETIRED')
       if (centralOwner && (['configure', 'enable', 'route'].includes(action) || (action === 'bind' && params.resources?.length))) {
         throw Object.assign(new Error('请到 Remote 的权限中心 → 插件授权，启用插件或开放具体账号与资源'), { code: 'PERMISSION_CENTER_REQUIRED' })
       }
-      // Which companies there are is linxiq's to say, not the window's.
       if (centralOwner && ['settingsGet', 'settingsSet'].includes(action)) params = { ...params, centralAccess: true }
-      if (['settingsGet', 'settingsSet'].includes(action) && companies) params = { ...params, context:{ ...params.context, companies:await companies.list().catch(() => []) } }
       if (action === 'peers') {
         if (!key || !active()) return {items:[]}
         const result=await peers()

@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createPages } from '../products/linxiq-computer/company/pages.js'
+import { createPages } from '../products/linxiq-computer/pages.js'
 import { createCanvas, DRAWINGS, noteOf, ON_SCREEN } from '../products/linxiq-computer/canvas.js'
 import { cardOf } from '../products/linxiq-computer/canvas/markdown.js'
 import { strokesOf } from '../products/linxiq-computer/canvas/marks.js'
@@ -130,7 +130,7 @@ test('notes and answers are there again after a restart, in a file of the person
   const before = fixture({ folder })
   await before.call({ id: 'open', text: '还没回答', buttons: ['好'] })
   await before.call({ id: 'done', text: '回答过', buttons: ['好'] }); before.press('done', { button: '好' }); await turn()
-  before.notes.put({ id: 'company', text: '有一件活等你验收' })
+  before.notes.put({ id: 'notice', text: '有一件活等你验收' })
   before.notes.close(); before.pages.stop()
   if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600)
   assert.doesNotMatch(readFileSync(file, 'utf8'), /验收/, 'linxiq asks again by itself')
@@ -287,7 +287,7 @@ test('an Agent cannot press a note: not by its process, and a note does not hold
   rows.push({ ...row(700, 80, '灵栖'), layer: 120 })
   assert.equal(await guard(whole), false, 'nor does what the tray draws on a Mac')
   rows.push(row(500, 72, 'linxiq-pages'))
-  assert.ok(await guard(whole), 'the company’s window is a window of linxiq like the others')
+  assert.ok(await guard(whole), 'a desktop web window is a window of linxiq like the others')
 })
 
 test('a note that comes up in the middle of an Agent’s input takes none of it; a program that does not answer is started again first', async () => {

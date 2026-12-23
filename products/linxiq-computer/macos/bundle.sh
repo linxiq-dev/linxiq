@@ -45,7 +45,7 @@ view="$root/products/linxiq-computer/view/target/release/linxiq-view"
 mcp="$root/products/linxiq-computer/mcp/target/release/linxiq-mcp"
 # The desktop pet's window (pet.js); its character frames are not bundled, they download when switched on.
 pet="$root/products/linxiq-computer/pet/target/release/linxiq-pet"
-# The company's window and the canvas Agents draw on (company/pages.js).
+# Desktop web windows and the canvas Agents draw on (pages.js).
 pages="$root/products/linxiq-computer/pages/target/release/linxiq-pages"
 screen="$root/products/dsh-screen/target/release/dsh-screen"
 if [ "$mode" = --update ]; then
@@ -141,7 +141,7 @@ cat > "$helper/Contents/Info.plist" <<PLIST
   <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
-# The company's window is an app of its own too: in the Dock while it is open, and never taken for linxiq itself.
+# linxiq-pages is an app of its own too, never taken for linxiq itself.
 pages_app="$app/Contents/Helpers/linxiq-pages.app/Contents"
 mkdir -p "$pages_app/MacOS" "$pages_app/Resources"
 cp "$pages" "$pages_app/MacOS/"

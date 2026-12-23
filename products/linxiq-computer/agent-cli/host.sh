@@ -6,7 +6,7 @@
 #   curl -fsSL __LINXIQ_SERVER__/install/host.sh | sh
 #       不带加入码：显示确认码，在任意一台已登录的灵栖或浏览器里批准。再运行一次就是升级。
 #   ... | sh -s -- --name <在灵栖里显示的名称>
-#   ... | sh -s -- --share-with mine --access full   接入并申请本人设备与公司使用，首次扩大范围需邮件确认
+#   ... | sh -s -- --share-with mine --access full   接入并申请本人设备使用，首次扩大范围需邮件确认
 #   ... | sh -s -- --uninstall [--purge]        停止并移除；加 --purge 连同这台电脑的登录一起删除
 #
 # 装到 ~/.linxiq/app（灵栖自带的 Node.js 和程序），登录和设置在 ~/.local/share/linxiq，命令是 linxiq。
@@ -28,7 +28,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --code) [ $# -ge 2 ] || die '--code 后面要写加入码'; code=$2; shift 2 ;;
     --name) [ $# -ge 2 ] || die '--name 后面要写名称'; name=$2; shift 2 ;;
-    --share-with) case ${2:-} in mine|devices|companies|off) agent_share=$2 ;; *) die '请选择 mine、devices、companies 或 off' ;; esac; shift 2 ;;
+    --share-with) case ${2:-} in mine|devices|off) agent_share=$2 ;; *) die '请选择 mine、devices 或 off' ;; esac; shift 2 ;;
     --access) case ${2:-} in read|folder|full) agent_access=$2 ;; *) die '请选择 read、folder 或 full' ;; esac; shift 2 ;;
     --uninstall) uninstall=1; shift ;;
     --purge) purge=1; shift ;;

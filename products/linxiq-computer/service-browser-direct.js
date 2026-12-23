@@ -7,12 +7,8 @@ const WINDOW = 128 * 1024
 const CHUNK = 16 * 1024
 const PEERS = 4
 const LEASE = 4_500
-const delay = (ms, signal) => new Promise(resolve => {
-  if (signal.aborted) { resolve(); return }
-  const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); resolve() }
-  const timer = setTimeout(finish, ms).unref()
-  signal.addEventListener('abort', finish, { once: true })
-})
+const HEARTBEAT_MS = 3_000
+const SESSION_MS = 10 * 60_000
 
 const lan = new BlockList()
 lan.addSubnet('10.0.0.0', 8)
@@ -118,109 +114,197 @@ function serveResources(channel, binding, gateway, end) {
   return close
 }
 
-/** Owns the authenticated host signaling poll and all DataChannels for the current account. */
-export function startBrowserDirectHost({ call, gateway, addresses = browserLanAddresses, iceServers = [{ urls: 'stun:stun.l.google.com:19302' }] }) {
-  const peers = new Map(), stop = new AbortController()
-  const path = '/api/v1/services/browser-direct'
-  const post = (body, signal) => call('POST', path, body, { signal: AbortSignal.any([stop.signal, signal]) })
+/**
+ * WebRTC DataChannel bridge for the domestic workbench WSS (`rtc.offer` / `rtc.answer` / `rtc.candidates` /
+ * `rtc.connected` / `rtc.close`). Keeps Werift passive ICE-Lite, 128 KiB credit / 16 KiB frame resource serving,
+ * `service-direct-resource.js` allowlist guard, 4.5s handshake lease, `expiresAt` expiry, and instant revocation.
+ */
+export function createBrowserDirectBridge({
+  gateway,
+  addresses = browserLanAddresses,
+  iceServers = [{ urls: 'stun:stun.l.google.com:19302' }],
+  now = Date.now,
+  heartbeatMs = HEARTBEAT_MS,
+  sessionMs = SESSION_MS,
+  createPeerConnection = options => new RTCPeerConnection(options),
+}) {
+  const peers = new Map()
+  let closed = false
 
-  function open(binding) {
+  function expiryMs(raw) {
+    if (!Number.isSafeInteger(raw) || raw <= 0) return now() + LEASE
+    // Accept both unix milliseconds (> 1e12) and unix seconds.
+    return raw < 1e12 ? raw * 1000 : raw
+  }
+
+  function onOffer(offer, send) {
+    if (closed || !offer?.id || peers.has(offer.id) || peers.size >= PEERS) return false
+    const binding = {
+      id: offer.id,
+      service: offer.service,
+      host: offer.host,
+      version: offer.version,
+      user: offer.user,
+      sdp: offer.sdp,
+      expiresAt: expiryMs(offer.expiresAt),
+    }
+    if (binding.expiresAt <= now() || !gateway.directRoute(binding)) return false
     const iface = addresses()
-    if (!iface.udp4 && !iface.udp6) return
-    const pc = new RTCPeerConnection({ iceLite: true, iceStunWithIceLite: iceServers.length > 0, iceStunGatherTimeout: 0.23, iceServers,
-      iceUseIpv4: !!iface.udp4, iceUseIpv6: !!iface.udp6, iceInterfaceAddresses: iface, iceUseLinkLocalAddress: false,
-      iceAdditionalHostAddresses: Object.values(iface), maxMessageSize: CHUNK + 4, bundlePolicy: 'max-bundle' })
+    if (!iface.udp4 && !iface.udp6) return false
+
+    const pc = createPeerConnection({
+      iceLite: true,
+      iceStunWithIceLite: iceServers.length > 0,
+      iceStunGatherTimeout: 0.23,
+      iceServers,
+      iceUseIpv4: !!iface.udp4,
+      iceUseIpv6: !!iface.udp6,
+      iceInterfaceAddresses: iface,
+      iceUseLinkLocalAddress: false,
+      iceAdditionalHostAddresses: Object.values(iface),
+      maxMessageSize: CHUNK + 4,
+      bundlePolicy: 'max-bundle',
+    })
     const controller = new AbortController()
-    const state = { binding, controller, keepUntil: performance.now() + LEASE }
+    const state = {
+      binding,
+      pc,
+      controller,
+      connected: false,
+      handshakeUntil: now() + LEASE,
+      pendingRemoteCandidates: Array.isArray(offer.candidates) ? [...offer.candidates] : [],
+      remoteReady: false,
+    }
     peers.set(binding.id, state)
+
     const end = (notify = true) => {
       if (controller.signal.aborted) return
-      controller.abort(); clearTimeout(state.gatherTimer)
+      controller.abort()
+      clearTimeout(state.gatherTimer)
+      clearInterval(state.heartbeatTimer)
       state.shutdown?.()
       peers.delete(binding.id)
       void pc.close().catch(() => {})
-      if (notify && !stop.signal.aborted) void post({ op: 'close', id: binding.id }, AbortSignal.timeout(1200)).catch(() => {})
+      if (notify && !closed) {
+        try { send({ t: 'rtc.close', id: binding.id }) } catch { /* ignore */ }
+      }
     }
     state.end = end
-    pc.connectionStateChange.subscribe(value => { if (value === 'failed' || value === 'closed') end() })
+
+    const markConnected = () => {
+      if (state.connected || controller.signal.aborted) return
+      state.connected = true
+      // The server issues a short handshake ticket in rtc.offer (4s) and extends the live session
+      // to sessionMs (10 min) once the browser confirms. Upgrade the local cap accordingly; server
+      // rtc.close and local gateway.directRoute() still enforce immediate revocation.
+      binding.expiresAt = Math.max(binding.expiresAt, now() + sessionMs)
+      if (send({ t: 'rtc.connected', id: binding.id }) === false) { end(false); return }
+      state.heartbeatTimer = setInterval(() => {
+        if (controller.signal.aborted) return
+        if (binding.expiresAt <= now() || !gateway.directRoute(binding)) { end(true); return }
+        if (send({ t: 'rtc.connected', id: binding.id }) === false) end(false)
+      }, heartbeatMs).unref()
+    }
+
+    pc.connectionStateChange.subscribe(value => {
+      if (value === 'connected') markConnected()
+      else if (value === 'failed' || value === 'closed') end()
+    })
+
     pc.onDataChannel.subscribe(channel => {
       if (state.shutdown || channel.label !== PROTOCOL || channel.protocol !== PROTOCOL || !channel.ordered ||
-          channel.maxPacketLifeTime != null || channel.maxRetransmits != null || !gateway.directRoute(binding)) { end(); return }
+          channel.maxPacketLifeTime != null || channel.maxRetransmits != null || !gateway.directRoute(binding)) {
+        end()
+        return
+      }
+      markConnected()
       state.shutdown = serveResources(channel, binding, gateway, end)
     })
+
     const queued = [], sent = new Set()
-    let answer, publishing = false
-    const publish = async () => {
-      if (!answer || publishing || controller.signal.aborted || (!state.first && !queued.length)) return
-      publishing = true
-      try {
-        while (!controller.signal.aborted && (state.first || queued.length)) {
-          const sdp = state.first ? answer : undefined
-          state.first = false
-          await post({ op: 'signal', id: binding.id, ...(sdp && { sdp }), candidates: queued.splice(0) },
-            AbortSignal.any([controller.signal, AbortSignal.timeout(1200)]))
-        }
-      } catch { end() } finally { publishing = false }
+    let answer, sentAnswer = false
+    const flushSignals = () => {
+      if (!answer || controller.signal.aborted) return
+      if (!sentAnswer) {
+        sentAnswer = true
+        const batch = queued.splice(0, 16)
+        if (send({ t: 'rtc.answer', id: binding.id, sdp: answer, candidates: batch }) === false) { end(false); return }
+      }
+      while (queued.length && !controller.signal.aborted) {
+        const batch = queued.splice(0, 16)
+        if (send({ t: 'rtc.candidates', id: binding.id, candidates: batch }) === false) { end(false); return }
+      }
     }
+
     pc.onIceCandidate.subscribe(candidate => {
       if (!candidate || sent.size >= 16 || controller.signal.aborted) return
-      const { candidate: line, sdpMid, sdpMLineIndex } = candidate.toJSON()
+      const { candidate: line, sdpMLineIndex } = candidate.toJSON()
       const parts = line.split(' '), address = parts[4]
       if (sdpMLineIndex !== 0 || !isIP(address) || !['host', 'srflx'].includes(parts[7]) ||
-          parts[7] === 'host' && !Object.values(iface).includes(address) || sent.has(line)) return
+          (parts[7] === 'host' && !Object.values(iface).includes(address)) || sent.has(line)) return
       sent.add(line)
-      queued.push({ candidate: line, sdpMid, sdpMLineIndex })
-      state.gatherTimer ??= setTimeout(() => { state.gatherTimer = undefined; void publish() }, 15).unref()
+      queued.push(line)
+      state.gatherTimer ??= setTimeout(() => { state.gatherTimer = undefined; flushSignals() }, 15).unref()
     })
+
     void (async () => {
       try {
         await pc.setRemoteDescription({ type: 'offer', sdp: binding.sdp })
+        state.remoteReady = true
+        for (const line of state.pendingRemoteCandidates.splice(0)) {
+          if (controller.signal.aborted) return
+          await pc.addIceCandidate({ candidate: line, sdpMid: '0', sdpMLineIndex: 0 }).catch(() => {})
+        }
         const local = await pc.createAnswer()
-        // Offer/answer do not carry ICE addresses. The browser initiates ICE checks, including LAN checks;
-        // incoming authenticated STUN checks teach the passive host its peer-reflexive address.
         answer = local.sdp.replace(/^a=(?:candidate:.*|end-of-candidates)\r?\n/gm, '')
-        state.first = true
         const ready = pc.setLocalDescription(local)
-        void publish()
+        flushSignals()
         await ready
-      } catch { end() }
+      } catch {
+        end()
+      }
     })()
+    return true
+  }
+
+  function onCandidates(msg) {
+    const state = peers.get(msg?.id)
+    if (!state || state.controller.signal.aborted || !Array.isArray(msg.candidates)) return
+    for (const line of msg.candidates) {
+      if (!state.remoteReady) state.pendingRemoteCandidates.push(line)
+      else void state.pc.addIceCandidate({ candidate: line, sdpMid: '0', sdpMLineIndex: 0 }).catch(() => {})
+    }
+  }
+
+  function onClose(id) {
+    peers.get(id)?.end(false)
   }
 
   const checkLocal = () => {
-    for (const state of peers.values()) if (state.keepUntil <= performance.now() || !gateway.directRoute(state.binding)) state.end()
-  }
-  const timer = setInterval(checkLocal, 250).unref()
-  void (async () => {
-    let rev = ''
-    while (!stop.signal.aborted) {
-      try {
-        const view = await post({ op: 'poll', rev }, AbortSignal.timeout(peers.size ? 5_000 : 24_000))
-        if (stop.signal.aborted) return
-        rev = view.rev
-        const received = new Set(view.items.map(item => item.id))
-        for (const [id, state] of peers) if (!received.has(id)) state.end(false)
-        for (const item of view.items) {
-          const state = peers.get(item.id)
-          if (state) state.keepUntil = performance.now() + LEASE
-          else if (item.sdp && peers.size < PEERS && gateway.directRoute(item)) open(item)
-        }
-        checkLocal()
-      } catch {
-        for (const state of peers.values()) state.end(false)
-        rev = ''
-        await delay(2500, stop.signal)
+    const at = now()
+    for (const state of [...peers.values()]) {
+      if (state.binding.expiresAt <= at || (!state.connected && state.handshakeUntil <= at) || !gateway.directRoute(state.binding)) {
+        state.end(true)
       }
     }
-  })()
+  }
+  const timer = setInterval(checkLocal, 250).unref()
+
   return {
+    onOffer,
+    onCandidates,
+    onClose,
     check: checkLocal,
-    revoke(id) {
-      for (const state of peers.values()) if (state.binding.service === id) state.end()
+    revoke(serviceId) {
+      for (const state of [...peers.values()]) {
+        if (state.binding.service === serviceId) state.end(true)
+      }
     },
+    stats: () => ({ peers: peers.size }),
     close() {
-      stop.abort(); clearInterval(timer)
-      for (const state of peers.values()) state.end(false)
+      closed = true
+      clearInterval(timer)
+      for (const state of [...peers.values()]) state.end(false)
     },
   }
 }

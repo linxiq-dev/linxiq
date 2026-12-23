@@ -91,7 +91,7 @@ impl Agents {
                 self.policy_revision = revision;
                 self.policy = self.policy_device.as_ref().map(|_| {
                     if sharing["policy"].is_object() { sharing["policy"].clone() }
-                    else { json!({"remote": true, "company": false, "access": "full", "programs": {}}) }
+                    else { json!({"remote": true, "access": "full", "programs": {}}) }
                 });
             }
             self.state = Some(message);
@@ -130,7 +130,6 @@ impl Agents {
                     let mut remote = policy["remote"].as_bool().unwrap_or(false);
                     ui.checkbox(&mut remote, "允许本人其他设备调用");
                     policy["remote"] = json!(remote);
-                    policy["company"] = json!(false);
                     ui.horizontal_wrapped(|ui| {
                         ui.label("默认权限");
                         for (id, label) in [("full","完全访问"), ("folder","限工作区"), ("read","只读")] {
@@ -406,7 +405,7 @@ impl Agents {
 mod tests {
     use super::*;
     #[test]
-    fn company_dispatch_is_distinct_from_tool_setup() {
+    fn agent_dispatch_is_distinct_from_tool_setup() {
         let installed = json!({"id":"editor", "state":"ready"});
         let unavailable = json!([{"id":"muse","reason":"请先登录 Muse"}]);
         assert_eq!(dispatch_status(&unavailable, &json!({"id":"muse"})), "请先登录 Muse");

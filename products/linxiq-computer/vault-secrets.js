@@ -228,7 +228,6 @@ export class SecretUses {
     this.pending.push({ id: randomUUID().replaceAll('-', '').slice(0, 16), at: Date.now(), device: this.device(), agent: String(agent ?? '').slice(0, 80),
       secret, name, mode, ...(host ? { host: String(host).slice(0, 200) } : {}), ...(command ? { command: String(command).slice(0, 160) } : {}),
       ...(amount ? { amount: String(amount).slice(0, 40) } : {}), ok: ok === true, ...(refused ? { refused: String(refused).slice(0, 120) } : {}) })
-    // Company uses have their own durable audit. Never copy them into the personal vault.
     if (!this.vault) { if (this.pending.length > KEEP) this.pending.shift(); return }
     clearTimeout(this.timer)
     this.timer = setTimeout(() => void this.flush().catch(error => this.log(`vault: secret uses not written (${error.code ?? error.message})`)), this.delayMs)

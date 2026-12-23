@@ -23,7 +23,7 @@ const OTHER = '#64748b'
 /** The colours of the Agent that calls itself `name` (and is the program `assistant`): { dot: [from, to], dark: [from, to] }. */
 export function agentLook(name, assistant = '') {
   const said = `${assistant} ${name ?? ''}`
-  if (/codex|chatgpt|openai|^\s*(?:灵栖|linxiq)|AI 公司/i.test(said)) return { dot: BRAND, dark: BRAND }
+  if (/codex|chatgpt|openai|^\s*(?:灵栖|linxiq)/i.test(said)) return { dot: BRAND, dark: BRAND }
   const [, light = OTHER, dark = light] = AGENTS.find(([pattern]) => pattern.test(said)) ?? []
   return { dot: [light, light], dark: [dark, dark] }
 }

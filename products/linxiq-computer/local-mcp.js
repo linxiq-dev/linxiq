@@ -5,7 +5,6 @@
  *   link_devices         the account's devices and the connectors each offers
  *   link_<tool>          a connector tool (computer, command, files; browser) with a `device` argument
  *   link_agent           another Agent on the person's computer does a piece of work (agent-tool.js)
- *   link_company         company actions, including disk.list (list), disk.get (download), disk.put (upload); link_online waits for work there
  *   link_feedback        feedback to the team that makes linxiq, and its answers (feedback-tool.js)
  *
  * A computer's browsers with the linxiq extension are devices here too, named "<computer>/<browser>" (example-pc/Edge):
@@ -32,8 +31,6 @@ import { problemsLine } from './problems.js'
 import { SERVICES_TOOL } from './services-tool.js'
 import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
 import { AGENT_TOOL, commandAgent } from './agent-tool.js'
-import { callCompany, callOnline, COMPANY_TOOL, createNews, goingOut, ONLINE_TOOL } from './company-tool.js'
-import { companySecrets } from './company/secrets.js'
 import { computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
 import { checkLibraryFlow, flowReplayMs, flowStats, suggestFlows } from './flows.js'
 import { importPlaywrightFlow } from './flow-import.js'
@@ -149,7 +146,6 @@ const SECRETS_TOOL = { name: SECRETS,
           { type: 'object', additionalProperties: false, required: ['kind', 'path', 'key'], properties: { kind: { const: 'dotenv_file' }, path: { type: 'string' }, key: { type: 'string' } } },
         ] },
       } }, description: 'propose 仅接受配置项名称、用途和本机来源指针。不得发送明文。' },
-    company: { type: 'string', description: '公司保险箱的公司名称或编号。与个人条目重名时请写明公司。公司的条目只在本机使用。' },
     device: { type: 'string', description: 'The computer to use it on (one where the vault is open; link_devices says which); default: yours, or one that has it open' },
     secret: { type: 'string', description: 'For request: the secret\'s name or id' },
     method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'], description: 'For request (default GET)' },
@@ -338,7 +334,7 @@ export function compactResult(content) {
 
 const isPlugin = connector => typeof connector === 'string' && connector.startsWith('plugin:')
 /** Tools of linxiq itself here (link_devices …): a computer's tool never goes by the same name. */
-const OWN_TOOLS = new Set(['devices', ...[PREVIEW, ASSIST, PLUGIN_EVENTS, WECHAT_WATCH.name, BROWSER_PROFILES, PROXIES, CONVENTIONS, FLOWS, SECRETS, SSH, AGENT_TOOL.name, COMPANY_TOOL.name, ONLINE_TOOL.name, FEEDBACK_TOOL.name].map(name => name.slice(PREFIX.length))])
+const OWN_TOOLS = new Set(['devices', ...[PREVIEW, ASSIST, PLUGIN_EVENTS, WECHAT_WATCH.name, BROWSER_PROFILES, PROXIES, CONVENTIONS, FLOWS, SECRETS, SSH, AGENT_TOOL.name, FEEDBACK_TOOL.name].map(name => name.slice(PREFIX.length))])
 /** A tool of linxiq on a computer or in a browser, also one a newer linxiq there has and this one does not know. */
 const isBuiltinTool = (name, connector) => typeof name === 'string' && (Object.hasOwn(CONNECTOR_OF, name) ? CONNECTOR_OF[name] === connector
   : (connector === 'computer' || connector === 'browser') && /^[a-z][a-z0-9_]{0,63}$/.test(name) && !OWN_TOOLS.has(name))
@@ -519,10 +515,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
   })
   let assistant, agentId, clientConversation
-  // The account's AI companies. Their tools are there only where there is one; looked for once, behind.
-  const { membership } = controller, news = membership && createNews(membership)
-  /** Which conversation of the Agent this is, for the one that has a task of a company. */
-  const conversationOf = args => operatorFor(conversationInfo(args?.conversation) ?? clientConversation).session
   // A call that names no conversation is the last one's (as its task carries on): calls with and without the id were
   // two operators on the computer, each told the other was there. One that names it first takes over the calls before.
   let lastOperator
@@ -757,7 +749,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       ...(controller.secrets ? [SECRETS_TOOL] : []),
       ...(controller.ssh ? [SSH_TOOL] : []),
       ...(controller.agents || controller.agentsElsewhere ? [AGENT_TOOL] : []),
-      ...(membership?.known() ? [COMPANY_TOOL, ONLINE_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
       ...(controller.pluginEvents ? [PLUGIN_EVENTS_TOOL] : []),
       ...(controller.resources && controller.subscribeResource && controller.unsubscribeResource && catalog.devices.some(d=>d.describe?.connectors?.some(c=>(c.type==='plugin:wechat'||c.connector==='plugin:wechat')&&c.resources)) ? [WECHAT_WATCH] : []),
@@ -1053,7 +1044,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   }
 
   /** link_secrets: the vault's secrets used on a computer where it is open (vault-secrets.js), never shown. */
-  const sharedSecrets = membership && companySecrets(controller, masterId, masterName)
   async function callSecrets(args, signal) {
     const fail = text => ({ content: [{ type: 'text', text }], isError: true })
     const { action, device, ...rest } = args
@@ -1065,10 +1055,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       target = await resolveDevice(device).catch(() => undefined)
       if (!target) return fail(`No computer ${device} in this account`)
     } else target = open.find(item => masterId && item.describe?.machineId === masterId) ?? open[0]
-    if (action === 'propose' && (membership || args.company || !device)) return fail('仅本人 Agent 可以提议个人保险箱导入，请指定配置所在电脑。')
-    const shared = action === 'propose' ? undefined : await sharedSecrets?.(args, target, devices, signal)
-    if (shared !== undefined) return oneText(shared)
-    if (args.company) return fail('没有找到这家公司的保险箱')
+    if (action === 'propose' && !device) return fail('仅本人 Agent 可以提议个人保险箱导入，请指定配置所在电脑。')
     if (!target) return fail('The vault is not open on any computer of this account that is online: the person opens it on linxiq\'s 保险箱 page (signing in with the password opens it there).')
     const reply = await controller.secrets(target.deviceId, { action, ...rest })
     if (action === 'list') {
@@ -1377,9 +1364,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           .map(item => ({ deviceId: item.deviceId, name: item.name, here: isHere(item),
             ...(item.organizationShare && !item.describe?.capabilities?.includes(RUNS_AGENTS) ? { unavailable: 'organization-shared computer (owner account only)' } : {}) })) })
     }
-    if ([COMPANY_TOOL.name, ONLINE_TOOL.name].includes(name) && membership && !membership.signedIn()) throw Object.assign(new Error('This Agent is not signed in to linxiq yet'), { code: 'AGENT_NOT_SIGNED_IN' })
-    if (name === COMPANY_TOOL.name && membership) return callCompany(args, { ...membership, workspace, companyScopes: membership.companyScopes, ownerConfirmed: membership.ownerConfirmed === true, keep: membership.desk.store, signal, next: run => `接着等下一件：调用 link_online {"after":"${run}"}，或者在后台运行 linxiq online --after ${run}。` })
-    if (name === ONLINE_TOOL.name && membership) return callOnline(args, { desk: membership.desk, conversation: conversationOf(args), signal, progress })
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
     if (name === WECHAT_WATCH.name) {
       const response=await watching.call(args,signal)
@@ -1559,10 +1543,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (!isDeepStrictEqual(entry.tool.inputSchema, current.tool.inputSchema)) throw new Error(`The input schema for ${toolName} changed. List the tools again before calling it.`)
       signal.throwIfAborted()
       // One ID through every repeat of this call: a write of a plugin runs once there (plugins/writes.js).
-      const write = () => controller.call(target.deviceId, connector, toolName, rest, { signal, requestId: newRequestId() })
-      // What an Agent sends for a task of a company is told there first, and once: the company then knows what went out.
-      return membership?.known() && current.tool.annotations?.readOnlyHint === false
-        ? goingOut({ kind: toolName, args: rest, where: target.name ?? device, conversation: conversationOf(args), signal }, write, membership) : write()
+      return controller.call(target.deviceId, connector, toolName, rest, { signal, requestId: newRequestId() })
     }
     if (Boolean(target.browser) !== (entry.connector === 'browser')) throw new Error(`${target.name ?? device} does not offer ${toolName}.`)
     // A tool the device does not offer (commands and files are off until its owner switches them on there).
@@ -1800,7 +1781,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     try {
       if (method === 'initialize') {
         void discover().catch(() => {})
-        void membership?.companies.list().then(toolsChanged, () => {})
         hasRoots = !!params?.capabilities?.roots
         if (params?.clientInfo?.name) ({ name: agentId, label: assistant } = agentFromClient(params.clientInfo))
         clientConversation = conversationInfo(params._meta?.['linxiq.com/conversation'])
@@ -1832,9 +1812,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         const progress = token === undefined ? undefined : state => write({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, ...state } })
         try {
           const result = await callTool(params.name, params.arguments ?? {}, cancel.signal, params._meta?.['linxiq.com/conversation'], progress, id)
-          // Work that waits for an Agent that is not online is told it with whatever it does.
-          const waits = news && membership.known() && params.name !== ONLINE_TOOL.name && Array.isArray(result?.content) ? await news().catch(() => undefined) : undefined
-          if (waits) result.content.push({ type: 'text', text: waits })
           const answered = Array.isArray(result?.content) ? await fromScreens(params.arguments).catch(() => undefined) : undefined
           if (answered) result.content.push({ type: 'text', text: answered })
           write({ jsonrpc: '2.0', id, result })

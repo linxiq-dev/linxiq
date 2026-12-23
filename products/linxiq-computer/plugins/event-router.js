@@ -18,8 +18,6 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const id = value => typeof value === 'string' && value.length <= 256 && IDENTIFIER.test(value)
 const isPeer = targetId => targetId.startsWith('peer:')
-/** An AI company of the person's account: linxiq itself fetches what is for it (index.js of company/), like a peer. */
-export const isCompany = targetId => typeof targetId === 'string' && /^company:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(targetId)
 /** What comes to fetch its events, rather than being handed them. */
 export const isWake = value => typeof value === 'string' && /^wake:[\w.-]{1,128}$/.test(value)
 const clean = (value, max) => typeof value === 'string' && value.trim() && value.length <= max && !/[\p{C}\p{Zl}\p{Zp}]/u.test(value)
@@ -35,9 +33,9 @@ export function wakeFingerprint(rule) {
   const w = rule.wake
   return hash([rule.id,rule.pluginId,rule.accountId,rule.chatId,rule.targetId,w.agent,w.cwd,w.session,w.reply,w.access,w.keyword,w.pin])
 }
-const isFetched = targetId => isPeer(targetId) || isCompany(targetId) || isWake(targetId)
+const isFetched = targetId => isPeer(targetId) || isWake(targetId)
 const isDrop = targetId => targetId === 'drop'
-const validTarget = value => isDrop(value) || (id(value) && (!isPeer(value) || id(value.slice(5))) && (!value.startsWith('company:') || isCompany(value)))
+const validTarget = value => isDrop(value) || (id(value) && (!isPeer(value) || id(value.slice(5))) && !value.startsWith('company:'))
 const validTime = value => Number.isSafeInteger(value) && value >= 0
 // A conversation is scoped to its plugin, event, account and exact resource.
 // Group senders share a conversation; notifications to unrelated sinks do not.
@@ -492,8 +490,6 @@ export function createEventRouter({
       }) ?? false
     },
 
-    /** The next event for an AI company, but for none of `except`: { deliveryId, company, event } or null. Until settled it
-     *  comes again, like a peer's. */
     // Only the source host can lease an automatic turn. An earlier delivery always
     // blocks its own conversation, even when it is waiting for the other computer.
     wakeDue: () => !closed && state?.pending.some(item => isWake(item.targetId) && item.availableAt <= Date.now()) === true,
@@ -527,27 +523,6 @@ export function createEventRouter({
         }
         return rule
       }) ?? null
-    },
-
-    async companyNext(except = []) {
-      return transaction((candidate, access, now, changed) => {
-        const { item, event } = lend(candidate, access, now, target => isCompany(target) && !except.includes(target.slice('company:'.length)), peerLeaseMs)
-        if (!item) return null
-        changed()
-        return { deliveryId: item.deliveryId, company: item.targetId.slice('company:'.length), event }
-      }) ?? null
-    },
-    companyDue: () => !closed && state?.pending.some(item => isCompany(item.targetId) && item.availableAt <= Date.now()) === true,
-    /** The company has it (or it is kept on its way there), or will never take it. */
-    async companySettled(deliveryId, taken) {
-      return transaction((candidate, _access, now, changed) => {
-        const index = candidate.pending.findIndex(item => item.deliveryId === deliveryId && isCompany(item.targetId) && item.attempts > 0)
-        if (index === -1) return false
-        const [item] = candidate.pending.splice(index, 1)
-        recordOutcome(candidate, item, taken ? 'delivered' : 'failed', now)
-        changed()
-        return true
-      }) ?? false
     },
 
     async status() {

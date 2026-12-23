@@ -221,7 +221,7 @@ changes files only inside `cwd` — the operating system holds it there, it has 
 it wants is refused at once without asking the person (only for the Agents `agents` lists with "folder"; today Codex on a Mac) —, `edit` (default) changes files in `cwd`
 and may do the rest once the person allowed that Agent to work by itself on that computer (one email, the first time; they take it back in 设置 → Agent 接入), `full` does everything (only where the person set that). `resume` goes on with an earlier
 conversation of that Agent (`{ action: "sessions", agent, device?, history: true }` lists them; not every Agent does).
-`start` also takes `ref` (up to 120 characters, such as company and task number): it is kept with the session, and what the session does
+`start` also takes `ref` (up to 120 characters, such as project and task number): it is kept with the session, and what the session does
 (turns, commands, files, answers) is written under it into that computer's operation record (`agent-work.jsonl`); an Agent it has others do
 part of the work with passes it on. `maxMs` and `maxSteps` bound one turn (waiting
 for an answer counts as time, each tool call as a step): the turn that goes beyond is stopped with what it still runs (a quick step

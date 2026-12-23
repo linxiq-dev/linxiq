@@ -8,15 +8,16 @@
  *                receiveSince?, readOnly?, label? }); a plugin with a settings page of its own keeps its own choice
  *   writers      Agents the person let write with a plugin: { pluginId, peerId, scopes, at, by? }. Asked once
  *                (plugin.write) and kept until revoked; a write scope a later version adds is asked again
- *   targets, rules   where a plugin's events go (event-router.js): one of `targets`, an Agent (peer:<ID>), an AI company of
- *                the account (company:<ID>) or nobody (drop)
+ *   targets, rules   where a plugin's events go (event-router.js): one of `targets`, an Agent (peer:<ID>), a wake rule
+ *                (wake:<ID>) or nobody (drop)
  *
  * Who may use a plugin at all is the account's 「使用插件」 permission of each Agent (agent-scopes.js), not kept here.
  * Until 0.10.23-rc.35 the file had `grants` (one Agent, one chat, a list of scopes): read and dropped.
  */
 import { createHash } from 'node:crypto'
 import { isAbsolute } from 'node:path'
-import { isCompany, isWake, normalizeRule } from './event-router.js'
+import { isWake, normalizeRule } from './event-router.js'
+import { isRetiredPluginId } from './lxp.js'
 
 const RESERVED = ['events', 'computer', 'browser', 'command', 'files', 'services', 'devices', 'assist', 'conventions', 'preview', 'feedback', 'show']
 const TARGET_TYPES = ['codex', 'workspace-agent', 'webhook', 'dsh', 'mcp-events']
@@ -24,7 +25,7 @@ const RULE_FIELDS = ['id', 'pluginId', 'name', 'accountId', 'chatId', 'targetId'
 const LIMIT = 512
 
 export const isId = value => typeof value === 'string' && /^[^\s\p{C}]{1,256}$/u.test(value)
-export const isPluginId = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(value) && !RESERVED.includes(value)
+export const isPluginId = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(value) && !RESERVED.includes(value) && !isRetiredPluginId(value)
 export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 export const check = (ok, reason = '插件配置或请求无效') => { if (!ok) throw new Error(reason) }
 export const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex')
@@ -59,6 +60,30 @@ function current(input) {
   return policy
 }
 
+/** Strip legacy retired plugins and retired routes from an existing on-disk policy during upgrade. */
+export function stripRetiredPolicy(input) {
+  if (!isObject(input)) return input
+  const policy = { ...input }
+  if (isObject(policy.configs)) {
+    policy.configs = Object.fromEntries(Object.entries(policy.configs).filter(([key]) => !isRetiredPluginId(key)))
+  }
+  if (isObject(policy.bindings)) {
+    policy.bindings = Object.fromEntries(Object.entries(policy.bindings).filter(([key]) => !isRetiredPluginId(key)))
+  }
+  if (Array.isArray(policy.enabled)) {
+    policy.enabled = policy.enabled.filter(key => !isRetiredPluginId(key))
+  }
+  if (Array.isArray(policy.writers)) {
+    policy.writers = policy.writers.filter(writer => !isRetiredPluginId(writer?.pluginId))
+  }
+  if (Array.isArray(policy.rules)) {
+    policy.rules = policy.rules.filter(rule => !isRetiredPluginId(rule?.pluginId) &&
+      !(typeof rule?.targetId === 'string' && rule.targetId.startsWith('company:')) &&
+      !(typeof rule?.id === 'string' && rule.id.startsWith('resident-wx-')))
+  }
+  return policy
+}
+
 export function checkPluginPolicy(input) {
   check(isObject(input))
   const policy = { ...emptyPolicy(), ...current(input) }
@@ -78,7 +103,7 @@ export function checkPluginPolicy(input) {
   policy.rules = policy.rules.map(value => {
     check(isObject(value) && Object.keys(value).every(field => RULE_FIELDS.includes(field)), '事件规则含不支持的过滤条件')
     const rule = normalizeRule(value)
-    check(rule && isPluginId(rule.pluginId) && (rule.targetId === 'drop' || targets.has(rule.targetId) || rule.targetId.startsWith('peer:') || isCompany(rule.targetId) || isWake(rule.targetId)), '事件范围无效或目标未配置')
+    check(rule && isPluginId(rule.pluginId) && (rule.targetId === 'drop' || targets.has(rule.targetId) || rule.targetId.startsWith('peer:') || isWake(rule.targetId)), '事件范围无效或目标未配置')
     return rule
   })
   check(new Set(policy.rules.map(rule => rule.id)).size === policy.rules.length &&

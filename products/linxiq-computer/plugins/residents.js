@@ -21,6 +21,7 @@ import { TOOLS_CHANGED } from './bridge.js'
 import { createDistribution } from './catalog.js'
 import { pluginOwnerError } from './hints.js'
 import { createPluginHost } from './host.js'
+import { isRetiredPluginId } from './lxp.js'
 import { digest } from './policy.js'
 
 const STAMP = 'resident:'
@@ -61,48 +62,7 @@ export function createResidents({ home, service = false, identity, methods = {},
   const distribution = createDistribution({ ...from, trusted })
   /** The host that runs, and for which account (the hash bridge.js sends too). */
   let instance, instanceId, scope, deviceId, lifecycle, closed = false, retryAt = 0
-  let serving = 0, updating = false
-  const migrating = new Set()
-  // The paired desktop release carries an optional company migration. Only update
-  // an enabled, release-signed resident once, with the account's original data.
-  async function updateCompany(version, idle) {
-    if (!instance || serving || updating || closed || !idle()) return
-    const host = instance, key = scope
-    const who = await identity()
-    if (!who || digest(who) !== key || !who[0]?.startsWith('https://') || host !== instance) return
-    const record = join(folderOf(key), 'updated-company-' + version)
-    if (migrating.has(record) || existsSync(record)) return
-    const at = { directory: root, server: who[0] }
-    const current = async () => {
-      const identityNow = await identity()
-      return !closed && idle() && !serving && host === instance && key === scope && !!identityNow && digest(identityNow) === key
-    }
-    const before = (await host.status()).plugins.find(p => p.id === 'company' && p.enabled && p.resident)
-    if (!before || before.version === version || !host.running('company') || !await current()) return
-    const offer = (await distribution.list(host, at)).items.find(p => p.id === 'company' && p.version === version && p.update)
-    if (!offer || !await current()) return
-    migrating.add(record)
-    try {
-      await distribution.install(host, { ...at, resident: true, id: 'company', updateOnly: {
-        from: before.version, to: version, current: async () => {
-          if (updating || !await current()) return false
-          updating = true
-          return true
-        },
-      } })
-      const after = (await host.status()).plugins.find(p => p.id === 'company')
-      if (!after?.enabled || after.version !== version || !host.running('company')) {
-        if (after?.canRollback && after.version === version) await host.admin('rollback', { id: 'company' })
-        throw new Error('公司插件未就绪，请在插件中心核对运行状态')
-      }
-      const { writeFileSync } = await import('node:fs')
-      writeFileSync(record, version, { mode: 0o600, flag: 'wx' })
-      log('company plugin updated to ' + version)
-    } catch (error) {
-      if (!updating) migrating.delete(record)
-      throw error
-    } finally { updating = false }
-  }
+  let serving = 0
   let work = Promise.resolve()
   const serial = fn => { const result = work.then(fn); work = result.catch(() => {}); return result }
   const folderOf = key => join(root, key.slice(0, 20))
@@ -124,11 +84,6 @@ export function createResidents({ home, service = false, identity, methods = {},
       onResourceNotification: onNotify, onToolsChanged: () => onNotify?.({ method: TOOLS_CHANGED }),
       resident: { runner: { ...runner, spawn, methods: guarded } } })
     try { await host.start() } catch (error) { lifecycle = undefined; await host.close().catch(() => {}); throw error }
-    // Retire the legacy resident AI company plugin automatically on upgrade.
-    if (host.has('company')) {
-      await host.admin('remove', { id: 'company' }).catch(() => host.admin('disable', { id: 'company' }).catch(() => {}))
-      log('resident plugins: retired legacy company plugin')
-    }
     instance = host
     instanceId = randomUUID()
     scope = key
@@ -157,7 +112,7 @@ export function createResidents({ home, service = false, identity, methods = {},
     return instance
   })
   async function install(req) {
-    if (req.params?.id === 'company') throw new Error('旧版 AI 公司插件已下线，请使用共享存储与共享服务')
+    if (isRetiredPluginId(req.params?.id)) throw pluginOwnerError('PLUGIN_RETIRED')
     const host = await ready(req.scope)
     return req.action === 'installCatalog'
       ? distribution.install(host, { directory: root, server: req.server, id: req.params?.id, resident: true })
@@ -176,13 +131,13 @@ export function createResidents({ home, service = false, identity, methods = {},
     const theirs = await person(req).catch(error => { if (NOT_THERE.includes(error?.code)) return undefined; throw error })
     if (theirs && !here) return theirs
     const ours = await distribution.list(here ?? { status: async () => ({ plugins: [] }), matchesCatalog: () => false }, { directory: root, server: req.server })
-    const filterCompany = list => ({ ...list, items: (list.items ?? []).filter(item => item.id !== 'company') })
-    if (!theirs) return filterCompany(ours)
-    const own = new Map(ours.items.filter(item => here.has(item.id) && item.id !== 'company').map(item => [item.id, item]))
-    return filterCompany({ ...theirs, items: theirs.items.map(item => own.get(item.id) ?? item) })
+    if (!theirs) return ours
+    const own = new Map(ours.items.filter(item => here.has(item.id)).map(item => [item.id, item]))
+    return { ...theirs, items: theirs.items.map(item => own.get(item.id) ?? item) }
   }
   async function admin(req, here, person) {
     const { action, params = {} } = req
+    if (isRetiredPluginId(params.id) || isRetiredPluginId(params.pluginId)) throw pluginOwnerError('PLUGIN_RETIRED')
     if (action === 'status') return status(req, here, person)
     if (action === 'catalog') return catalog(req, here, person)
     if (here?.has(['revoke', 'route', 'unroute'].includes(action) ? params.pluginId : BY_ID.includes(action) ? params.id : undefined)) return here.admin(action, params)
@@ -196,14 +151,14 @@ export function createResidents({ home, service = false, identity, methods = {},
   }
 
   return {
-    sync, updateCompany,
-    has: key => instance?.has(key) === true,
+    sync,
+    has: key => !isRetiredPluginId(key) && instance?.has(key) === true,
     scope: () => scope,
-    running: key => instance?.running(key) === true,
+    running: key => !isRetiredPluginId(key) && instance?.running(key) === true,
     async serviceRequest(key, expected, params, { signal } = {}) {
+      if (isRetiredPluginId(key)) throw pluginOwnerError('PLUGIN_RETIRED')
       const host = instance, before = instanceId
       if (!host || expected !== scope || !host.has(key)) throw pluginOwnerError('PLUGIN_ENABLE_FIRST')
-      if (updating) throw pluginOwnerError('PLUGIN_PAUSED')
       let answer
       serving++
       try { answer = await host.ask(key, 'serviceRequest', params, { signal, timeoutMs: 35_000 }) }

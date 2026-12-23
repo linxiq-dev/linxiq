@@ -16,6 +16,7 @@ const ownerHints = Object.freeze({
   PLUGIN_PATH_TOO_LONG: '插件安装路径超过 Windows 最大长度限制（260 字符），请将灵栖数据目录移至较短路径后重试。',
   PLUGIN_RESIDENT: '这个插件要随灵栖一直运行。只有灵栖自己签名发布的才能这样安装。',
   PLUGIN_NOT_RESIDENT: '这个插件不是随灵栖一直运行的插件。',
+  PLUGIN_RETIRED: '该插件已下线，不再支持安装、更新、恢复或运行。',
   PLUGIN_MEMORY: '插件占用的内存超过了它的上限，灵栖已让它重新启动。',
   PLUGIN_PROTOCOL: '插件返回的格式不受支持，请更新插件后重试。',
   PLUGIN_INTEGRITY: '插件文件未通过完整性校验，请从插件中心重新安装。',

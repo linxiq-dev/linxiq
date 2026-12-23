@@ -18,20 +18,20 @@ import { linxiqCommand, whereToTurnOn } from './where-to.js'
 
 export const SERVICES_TOOL = {
   description: [
-    "The web services this computer publishes through linxiq's service workbench: each makes an app running on this computer (127.0.0.1:<port>) an https address that only the account opens (and whoever the person shares it with).",
-    'list: this computer\'s services, their https addresses and state (online: visitors reach it; connecting: neither way connects yet; app-down: the app does not answer; pending, paused, disabled), and reach: how visitors reach this computer now, tunnel (Cloudflare Tunnel) or channel (where no tunnel connects, e.g. a sandbox: a connection it holds at linxiq\'s edge) or none. publish {name, url}: publish an app on this computer, or change one (the same name or key) — url like http://127.0.0.1:3000, this computer\'s own addresses only (127.0.0.1, localhost, ::1); the first publish here can take a minute (the tunnel). pause / resume / remove {key or name}.',
-    'An MCP server that speaks only stdio: publish {name, command, cwd?} instead of url — command as typed in a terminal here (e.g. npx -y @modelcontextprotocol/server-filesystem ~/Documents); linxiq checks it answers MCP\'s initialize, then serves it over Streamable HTTP at the service\'s https address (any path), each MCP session running its own copy of the command as the person. It runs commands on this computer, so it needs remote commands turned on here (as link_command does).',
+    "The web services this computer publishes through linxiq's service workbench: each makes an app running on this computer (127.0.0.1:<port>) a canonical https://<slug>.app.linxiq.cn:20444/ address that only the account opens (and whoever the person shares it with).",
+    'list: this computer\'s services, their canonical https addresses, state (online: visitors reach it; connecting: publisher channel not connected yet; app-down: the app does not answer; pending, paused, disabled), configured directPaths, and reach (workbench or none). publish {name, url, slug?}: publish an app on this computer, or change one (the same name or key) — url like http://127.0.0.1:3000, this computer\'s own addresses only (127.0.0.1, localhost, ::1); optional slug chooses the subdomain label. pause / resume / remove {key or name}.',
+    'An MCP server that speaks only stdio: publish {name, command, cwd?, slug?} instead of url — command as typed in a terminal here (e.g. npx -y @modelcontextprotocol/server-filesystem ~/Documents); linxiq checks it answers MCP\'s initialize, then serves it over Streamable HTTP at the service\'s https address (any path), each MCP session running its own copy of the command as the person. It runs commands on this computer, so it needs remote commands turned on here (as link_command does).',
     'The services you publish show you as their publisher in the person\'s workbench; at most 10 per computer. Open one with the browser tool (open its https address, its page and parameters too): it goes in without a linxiq sign-in, passing linxiq\'s own page for a few seconds on the way — actions there are refused; wait a few seconds (or call tabs) until the tab shows the service, then go on.',
     "Sharing a service with other people, and publishing an address of another machine on the LAN, are the person's own: tell your user to do them in linxiq (服务).",
     'Calling the account\'s services (its own and those shared with it) from this computer, without a browser: call {target, method?, path?, headers?, body?} makes one request and gives its status and body (target: the service\'s https address or its name); connect {target, port?} opens a local entry http://127.0.0.1:<port> this computer keeps for programs and MCP clients (put that address, with the MCP path such as /mcp, in the client\'s config: no token needed); disconnect {target}; connections lists them.',
-    'companyDisk: a company member transfers directly between this device and the company disk. Give company, service, task, run, transfer and path. Upload uses workspaceFile inside the owner-approved workspace. The tool returns receipts, never storage credentials or URLs.',
   ].join(' '),
   inputSchema: {
     type: 'object',
     properties: {
-      action: { type: 'string', enum: ['list', 'publish', 'pause', 'resume', 'remove', 'call', 'connect', 'disconnect', 'connections', 'companyDisk'] },
+      action: { type: 'string', enum: ['list', 'publish', 'pause', 'resume', 'remove', 'call', 'connect', 'disconnect', 'connections'] },
       name: { type: 'string', description: 'publish: the service name (up to 64 characters); pause/resume/remove: which one' },
       url: { type: 'string', description: 'publish: the app\'s address on this computer, e.g. http://127.0.0.1:3000' },
+      slug: { type: 'string', description: 'publish (optional): preferred subdomain label for https://<slug>.app.linxiq.cn:20444/' },
       command: { type: 'string', description: 'publish, instead of url: the command of an MCP server that speaks stdio, one line as typed in a terminal here' },
       cwd: { type: 'string', description: 'publish with command: the folder it runs in (default: the person\'s home folder)' },
       authorization: { type: 'string', description: 'publish (optional): the app\'s own Authorization header value (e.g. "Bearer sk-…"), which linxiq adds on this computer for every visitor — a cloud connector cannot send it, its header carrying linxiq\'s token; kept on this computer only; "" takes it away' },
@@ -41,12 +41,6 @@ export const SERVICES_TOOL = {
       path: { type: 'string', description: 'call: the path and query, e.g. /mcp or /api/items?limit=5 (default: the target\'s own)' },
       headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'call: request headers (the service\'s own Authorization goes through)' },
       body: { description: 'call: the request body, a string or JSON' },
-      company: { type: 'string', description: 'companyDisk：已获准的公司编号' },
-      service: { type: 'string', description: 'companyDisk：该公司的私有服务编号' },
-      task: { type: 'string', description: 'companyDisk：本次任务号' },
-      run: { type: 'string', description: 'companyDisk：该任务的领活回执；不要向别人转发' },
-      transfer: { type: 'string', enum: ['put', 'get'], description: 'companyDisk：上传或下载文件' },
-      workspaceFile: { type: 'string', description: 'companyDisk 上传：机主指定工作区内的相对文件名' },
       port: { type: 'integer', description: 'connect: the local port (default: one fixed for the service)' },
     },
     required: ['action'],
@@ -64,16 +58,12 @@ export function agentName(caller) {
  * @param {{ services: () => ReturnType<import('./services.js').createServices> | undefined,
  *   commands?: () => boolean }} options  commands: remote commands are on here (the owner's switch link_command needs)
  */
-export function createServicesTool({ services, access = () => undefined, commands = () => false, companyDisk }) {
+export function createServicesTool({ services, access = () => undefined, commands = () => false }) {
   return async ({ args = {}, options = {} } = {}) => {
     const workbench = services()
     if (!workbench) throw new Error('这台电脑还没有登录灵栖账号，不能发布服务')
     const action = String(args.action ?? ''), which = String(args.key ?? args.name ?? '').trim()
     let result
-    if (action === 'companyDisk') {
-      if (typeof companyDisk !== 'function' || !options.caller?.deviceId) throw new Error('当前员工设备不支持本机直传')
-      return { text: JSON.stringify(await companyDisk(args, options.caller, options.signal)) }
-    }
     if (['call', 'connect', 'disconnect', 'connections'].includes(action)) {
       const calls = access()
       if (!calls) throw new Error('这台电脑的灵栖还不支持调用服务，请先升级')
@@ -87,14 +77,15 @@ export function createServicesTool({ services, access = () => undefined, command
       return { text: JSON.stringify(result) }
     }
     if (action === 'list') {
-      const { items, reach, tunnel, channel } = workbench.list()
-      result = { items, reach, tunnel, ...(channel ? { channel } : {}) }
+      const { items, reach, channel } = workbench.list()
+      result = { items, reach, ...(channel ? { channel } : {}) }
     } else if (action === 'publish') {
       const command = typeof args.command === 'string' && args.command.trim() ? args.command : undefined
       if (command && !commands()) {
         throw new Error(`这台电脑没有打开远程命令，不能经 link_services 发布命令。请本人按以下方式开启：${whereToTurnOn('exec')}；或在它的终端里运行 ${linxiqCommand()} service publish <名称> --command "<命令>"。`)
       }
       result = await workbench.publish({ name: args.name, ...(command ? { command, ...(typeof args.cwd === 'string' ? { cwd: args.cwd } : {}) } : { url: args.url }),
+        ...(typeof args.slug === 'string' && args.slug.trim() ? { slug: args.slug } : {}),
         ...(typeof args.authorization === 'string' ? { authorization: args.authorization } : {}),
         ...(typeof args.key === 'string' ? { key: args.key } : {}) },
         { localOnly: true, by: { kind: 'agent', name: agentName(options.caller) } })

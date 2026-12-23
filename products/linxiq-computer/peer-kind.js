@@ -1,6 +1,6 @@
 /**
  * Whether a peer of this account is an Agent, as the Remote server registered it. Devices of one account trust each
- * other (people and Agents alike); this says which is which where that counts (a company's members, the secure desktop).
+ * other (people and Agents alike); this says which is which where that counts (owner desktop checks, the secure desktop).
  */
 export async function readPeerKind(server, accessToken, { clientId, signal } = {}) {
   const url = new URL('/api/v1/me/ai-device-control', server)

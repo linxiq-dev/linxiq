@@ -1,8 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-//! linxiq-pages: linxiq's web windows on this computer, started and fed by the linxiq runtime (company/pages.js). One
+//! linxiq-pages: linxiq's web windows on this computer, started and fed by the linxiq runtime (pages.js). One
 //! process for all of them, drawn by the system's own web control:
 //!
-//!   company   an ordinary window with the company's page (files of one folder, over linxiq:// — no port); it remembers
+//!   window    an ordinary desktop web window (files of one folder, over linxiq:// — no port); it remembers
 //!             its place (<data>/places.json)
 //!   card      a card beside the window the person looks at: words, a table, a chart, with up to three buttons or one line
 //!             of input; stays until it is closed; shown without taking the focus
@@ -20,7 +20,7 @@
 //! (points on a Mac, physical pixels on Windows: what the desktop driver gives). Sizes are logical.
 //!
 //!   args    --data <folder>      the web control's data and places.json; the person's own folder
-//!   stdin   { open: true, id, kind: "company", title, file, asks? }        asks: closed by the person, it says { closing: true } and stays
+//!   stdin   { open: true, id, kind: "window", title, file, asks? }         asks: closed by the person, it says { closing: true } and stays
 //!           { open: true, id, kind: "card", from, agent?, color, text | html, buttons?: [..], ask?, turn?, near?, spot?, keep?: [rect, ..], wide?, files? }
 //!                                 agent: the person can say that it is to draw no more (refuse); keep: never covered; turn: comes back with the answer, so it belongs to what was asked
 //!           { open: true, id, kind: "marks", color, marks: [{ shape, at: rect, to?: rect, label?, text?, n?, ground?, ink?, lost? }], window?, ms?, watch?: rect }
@@ -35,7 +35,7 @@
 //!           { open: true, id, kind: "discussion", name, color, messages: [{ n, at, who, name, text, picture?, about?, did? }], listening, files?, about?, focus?,
 //!             me?, you?, note?, away?, sending? }   with others than one Agent: which of the people this one is, and what they are called
 //!                                 the same id again: the same window with the new content
-//!           { send: true, id, message }       to the page: company's window.linxiq.receive(message); the others' hear(message)
+//!           { send: true, id, message }       to the page: window's window.linxiq.receive(message); the others' hear(message)
 //!           { move: true, id, near }          a card beside another window
 //!           { files: { name: path }, id }      more files its page can ask for
 //!           { sure: true, id }                marks asked about (touched) are still where they were
@@ -52,13 +52,13 @@
 //!           (a card whose window is not there goes beside the one in front; find says that it is not there)
 //!   stdout  { ready: true }                   the program is up
 //!           { ready: true, id, window?, rect }   the window is up and shows its content
-//!           { from: true, id, message }       company: what the page sent; a card: { button, index, turn?, ticks? } | { text, .. } | { refuse } | { reply };
+//!           { from: true, id, message }       window: what the page sent; a card: { button, index, turn?, ticks? } | { text, .. } | { refuse } | { reply };
 //!                                             free: { value } | { state } | { pin } | { refuse } | { reply };
 //!                                             a discussion: { say, about?, picture? } | { name }
 //!           { touched: true, id, scrolled }   the window the marks are in was clicked in, or scrolled or resized: are they still right?
 //!           { errors: [text, ..], id }        what went wrong in a free page
 //!           { closed: true, id, by: "person" | "host" | "time" | "gone" | "stuck" }
-//!           { link: true, id, url }           a link of the company's page or a card: for the person's browser
+//!           { link: true, id, url }           a link of a web window or a card: for the person's browser
 //!           { error: true, id?, text }
 //!
 //! Nothing runs while nothing changes. While marks or drawings are up it looks where their window and the pointer are, a few
@@ -83,7 +83,7 @@ fn main() { app::main() }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Win { pub id: i64, pub pid: i64, pub app: String, pub title: String, pub rect: place::Rect }
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Kind { Company, Card, Marks, Ink, Free, Discussion, Sheet }
+pub enum Kind { Window, Card, Marks, Ink, Free, Discussion, Sheet }
 /// Whether a window is on the screen, only off it now (minimized, another desktop), or closed for good.
 #[derive(Debug, Clone, PartialEq)]
 pub enum There { Here(Win), Away, Gone }
@@ -99,7 +99,7 @@ mod wire {
 
     pub fn kind(value: &Value) -> Option<Kind> {
         match value.as_str()? {
-            "company" => Some(Kind::Company), "card" => Some(Kind::Card), "marks" => Some(Kind::Marks), "ink" => Some(Kind::Ink), "free" => Some(Kind::Free), "discussion" => Some(Kind::Discussion), _ => None,
+            "window" => Some(Kind::Window), "card" => Some(Kind::Card), "marks" => Some(Kind::Marks), "ink" => Some(Kind::Ink), "free" => Some(Kind::Free), "discussion" => Some(Kind::Discussion), _ => None,
         }
     }
     pub fn rect(value: &Value) -> Option<Rect> {

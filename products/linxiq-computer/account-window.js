@@ -1,14 +1,5 @@
 /** The device panel starts a browser pairing or signs this computer out. */
 import { setTimeout as delay } from 'node:timers/promises'
-import { createCompanyShareEditor } from './company-share.js'
-
-// The native account panel hands its share form to the company's window for the additional choices.
-let editor
-export function companyShareWindow(options) {
-  const current = editor = createCompanyShareEditor(options)
-  return () => { if (editor === current) editor = undefined; current.close() }
-}
-export const editCompanyShare = (given, read) => editor ? editor.edit(given, read) : given.permissions
 
 const TEXT = {
   DEVICE_LOGIN_REJECTED: '配对未获批准，请重新发起。',

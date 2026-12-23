@@ -1,10 +1,11 @@
 /**
- * linxiq's web windows on this computer, drawn by one small program, linxiq-pages (pages/): the company's window and the
- * canvas Agents draw on (cards, marks, free drawings, the discussion). This side starts it when there is something to show,
- * passes messages (one JSON a line, see pages/src/main.rs), and starts it again after a crash with what was open. It ends
- * by itself a minute after its last window, so nothing runs while nothing is shown.
+ * linxiq's web windows on this computer, drawn by one small program, linxiq-pages (pages/): desktop web windows
+ * (the terminal) and the canvas Agents draw on (cards, marks, free drawings, the discussion). This side starts it
+ * when there is something to show, passes messages (one JSON a line, see pages/src/main.rs), and starts it again
+ * after a crash with what was open. It ends by itself a minute after its last window, so nothing runs while
+ * nothing is shown.
  *
- *   open(spec)     { id, kind: company | card | marks | free | discussion, …, heard?(message), closed?(by), touched?({ scrolled }), erred?(errors), reported?(report), frozen?() }
+ *   open(spec)     { id, kind: window | card | marks | free | discussion, …, heard?(message), closed?(by), touched?({ scrolled }), erred?(errors), reported?(report), frozen?() }
  *                  → { rect, window? } once it is on the screen; the same id again shows the new content in the same window
  *   send(id, message), move(id, near), sure(id), close(id)
  *   give(id, files) more files for a window's page: { name: path }
@@ -16,16 +17,16 @@
  *   idle()         how long nobody has touched this computer: { idle: ms, locked }, or undefined where that is not known
  *   unseen(run)    runs a screenshot with marks and drawings out of the picture
  *   deaf(run)      runs an Agent's real mouse and keyboard input with the canvas taking none of it
- *   owns(pid), canvas(windowId)   which programs and windows are these (own-ui.js); aside in a company window's spec: it may stay
+ *   owns(pid), canvas(windowId)   which programs and windows are these (own-ui.js); aside in a window's spec: it may stay
  *                  open beside an Agent's work and steps aside by itself (the terminal: terminal/window.js deaf)
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import pngjs from 'pngjs'
-import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
-import { eachLine } from '../lines.js'
-import { BRAND } from '../look.js'
+import { desktopSpawn } from '../../core/sdk/desktop/spawn.js'
+import { eachLine } from './lines.js'
+import { BRAND } from './look.js'
 
 const EXE = process.platform === 'win32' ? 'linxiq-pages.exe' : 'linxiq-pages'
 const START_MS = 10_000
@@ -49,10 +50,6 @@ export function pagesBinary(env = process.env) {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-/**
- * @param {{ data: () => string, openUrl?: (url: string) => void, log?: (line: string) => void,
- *   binary?: () => string | undefined, spawn?: typeof desktopSpawn }} options  data: a folder of the person's own
- */
 /** Of a PNG file, the part [x, y, w, h] (shares of its width and height), written over it. */
 export function cropped(file, [x, y, w, h]) {
   const { PNG } = pngjs, whole = PNG.sync.read(readFileSync(file))
@@ -65,6 +62,10 @@ export function cropped(file, [x, y, w, h]) {
   writeFileSync(file, PNG.sync.write(part))
 }
 
+/**
+ * @param {{ data: () => string, openUrl?: (url: string) => void, log?: (line: string) => void,
+ *   binary?: () => string | undefined, spawn?: typeof desktopSpawn }} options  data: a folder of the person's own
+ */
 export function createPages({ data, openUrl = () => {}, log = () => {}, binary = pagesBinary, spawn = desktopSpawn }) {
   /** id → { line, heard, closed, touched, erred, ready?: { rect, window }, waiting: Set } */
   const windows = new Map()
@@ -205,7 +206,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
         const wait = { resolve, reject, timer: setTimeout(() => {
           entry.waiting.delete(wait); reject(new Error('窗口没有显示出来'))
           // Nothing that hangs while it loads stays behind, unseen and using the processor.
-          if (spec.kind !== 'company' && windows.get(spec.id) === entry && !entry.ready) { write(child, { close: true, id: spec.id }); gone(spec.id, 'stuck') }
+          if (spec.kind !== 'window' && windows.get(spec.id) === entry && !entry.ready) { write(child, { close: true, id: spec.id }); gone(spec.id, 'stuck') }
         }, START_MS + SHOW_MS) }
         entry.waiting.add(wait)
       })
@@ -247,7 +248,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
     unseen: run => stepAside('hide', entry => ['marks', 'ink', 'free'].includes(entry.line.kind), run),
     deaf: run => stepAside('deaf', entry => ['card', 'free', 'discussion'].includes(entry.line.kind), run),
     owns: pid => Boolean(child?.pid) && child.pid === pid,
-    canvas: id => [...windows.values()].some(entry => (entry.line.kind !== 'company' || entry.line.aside === true) && entry.ready?.window === id),
+    canvas: id => [...windows.values()].some(entry => (entry.line.kind !== 'window' || entry.line.aside === true) && entry.ready?.window === id),
     stop() {
       stopped = true
       for (const entry of windows.values()) settle(entry, { closed: 'host' })

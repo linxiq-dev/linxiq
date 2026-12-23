@@ -7,7 +7,7 @@
  *     - an action naming a window (pid): that window's program is linxiq's;
  *     - an action naming none (whole-screen coordinates, keys to the window in front): one of linxiq's windows is on
  *       screen (whole-screen input cannot be placed exactly, so it waits until those windows are closed or minimized).
- *       What is on the canvas (company/pages.js) may stay for hours and does not hold it up: while such input or any real
+ *       What is on the canvas (pages.js) may stay for hours and does not hold it up: while such input or any real
  *       input is under way they take no mouse and no keys, and nothing pressed on them counts (pages.deaf). Neither does what
  *       the tray draws on a Mac's screen (its pill, its dot: hud_mac.rs): it hears the hardware's own clicks only.
  * Reads (list_windows, get_window_state, screenshots) are not input and are never refused.

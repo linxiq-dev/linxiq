@@ -15,7 +15,6 @@
  * as nothing is left to do, and the conversation given back (catalog.js): the person can go on with it in the Agent's app.
  */
 import { randomBytes } from 'node:crypto'
-import { dirname, join } from 'node:path'
 import { ACCESS, steersByPrompt } from './catalog.js'
 import { agentError, connectAgent, failure } from './connection.js'
 
@@ -28,18 +27,15 @@ const text = value => [{ type: 'text', text: value }]
 const firstLine = value => value.trim().split('\n')[0].slice(0, 80)
 /** The numbers a session keeps of the requests that became its turns: a repeat after a restart is known by them. */
 const KEPT_REQUESTS = 20
-const companyRequest = request => /^company\/([\w-]+)\/([\w-]+)\/([\w-]+)\/([\w-]+)\//.exec(request)
 const tokens = usage => Number.isFinite(usage?.inputTokens) || Number.isFinite(usage?.outputTokens) ? { in: usage.inputTokens ?? 0, out: usage.outputTokens ?? 0 } : undefined
 
 export class AgentSession {
-  #diskAccess
   /**
    * @param {{ record: object, agent: object, journal: any, launch(agent): Promise<{ command, args, env }>, save(record): void,
    *   giveBack?(thread: string): Promise<void>, version?: string, connect?: typeof connectAgent, stopMs?: number, now?: () => number }} options
    */
-  constructor({ record, agent, journal, launch, save, giveBack, version, diskAccess, connect = connectAgent, stopMs = STOP_MS, now = Date.now }) {
+  constructor({ record, agent, journal, launch, save, giveBack, version, connect = connectAgent, stopMs = STOP_MS, now = Date.now }) {
     Object.assign(this, { record, agent, journal, launch, giveBack, version, connect, stopMs, now })
-    this.#diskAccess = diskAccess
     this.asks = new Map()      // id → { id, kind, title, details, options | fields, answer(reply) }
     this.queue = []            // messages for the turns after this one: { prompt, words }
     this.outstanding = 0       // session/prompt requests the Agent has not answered
@@ -109,12 +105,6 @@ export class AgentSession {
         onMessage: (from, message) => this.#heard(from, message), onRequest: (method, params, signal) => this.#asked(method, params, signal) })
       const capabilities = link.initialized.agentCapabilities ?? {}
       const where = { cwd: record.cwd, mcpServers: [] }
-      // A single-use bootstrap, only in the MCP child's environment. Never read a command from task material.
-      if (!record.nativeId && this.#diskAccess) {
-        where.mcpServers.push({ name: 'company-disk', command: process.execPath,
-          args: [join(dirname(process.argv[1]), 'linxiq.mjs'), 'company-disk-mcp'],
-          env: [{ name: 'LINXIQ_TASK_DISK', value: this.#diskAccess }] })
-      }
       let opened
       if (!record.nativeId) {
         opened = await link.request('session/new', where)
@@ -137,7 +127,7 @@ export class AgentSession {
       this.queue = []
       await this.letGo(link)
       if (record.state === 'closed') throw error
-      record.error = this.#diskAccess ? agentError(error).replaceAll(this.#diskAccess, '（已隐藏）') : agentError(error)
+      record.error = agentError(error)
       this.#note('failed', { error: record.error })
       record.state = 'failed'
       this.#signal()
@@ -157,15 +147,7 @@ export class AgentSession {
     const folder = record.access === 'folder', mode = folder ? this.agent.folder?.mode : this.agent.modes?.[record.access]
     // Its sandbox is the mode: an Agent that does not offer it is not held by anything.
     if (folder && (!mode || !modes?.availableModes?.some(item => item.id === mode))) throw failure(`${this.agent.name} did not take up the sandbox for access "folder"`, 'ACCESS_UNAVAILABLE')
-    if (record.companyGrant && record.access === 'full') {
-      const config = option('mode')
-      if (mode && config && values(config).some(v => v.value === mode)) {
-        if (config.currentValue !== mode) await set(config, mode)
-        if (option('mode')?.currentValue !== mode) throw failure('Agent 未确认完全访问模式', 'ACCESS_UNAVAILABLE')
-      } else if (!mode || !modes?.availableModes?.some(item => item.id === mode)) {
-        throw failure('Agent 没有提供已批准的完全访问模式', 'ACCESS_UNAVAILABLE')
-      } else if (modes.currentModeId !== mode) await this.link.request('session/set_mode', { sessionId, modeId: mode })
-    } else if (mode && modes?.currentModeId !== mode && modes?.availableModes?.some(item => item.id === mode)) await this.link.request('session/set_mode', { sessionId, modeId: mode })
+    if (mode && modes?.currentModeId !== mode && modes?.availableModes?.some(item => item.id === mode)) await this.link.request('session/set_mode', { sessionId, modeId: mode })
     for (const [name, category] of [['model', 'model'], ['effort', 'thought_level']]) {
       const item = option(category)
       if (record[name] === undefined) continue
@@ -226,12 +208,6 @@ export class AgentSession {
 
   #heard(from, message) {
     const kind = message.method === 'session/update' ? message.params?.update?.sessionUpdate : undefined
-    if (this.#diskAccess && message.params?.mcpServers?.length)
-      message = { ...message, params: { ...message.params, mcpServers: [{ name: 'company-disk' }] } }
-    if (this.#diskAccess && from === 'agent') {
-      const frame = JSON.stringify(message)
-      if (frame.includes(this.#diskAccess)) message = JSON.parse(frame.replaceAll(this.#diskAccess, '（已隐藏）'))
-    }
     this.journal.add(from, this.replaying && kind ? { ...message, replay: true } : message)
     if (!kind || this.replaying || !this.turn) return
     const { update } = message.params
@@ -275,7 +251,7 @@ export class AgentSession {
    * else it waits for the turn to end. Resolves how it went: started | steered | queued. `request`: the number it came
    * with, kept with the turn it became.
    */
-  async send(words, { images = [], queue = false, request, work } = {}) {
+  async send(words, { images = [], queue = false, request } = {}) {
     if (this.record.state === 'closed') throw failure('This session is closed', 'SESSION_CLOSED')
     const prompt = [...text(words), ...images]
     if (!this.busy) {
@@ -292,7 +268,7 @@ export class AgentSession {
       throw failure(`${this.agent.name} takes no images`, 'AGENT_NO_IMAGES')
     }
     // Another message may have started a turn meanwhile.
-    if (!this.busy) { void this.#turn(prompt, words, request, work); return 'started' }
+    if (!this.busy) { void this.#turn(prompt, words, request); return 'started' }
     if (!queue && this.steering && this.turn && !this.stopping) {
       const params = { sessionId: this.record.nativeId, prompt }
       this.#note('steer', { text: words })
@@ -302,20 +278,15 @@ export class AgentSession {
       this.#note('steer-refused', { reason: reply.reason ?? reply.outcome ?? agentError(reply.error) })
     }
     // The turn may have ended while the Agent thought about it.
-    if (!this.busy) { void this.#turn(prompt, words, request, work); return 'started' }
-    this.queue.push({ prompt, words, request, work })
+    if (!this.busy) { void this.#turn(prompt, words, request); return 'started' }
+    this.queue.push({ prompt, words, request })
     this.save()
     return 'queued'
   }
 
-  #turn(prompt, words, request, work) {
+  #turn(prompt, words, request) {
     const { record } = this
     this.turn = { n: ++record.turns, reply: '', startedAt: this.now(), calls: new Map() }
-    const scope = companyRequest(request ?? record.requests?.at(-1)?.id)
-    if (scope) {
-      const [, organization, grant, company, controller] = scope
-      this.turn.share = { organization, grant, company, controller, run: work?.company === company ? work.run.split('.')[0] : undefined }
-    }
     if (record.limits?.maxMs) this.turn.timer = setTimeout(() => void this.#limit('maxMs'), record.limits.maxMs)
     record.title ||= firstLine(words)
     if (request) record.requests = [...(record.requests ?? []).filter(one => one.id !== request), { id: request, turn: this.turn.n }].slice(-KEPT_REQUESTS)
@@ -348,13 +319,13 @@ export class AgentSession {
     if (stopped || (record.held && !next)) void this.letGo()
     record.state = turn.limit ? 'limit' : 'idle'
     this.#signal()
-    if (next) void (this.link ? this.#turn(next.prompt, next.words, next.request, next.work) : this.#resumeWith(next))
+    if (next) void (this.link ? this.#turn(next.prompt, next.words, next.request) : this.#resumeWith(next))
   }
 
-  async #resumeWith({ prompt, words, request, work }) {
+  async #resumeWith({ prompt, words, request }) {
     try { await this.open() } catch { return } // told by the session's own state
-    if (this.busy) this.queue.unshift({ prompt, words, request, work })
-    else void this.#turn(prompt, words, request, work)
+    if (this.busy) this.queue.unshift({ prompt, words, request })
+    else void this.#turn(prompt, words, request)
   }
 
   /**
@@ -383,9 +354,8 @@ export class AgentSession {
   }
 
   async #permission({ toolCall = {}, options = [] }, signal) {
-    const shared = this.turn?.share
     const choose = kind => {
-      const option = options.find(item => item.kind === `${kind}_once`) ?? (!shared && options.find(item => item.kind === `${kind}_always`))
+      const option = options.find(item => item.kind === `${kind}_once`) ?? options.find(item => item.kind === `${kind}_always`)
       return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } }
     }
     // A request may name the call only by its id (CodeBuddy): what the Agent said of it before goes with it.
@@ -393,7 +363,7 @@ export class AgentSession {
     // The turn is being stopped, perhaps at this very step.
     if (this.stopping) return { outcome: { outcome: 'cancelled' } }
     const call = told(this.turn?.calls.get(toolCall.toolCallId), toolCall), { title, details } = stepText(call)
-    if (!shared && LOOKS.has(call.kind) && this.record.access !== 'folder') {
+    if (LOOKS.has(call.kind) && this.record.access !== 'folder') {
       this.#note('answered', { title, decision: 'allow', by: 'it only looks' })
       return choose('allow')
     }
@@ -433,8 +403,7 @@ export class AgentSession {
         resolve(reply)
       }
       const withdrawn = () => answer(undefined)
-      const share = ask.kind === 'permission' && this.turn?.share
-      this.asks.set(id, { id, at: this.now(), ...ask, ...(share ? { share: { ...share, turn: this.turn.n, challenge: randomBytes(16).toString('hex') } } : {}), answer })
+      this.asks.set(id, { id, at: this.now(), ...ask, answer })
       signal?.addEventListener('abort', withdrawn, { once: true })
       this.#note('asks', { ask: id, kind: ask.kind, title: ask.title, details: ask.details, ...(ask.fields ? { fields: ask.fields } : {}) })
       this.record.state = 'waiting'
@@ -445,12 +414,9 @@ export class AgentSession {
   /**
    * Answers one. Allowing a step is the person's alone (`person`): a commander may refuse it, or answer a question.
    */
-  answer(id, { decision, values, reason }, { by, person = false, challenge } = {}) {
+  answer(id, { decision, values, reason }, { by, person = false } = {}) {
     const ask = this.asks.get(id)
     if (!ask) throw failure('This was answered already, or the Agent took it back', 'ASK_GONE')
-    if (ask.share && (!person || challenge !== ask.share.challenge || this.stopping || this.turn?.n !== ask.share.turn)) {
-      throw failure('这次共享电脑提问需要主人确认', 'PERSON_ONLY')
-    }
     if (decision === 'reject') {
       ask.answer({ decision: 'reject' }, by)
       // ACP's refusal carries no words: the reason goes to the Agent as a word into its turn.

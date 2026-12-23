@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { createServer, request } from 'node:http'
 import { connect } from 'node:net'
-import { mkdtemp, rm, writeFile, chmod } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,7 +13,46 @@ import { createServices, serviceAddress, serviceTarget } from '../products/linxi
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519')
 const RAW = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url')
-const HOST = 'opengame-abc123-dev.linxiq.test'
+const HOST = 'opengame.app.linxiq.cn:20444'
+const TICKET = 't'.repeat(43)
+const PUBLISHER_URL = 'wss://publisher.app.linxiq.cn:20444/_linxiq/publisher'
+const publisherPayload = (ticket = TICKET) => ({
+  hostSuffix: '.app.linxiq.cn:20444',
+  publisherHost: 'publisher.app.linxiq.cn:20444',
+  publisherUrl: PUBLISHER_URL,
+  assertionPublicKey: RAW,
+  ticket,
+  expiresAt: Date.now() + 60_000,
+})
+
+/** Stub WebSocket that completes hello -> ready in memory without external network calls. */
+class StubPublisherSocket {
+  static OPEN = 1
+  static CLOSED = 3
+  constructor(url) {
+    this.url = url
+    this.readyState = 0
+    queueMicrotask(() => {
+      if (this.readyState === 3) return
+      this.readyState = 1
+      this.onopen?.({})
+    })
+  }
+  send(data) {
+    if (typeof data !== 'string') return
+    const msg = JSON.parse(data)
+    if (msg.t === 'hello') {
+      queueMicrotask(() => {
+        if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify({ t: 'ready', v: 1 }) })
+      })
+    }
+  }
+  close(code = 1000, reason = '') {
+    if (this.readyState === 3) return
+    this.readyState = 3
+    this.onclose?.({ code, reason })
+  }
+}
 /** An assertion as the edge Worker writes it. */
 function assertion(claims, key = privateKey) {
   const body = Buffer.from(JSON.stringify({ s: 'svc-1', h: HOST, u: 'user-1', v: 1, e: Math.floor(Date.now() / 1000) + 30, r: 'x', ...claims })).toString('base64url')
@@ -82,13 +121,13 @@ test('网关：只转给本机登记的目标，改写 Host/Origin 和跳转地�
   // A service this gateway does not serve (just removed here): the Worker asks the Server again (Linxiq-Refused).
   const gone = await get(port, '/hello', { 'linxiq-assertion': assertion({ s: 'svc-gone' }) })
   assert.equal(gone.status, 403); assert.equal(gone.headers['linxiq-refused'], 'unknown service')
-  const ok = await get(port, '/hello?x=1', { 'linxiq-assertion': assertion({}), origin: `https://${HOST}`, referer: `https://${HOST}/page`, 'cf-connecting-ip': '203.0.113.9' })
+  const ok = await get(port, '/hello?x=1', { 'linxiq-assertion': assertion({}), origin: `https://${HOST}`, referer: `https://${HOST}/page`, 'x-forwarded-for': '192.0.2.9' })
   assert.equal(ok.status, 200); assert.equal(ok.body, 'app:/hello?x=1')
   const forwarded = seen.at(-1)
   assert.equal(forwarded.host, `127.0.0.1:${app.address().port}`)
   assert.equal(forwarded.origin, `http://127.0.0.1:${app.address().port}`)
   assert.equal(forwarded.referer, `http://127.0.0.1:${app.address().port}/page`)
-  assert.equal(forwarded['x-forwarded-for'], '203.0.113.9')
+  assert.equal(forwarded['x-forwarded-for'], '192.0.2.9')
   assert.equal(forwarded['linxiq-assertion'], undefined)
   const moved = await get(port, '/go', { 'linxiq-assertion': assertion({}) })
   assert.equal(moved.headers.location, `https://${HOST}/there`)
@@ -149,41 +188,48 @@ test('网关：边生成边发的回应，连上就先送出状态和头，之�
   assert.equal(empty.status, 204); assert.equal(empty.body, '')
 })
 
-test('发布：先建隧道（令牌只存私有文件）再登记；移除后清掉本机记录', async t => {
+test('发布：先建国内流式发布通道再登记，支持可选 slug 与 directPaths 回显，移除后清掉本机记录', async t => {
   const home = await mkdtemp(join(tmpdir(), 'linxiq-services-'))
-  const connector = join(home, 'fake-cloudflared')
-  await writeFile(connector, '#!/bin/sh\nsleep 30\n'); await chmod(connector, 0o755)
-  process.env.LINXIQ_CLOUDFLARED = connector
   const calls = []
   const fetch = async (url, init = {}) => {
     const { pathname } = new URL(url), method = init.method ?? 'GET', body = init.body ? JSON.parse(init.body) : undefined
     calls.push([method, pathname, body])
     assert.equal(init.headers.authorization, 'Bearer device-token')
-    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json({ deviceHost: 'd-1-dev.linxiq.test', tunnelToken: 'run-token', edgeKey: RAW, domain: 'linxiq.test' })
-    if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) return Response.json({ key: pathname.split('/').pop(), id: 'svc-1', name: body.name, host: HOST, url: `https://${HOST}/`, version: 1, paused: false, disabled: false })
+    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json(publisherPayload())
+    if (method === 'POST' && pathname === '/api/v1/services/workbench-ticket') return Response.json(publisherPayload('r'.repeat(43)))
+    if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) {
+      const slug = body.slug ?? pathname.split('/').pop()
+      const host = `${slug}.app.linxiq.cn:20444`
+      return Response.json({ key: pathname.split('/').pop(), id: 'svc-1', name: body.name, slug, host, url: `https://${host}/`, version: 1, paused: false, disabled: false, ...(body.directPaths ? { directPaths: body.directPaths } : {}) })
+    }
     if (method === 'DELETE') return Response.json({ status: 'removed' })
     if (pathname === '/api/v1/services/device') { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: [] }) }
     if (pathname === '/api/v1/services/heartbeat') return Response.json({ status: 'ok' })
     throw new Error(`unexpected ${method} ${pathname}`)
   }
-  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch })
-  t.after(async () => { services.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
+  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch, WebSocketImpl: StubPublisherSocket })
+  t.after(async () => { services.close(); await rm(home, { recursive: true, force: true }) })
 
-  const published = await services.publish({ name: 'OpenGame', url: 'http://127.0.0.1:3000' })
-  assert.equal(published.url, `https://${HOST}/`)
+  const published = await services.publish({ name: 'OpenGame', url: 'http://127.0.0.1:3000', slug: 'xiaoshuo', directPaths: ['/assets/'] })
+  assert.equal(published.url, 'https://xiaoshuo.app.linxiq.cn:20444/')
+  assert.equal(published.slug, 'xiaoshuo')
+  assert.deepEqual(published.directPaths, ['/assets/'])
   assert.equal(calls.find(([method, path]) => method === 'PUT' && path.endsWith('/opengame'))[2].entry, undefined)
+  assert.equal(calls.find(([method, path]) => method === 'PUT' && path.endsWith('/opengame'))[2].slug, 'xiaoshuo')
   assert.equal(published.key, 'opengame')
   assert.deepEqual(calls.filter(([method]) => method === 'PUT').map(call => call.slice(0, 2)), [['PUT', '/api/v1/services/publisher'], ['PUT', '/api/v1/services/items/opengame']])
   assert.ok(calls[0][2].gatewayPort > 0)
+  await new Promise(resolve => setTimeout(resolve, 20))
   const listed = services.list()
   assert.equal(listed.items[0].target, 'http://127.0.0.1:3000')
-  assert.equal(listed.deviceHost, 'd-1-dev.linxiq.test')
-  // The list does not hold the tunnel token; its own file does, readable by the owner only.
+  assert.equal(listed.items[0].slug, 'xiaoshuo')
+  assert.deepEqual(listed.items[0].directPaths, ['/assets/'])
+  assert.equal(listed.reach, 'workbench')
+  assert.equal(listed.channel.connected, true)
+  // Publisher ticket stays in memory only — never written into the local list JSON or any .tunnel file.
   const dir = join(home, 'services'), [list] = (await import('node:fs')).readdirSync(dir).filter(name => name.endsWith('.json'))
-  assert.ok(!readFileSync(join(dir, list), 'utf8').includes('run-token'))
-  const tokenFile = join(dir, list.replace('.json', '.tunnel'))
-  assert.equal(readFileSync(tokenFile, 'utf8'), 'run-token')
-  if (process.platform !== 'win32') assert.equal((await import('node:fs')).statSync(tokenFile).mode & 0o777, 0o600)
+  assert.ok(!readFileSync(join(dir, list), 'utf8').includes(TICKET))
+  assert.equal(existsSync(join(dir, list.replace('.json', '.tunnel'))), false)
   // A publish just made is not taken back by a poll answer from before it.
   await new Promise(resolve => setTimeout(resolve, 150))
   assert.equal(services.list().items.length, 1)
@@ -273,63 +319,67 @@ test('托盘「服务」页的卡片写明最近是谁在调用（Remote 的服�
   assert.equal(callsView({ total: 0, recent: [] }, now), undefined)
 })
 
-test('服务模块的一次性打开链接：认服务器公网地址上的 /app/service-open（电脑可能用 IP 连），别的地址不认', async () => {
+test('服务模块的一次性打开链接：只认 /app/service-open#<43位令牌>，含 :20444 端口的国内地址原样传给 Remote，拒绝旧 /app/service-route', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'linxiq-open-'))
   let reply = { url: 'https://dev.example/app/service-open#' + 't'.repeat(43) }
   const calls = []
-  const services = createServices({ home: dir, server: () => 'https://203.0.113.9:20443', account: () => 'me@example.test', token: async () => 'access',
+  const services = createServices({ home: dir, server: () => 'https://192.0.2.9:20443', account: () => 'me@example.test', token: async () => 'access',
     fetch: async (url, init) => { calls.push([init.method, new URL(url).pathname, JSON.parse(init.body)]); return new Response(JSON.stringify(reply), { status: 200 }) } })
-  assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/'), reply.url)
-  assert.deepEqual(calls[0], ['POST', '/api/v1/workbench/open', { host: 'opengame-x-dev.linxiq.test' }])
+  assert.equal(await services.openLink(`https://${HOST}/`), reply.url)
+  assert.deepEqual(calls[0], ['POST', '/api/v1/workbench/open', { host: HOST }])
   // A service's own page goes along, to land on.
-  assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/app?tab=2#top'), reply.url)
-  const choose = new URL('https://dev.example/app/service-route')
-  choose.searchParams.set('host','opengame-x-dev.linxiq.test')
-  choose.searchParams.set('page','/app?tab=2#top')
-  reply = { url: choose.href }
-  assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/app?tab=2#top'), choose.href)
-  choose.searchParams.set('host','untrusted.example')
-  reply = { url: choose.href }
-  assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/app?tab=2#top'), undefined)
-  assert.deepEqual(calls[1], ['POST', '/api/v1/workbench/open', { host: 'opengame-x-dev.linxiq.test', page: '/app?tab=2#top' }])
-  for (const url of ['https://dev.example/phish#' + 't'.repeat(43), 'https://dev.example/app/service-open#short', 'http://dev.example/app/service-open#' + 't'.repeat(43), 'javascript:alert(1)', 42]) {
+  assert.equal(await services.openLink(`https://${HOST}/app?tab=2#top`), reply.url)
+  assert.deepEqual(calls[1], ['POST', '/api/v1/workbench/open', { host: HOST, page: '/app?tab=2#top' }])
+  // Legacy /app/service-route racing page is no longer accepted.
+  const legacyRoute = new URL('https://dev.example/app/service-route')
+  legacyRoute.searchParams.set('host', HOST)
+  legacyRoute.searchParams.set('page', '/app?tab=2#top')
+  for (const url of [legacyRoute.href, 'https://dev.example/phish#' + 't'.repeat(43), 'https://dev.example/app/service-open#short', 'http://dev.example/app/service-open#' + 't'.repeat(43), 'javascript:alert(1)', 42]) {
     reply = { url }
-    assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/'), undefined, String(url))
+    assert.equal(await services.openLink(`https://${HOST}/`), undefined, String(url))
   }
   await rm(dir, { recursive: true, force: true })
 })
 
-test('Agent 的服务工具：发布本机应用并记下是哪个 Agent，暂停、恢复、移除；每台电脑最多 10 个，局域网地址不行', async t => {
+test('Agent 的服务工具：发布本机应用并记下是哪个 Agent，支持可选 slug、directPaths 只读回显，暂停、恢复、移除；每台电脑最多 10 个，局域网地址不行', async t => {
   const { createServicesTool, agentName } = await import('../products/linxiq-computer/services-tool.js')
   const home = await mkdtemp(join(tmpdir(), 'linxiq-services-tool-'))
-  const connector = join(home, 'fake-cloudflared')
-  await writeFile(connector, '#!/bin/sh\nsleep 30\n'); await chmod(connector, 0o755)
-  process.env.LINXIQ_CLOUDFLARED = connector
   const calls = []
   const fetch = async (url, init = {}) => {
     const { pathname } = new URL(url), method = init.method ?? 'GET', body = init.body ? JSON.parse(init.body) : undefined
     calls.push([method, pathname, body])
-    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json({ deviceHost: 'd-1-dev.linxiq.test', tunnelToken: 'run-token', edgeKey: RAW, domain: 'linxiq.test' })
-    if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) { const key = pathname.split('/').pop(); return Response.json({ key, id: `svc-${key}`, name: body.name, host: `${key}-x-dev.linxiq.test`, url: `https://${key}-x-dev.linxiq.test/`, version: 1, paused: false, disabled: false }) }
+    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json(publisherPayload())
+    if (method === 'POST' && pathname === '/api/v1/services/workbench-ticket') return Response.json(publisherPayload('r'.repeat(43)))
+    if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) {
+      const key = pathname.split('/').pop(), slug = body.slug ?? key
+      const host = `${slug}.app.linxiq.cn:20444`
+      return Response.json({ key, id: `svc-${key}`, name: body.name, slug, host, url: `https://${host}/`, version: 1, paused: false, disabled: false, ...(body.directPaths ? { directPaths: body.directPaths } : {}) })
+    }
     if (method === 'PATCH') return Response.json({ key: pathname.split('/').pop(), id: 'svc-1', paused: body.paused, disabled: false, version: 2 })
     if (method === 'DELETE') return Response.json({ status: 'removed' })
-    if (method === 'GET' && pathname === '/api/v1/workbench/services') return Response.json({ items: [{ url: 'https://web-x-dev.linxiq.test/' }], shared: [{ url: 'https://friend-y-dev.linxiq.test/' }] })
+    if (method === 'GET' && pathname === '/api/v1/workbench/services') return Response.json({ items: [{ url: 'https://web.app.linxiq.cn:20444/' }], shared: [{ url: 'https://friend.app.linxiq.cn:20444/' }] })
     if (method === 'POST' && pathname === '/api/v1/workbench/open') return Response.json({ url: 'https://dev.example/app/service-open#' + 't'.repeat(43) })
     if (pathname === '/api/v1/services/device') { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: [] }) }
     if (pathname === '/api/v1/services/heartbeat') return Response.json({ status: 'ok' })
     throw new Error(`unexpected ${method} ${pathname}`)
   }
-  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch })
-  t.after(async () => { services.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
+  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch, WebSocketImpl: StubPublisherSocket })
+  t.after(async () => { services.close(); await rm(home, { recursive: true, force: true }) })
   const tool = createServicesTool({ services: () => services })
   const run = (args, caller = { name: 'MacBook-claude-code', assistant: 'Claude Code' }) => tool({ args, options: { caller } }).then(result => JSON.parse(result.text))
 
   assert.equal(agentName({ name: 'MacBook-codex' }), 'MacBook-codex')
-  const published = await run({ action: 'publish', name: 'web', url: 'http://127.0.0.1:3000' })
+  const published = await run({ action: 'publish', name: 'web', url: 'http://127.0.0.1:3000', slug: 'myweb' })
   assert.deepEqual(published.by, { kind: 'agent', name: 'Claude Code' })
-  assert.deepEqual(calls.find(([method, path]) => method === 'PUT' && path === '/api/v1/services/items/web')[2], { name: 'web', target: 'http://127.0.0.1:3000', by: { kind: 'agent', name: 'Claude Code' } })
+  assert.equal(published.url, 'https://myweb.app.linxiq.cn:20444/')
+  assert.deepEqual(calls.find(([method, path]) => method === 'PUT' && path === '/api/v1/services/items/web')[2], { name: 'web', target: 'http://127.0.0.1:3000', slug: 'myweb', by: { kind: 'agent', name: 'Claude Code' } })
+  // Owner configures directPaths on the host; link_services list read-only echoes canonical url, status & directPaths.
+  await services.publish({ name: 'web', url: 'http://127.0.0.1:3000', slug: 'myweb', directPaths: ['/media/'] })
   await assert.rejects(run({ action: 'publish', name: 'router', url: 'http://192.168.1.1' }), /本机|127\.0\.0\.1|localhost/)
-  assert.equal((await run({ action: 'list' })).items[0].by.name, 'Claude Code')
+  const listed = await run({ action: 'list' })
+  assert.equal(listed.items[0].by.name, 'Claude Code')
+  assert.equal(listed.items[0].url, 'https://myweb.app.linxiq.cn:20444/')
+  assert.deepEqual(listed.items[0].directPaths, ['/media/'])
   assert.equal((await run({ action: 'pause', name: 'web' })).key, 'web')
   assert.equal((await run({ action: 'resume', key: 'web' })).key, 'web')
   await assert.rejects(run({ action: 'pause' }), /key 或 name/)
@@ -341,52 +391,15 @@ test('Agent 的服务工具：发布本机应用并记下是哪个 Agent，暂�
   await assert.rejects(createServicesTool({ services: () => undefined })({ args: { action: 'list' } }), /没有登录/)
 
   // The Agents' browser: the account's services (its own, shared with it) through a one-use link; other sites as they are.
-  assert.match(await services.agentOpenLink('https://friend-y-dev.linxiq.test/page'), /\/app\/service-open#t{43}$/)
+  assert.match(await services.agentOpenLink('https://friend.app.linxiq.cn:20444/page'), /\/app\/service-open#t{43}$/)
   assert.equal(await services.agentOpenLink('https://example.com/'), undefined)
-  assert.equal(await services.agentOpenLink('http://web-x-dev.linxiq.test/'), undefined)
+  assert.equal(await services.agentOpenLink('http://web.app.linxiq.cn:20444/'), undefined)
   assert.equal(calls.filter(([method, path]) => method === 'GET' && path === '/api/v1/workbench/services').length, 1, 'the hostnames are kept a minute')
-})
-
-test('隧道默认用 HTTP/2；改协议后用新协议重连，并读出实际连上的协议和机房', async () => {
-  const { createTunnel } = await import('../products/linxiq-computer/service-tunnel.js')
-  const { EventEmitter } = await import('node:events')
-  const { PassThrough } = await import('node:stream')
-  const started = []
-  let chosen = 'http2'
-  const run = (program, args, options) => {
-    const child = new EventEmitter()
-    child.stderr = new PassThrough()
-    child.kill = () => setImmediate(() => child.emit('exit', null))
-    started.push({ args, token: options.env.TUNNEL_TOKEN, child })
-    return child
-  }
-  const tunnel = createTunnel({ binary: () => '/bin/cloudflared', protocol: () => chosen, run })
-  tunnel.start('run-token')
-  assert.deepEqual(started[0].args, ['tunnel', '--no-autoupdate', '--loglevel', 'info', '--protocol', 'http2', 'run'])
-  assert.equal(started[0].token, 'run-token')
-  // The token is never on the command line.
-  assert.ok(!started[0].args.includes('run-token'))
-  started[0].child.stderr.write('2026-12-08T01:00:00Z INF Registered tunnel connection connIndex=0 connection=abc event=0 ip=198.41.192.7 location=hkg08 protocol=http2\n')
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(tunnel.status().connected, { protocol: 'http2', location: 'hkg08' })
-  assert.equal(tunnel.status().connections, 1)
-  chosen = 'quic'
-  tunnel.restart()
-  assert.equal(started.length, 2)
-  assert.ok(started[1].args.includes('quic'))
-  assert.equal(tunnel.status().protocol, 'quic')
-  // The replaced connector's exit does not start a third one.
-  await new Promise(resolve => setTimeout(resolve, 20))
-  assert.equal(started.length, 2)
-  tunnel.stop()
 })
 
 test('stdio 的 MCP 服务：发布前试运行，服务器只记 stdio://localhost/<哈希>（不含命令）；经网关走通 MCP；Agent 发布命令要这台电脑开了远程命令', async t => {
   const { createServicesTool } = await import('../products/linxiq-computer/services-tool.js')
   const home = await mkdtemp(join(tmpdir(), 'linxiq-services-stdio-'))
-  const connector = join(home, 'fake-cloudflared')
-  await writeFile(connector, '#!/bin/sh\nsleep 30\n'); await chmod(connector, 0o755)
-  process.env.LINXIQ_CLOUDFLARED = connector
   const fake = join(home, 'fake-mcp.mjs')
   await writeFile(fake, `import { createInterface } from 'node:readline'
 createInterface({ input: process.stdin }).on('line', line => { const m = JSON.parse(line)
@@ -399,15 +412,16 @@ createInterface({ input: process.stdin }).on('line', line => { const m = JSON.pa
   const fetch = async (url, init = {}) => {
     const { pathname } = new URL(url), method = init.method ?? 'GET', body = init.body ? JSON.parse(init.body) : undefined
     calls.push([method, pathname, body])
-    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json({ deviceHost: 'd-1-dev.linxiq.test', tunnelToken: 'run-token', edgeKey: RAW, domain: 'linxiq.test' })
+    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json(publisherPayload())
+    if (method === 'POST' && pathname === '/api/v1/services/workbench-ticket') return Response.json(publisherPayload('r'.repeat(43)))
     if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) { record = { key: pathname.split('/').pop(), id: 'svc-1', name: body.name, host: HOST, url: `https://${HOST}/`, version: 1, paused: false, disabled: false, target: body.target }; return Response.json(record) }
     if (method === 'DELETE') { record = undefined; return Response.json({ status: 'removed' }) }
     if (pathname === '/api/v1/services/device') { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: record ? [record] : [] }) }
     if (pathname === '/api/v1/services/heartbeat') return Response.json({ status: 'ok' })
     throw new Error(`unexpected ${method} ${pathname}`)
   }
-  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch })
-  t.after(async () => { services.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
+  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch, WebSocketImpl: StubPublisherSocket })
+  t.after(async () => { services.close(); await rm(home, { recursive: true, force: true }) })
 
   // A command that does not come up: nothing reaches the Server.
   await assert.rejects(services.publish({ name: 'broken', command: 'linxiq-no-such-command-xyz' }), error => error.code === 'SERVICE_COMMAND_FAILED')
@@ -427,10 +441,10 @@ createInterface({ input: process.stdin }).on('line', line => { const m = JSON.pa
   assert.match(sent.target, /^stdio:\/\/localhost\/[0-9a-f]{16}$/)
   assert.ok(!JSON.stringify(calls).includes('secret-123'), 'the command (and what it holds) stays on this computer')
 
-  // Through the gateway with the Worker's assertion: MCP's initialize, then a request in the session.
-  const port = services.list().items.length && await (async () => { for (let i = 0; i < 50; i++) { const listed = services.list(); if (listed.deviceHost) break; await new Promise(resolve => setTimeout(resolve, 20)) } return calls.find(([, path]) => path === '/api/v1/services/publisher')[2].gatewayPort })()
-  const call = (body, headers = {}) => fetch_(`http://127.0.0.1:${port}/mcp`, { method: 'POST', headers: { 'linxiq-assertion': assertion({ v: 1 }), 'content-type': 'application/json', accept: 'application/json', ...headers }, body: JSON.stringify(body) })
+  // Through the gateway with the edge assertion: MCP's initialize, then a request in the session.
+  const port = calls.find(([, path]) => path === '/api/v1/services/publisher')[2].gatewayPort
   const fetch_ = globalThis.fetch
+  const call = (body, headers = {}) => fetch_(`http://127.0.0.1:${port}/mcp`, { method: 'POST', headers: { 'linxiq-assertion': assertion({ v: 1 }), 'content-type': 'application/json', accept: 'application/json', ...headers }, body: JSON.stringify(body) })
   const opened = await call({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } })
   assert.equal(opened.status, 200)
   const session = opened.headers.get('mcp-session-id')
@@ -456,13 +470,11 @@ test('服务自己的 Authorization：存在这台电脑上，列表只说“有
   const app = createServer((req, res) => { if (req.headers['x-forwarded-host']) seen.push(req.headers.authorization); res.end('ok') })
   app.listen(0, '127.0.0.1'); await once(app, 'listening')
   const home = await mkdtemp(join(tmpdir(), 'linxiq-services-auth-'))
-  const connector = join(home, 'fake-cloudflared')
-  await writeFile(connector, '#!/bin/sh\nsleep 30\n'); await chmod(connector, 0o755)
-  process.env.LINXIQ_CLOUDFLARED = connector
   let record
   const fetch = async (url, init = {}) => {
     const { pathname } = new URL(url), method = init.method ?? 'GET', body = init.body ? JSON.parse(init.body) : undefined
-    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json({ deviceHost: 'd-1-dev.linxiq.test', tunnelToken: 'run-token', edgeKey: RAW, domain: 'linxiq.test' })
+    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json(publisherPayload())
+    if (method === 'POST' && pathname === '/api/v1/services/workbench-ticket') return Response.json(publisherPayload('r'.repeat(43)))
     if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) { record = { key: pathname.split('/').pop(), id: 'svc-1', name: body.name, host: HOST, url: `https://${HOST}/`, version: 1, paused: false, disabled: false, target: body.target }; return Response.json(record) }
     if (pathname === '/api/v1/services/device') { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: record ? [record] : [] }) }
     if (pathname === '/api/v1/services/heartbeat') return Response.json({ status: 'ok' })
@@ -470,8 +482,8 @@ test('服务自己的 Authorization：存在这台电脑上，列表只说“有
     throw new Error(`unexpected ${method} ${pathname}`)
   }
   const calls = []
-  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch: async (url, init) => { calls.push(init?.body ?? ''); return fetch(url, init) } })
-  t.after(async () => { services.close(); app.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
+  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch: async (url, init) => { calls.push(init?.body ?? ''); return fetch(url, init) }, WebSocketImpl: StubPublisherSocket })
+  t.after(async () => { services.close(); app.close(); await rm(home, { recursive: true, force: true }) })
   const published = await services.publish({ name: 'api', url: `http://127.0.0.1:${app.address().port}`, authorization: 'Bearer sk-app-own' })
   assert.equal(published.authorization, true)
   assert.ok(!JSON.stringify(services.list()).includes('sk-app-own'))
@@ -495,23 +507,23 @@ test('服务自己的 Authorization：存在这台电脑上，列表只说“有
   assert.equal(seen.at(-1), undefined)
 })
 
-test('服务掉线和恢复各说一次：连着两次没回答才算；没说成就接着说；重启灵栖不重说，也不漏说；有一家总够不着，别的照样听得到恢复', async t => {
-  const home = await mkdtemp(join(tmpdir(), 'linxiq-service-turn-')), connector = join(home, 'fake-cloudflared'), turns = []
-  await writeFile(connector, '#!/bin/sh\nsleep 30\n'); await chmod(connector, 0o755); process.env.LINXIQ_CLOUDFLARED = connector
+test('服务掉线和恢复各说一次：连着两次没回答才算；没说成就接着说；重启灵栖不重说，也不漏说', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'linxiq-service-turn-')), turns = []
   const fetch = async (url, init = {}) => {
-    const { pathname } = new URL(url), item = { key: 'web', id: 'svc-web', name: 'web', host: 'web-x.linxiq.test', url: 'https://web-x.linxiq.test/', version: 1 }
-    if (pathname.endsWith('/publisher')) return Response.json({ deviceHost: 'd-1.linxiq.test', tunnelToken: 'run-token', edgeKey: RAW, domain: 'linxiq.test' })
+    const { pathname } = new URL(url), item = { key: 'web', id: 'svc-web', name: 'web', host: 'web.app.linxiq.cn:20444', url: 'https://web.app.linxiq.cn:20444/', version: 1 }
+    if (pathname.endsWith('/publisher')) return Response.json(publisherPayload())
+    if (pathname.endsWith('/workbench-ticket')) return Response.json(publisherPayload('r'.repeat(43)))
     if (pathname.endsWith('/items/web')) return Response.json(item)
     if (pathname.endsWith('/device')) { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: [item] }) }
     return Response.json({ status: 'ok' })
   }
   let app, fails = 1, away = false, cut = false
   const up = async port => { app = createServer((_req, res) => res.end('ok')).listen(port, '127.0.0.1'); await once(app, 'listening'); return app.address().port }, down = () => new Promise(resolve => { app.close(resolve); app.closeAllConnections() })
-  const begin = () => createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch, timing: { beat: 40 },
+  const begin = () => createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch, WebSocketImpl: StubPublisherSocket, timing: { beat: 40 },
     onTurn: async (turn, note) => { turns.push(turn); if (cut) { note.asking(['one', 'two']); note.heard('one'); return new Promise(() => {}) } if (fails-- > 0) throw new Error('not now'); return { told: ['one'], ...(away ? { missed: new Error('two is away') } : {}) } } })
   const until = async (what, find) => { for (let i = 0; i < 300; i++) { if (find()) return; await new Promise(resolve => setTimeout(resolve, 20)) } assert.fail(what) }
   let services = begin()
-  t.after(async () => { services.close(); app?.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
+  t.after(async () => { services.close(); app?.close(); await rm(home, { recursive: true, force: true }) })
   const port = await up(0); await services.publish({ name: 'web', url: `http://127.0.0.1:${port}` }); assert.deepEqual(services.published(), [{ id: 'svc-web', name: 'web' }])
   await new Promise(resolve => setTimeout(resolve, 150)); assert.deepEqual(turns, [], 'all the time there')
   await down(); await until('掉线说了', () => turns.length === 2)
@@ -520,7 +532,7 @@ test('服务掉线和恢复各说一次：连着两次没回答才算；没说�
   services.close(); services = begin(); services.start(); await new Promise(resolve => setTimeout(resolve, 300)); assert.equal(turns.length, 2, 'told before the restart')
   await up(port); await until('恢复说了', () => turns.length === 3); assert.deepEqual([turns[2].state, turns[2].since], ['up', turns[0].since])
   await new Promise(resolve => setTimeout(resolve, 200)); assert.equal(turns.length, 3); assert.deepEqual(turns.map(turn => turn.told), [[], [], ['one']])
-  // One company that cannot be reached all the while: the other hears that it is down, and that it is back, also after a restart.
+  // One target that cannot be reached all the while: the other hears that it is down, and that it is back, also after a restart.
   away = true; await down(); await until('掉线说了一半', () => turns.length >= 6); const { since } = turns[4]; assert.ok(since > turns[0].since)
   services.close(); services = begin(); services.start(); await until('重启后还是同一次', () => turns.at(-1).since === since && turns.length >= 8); assert.deepEqual(turns.at(-1).told.slice(0, 1), ['one'])
   const before = turns.length; await up(port); await until('恢复说了', () => turns.at(-1).state === 'up'); assert.ok(turns.length > before); assert.deepEqual([turns.at(-1).since, turns.at(-1).told[0]], [since, 'one'])
@@ -530,34 +542,68 @@ test('服务掉线和恢复各说一次：连着两次没回答才算；没说�
   await until('恢复了', () => turns.at(-1).state === 'up'); assert.deepEqual([turns.at(-1).told, turns.at(-1).asked], [['one'], ['two']])
 })
 
-test('常驻插件服务登记时附带 plugin 与 slot 的 resident 标记，key 和 target 由二者推导', async t => {
-  const { createHash, randomUUID } = await import('node:crypto')
-  const home = await mkdtemp(join(tmpdir(), 'linxiq-resident-publish-'))
-  const connector = join(home, 'fake-cloudflared')
-  await writeFile(connector, '#!/bin/sh\nsleep 30\n'); await chmod(connector, 0o755)
-  process.env.LINXIQ_CLOUDFLARED = connector
+test('国内通道重连通过 POST /api/v1/services/workbench-ticket 换一次性票据，且发布请求严格只含允许字段', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'linxiq-workbench-ticket-'))
   const calls = []
+  const sockets = []
+  class ReconnectSocket extends StubPublisherSocket {
+    constructor(url) {
+      super(url)
+      sockets.push(this)
+    }
+  }
+  let ticketCalls = 0
   const fetch = async (url, init = {}) => {
     const { pathname } = new URL(url), method = init.method ?? 'GET', body = init.body ? JSON.parse(init.body) : undefined
     calls.push([method, pathname, body])
-    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json({ deviceHost: 'd-1-dev.linxiq.test', tunnelToken: 'run-token', edgeKey: RAW, domain: 'linxiq.test' })
-    if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) return Response.json({ key: pathname.split('/').pop(), id: 'svc-resident', name: body.name, host: 'resident.example.test', url: 'https://resident.example.test/', version: 1, paused: false, disabled: false })
-    if (pathname === '/api/v1/services/device') { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: [] }) }
+    if (method === 'PUT' && pathname === '/api/v1/services/publisher') {
+      return Response.json(publisherPayload('a'.repeat(43)))
+    }
+    if (method === 'POST' && pathname === '/api/v1/services/workbench-ticket') {
+      ticketCalls += 1
+      return Response.json(publisherPayload('b'.repeat(43)))
+    }
+    if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) {
+      return Response.json({
+        key: pathname.split('/').pop(),
+        id: 'svc-strict',
+        name: body.name,
+        host: `${body.slug ?? 'strict'}.app.linxiq.cn:20444`,
+        url: `https://${body.slug ?? 'strict'}.app.linxiq.cn:20444/`,
+        version: 1,
+        target: body.target,
+        paused: false,
+        disabled: false,
+      })
+    }
+    if (pathname === '/api/v1/services/device') {
+      await new Promise(resolve => setTimeout(resolve, 40))
+      return Response.json({ version: 1, hostSuffix: '.app.linxiq.cn:20444', items: [] })
+    }
     if (pathname === '/api/v1/services/heartbeat') return Response.json({ status: 'ok' })
     throw new Error(`unexpected ${method} ${pathname}`)
   }
-  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch, resident: { available: () => true, request: async () => ({}) } })
-  t.after(async () => { services.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
-  const slot = randomUUID(), address = createHash('sha256').update(JSON.stringify(['resident', 'company', slot])).digest('hex')
-  const published = await services.publishResident({ pluginId: 'company', slot, name: '公司服务', scope: 'scope-1' }, new AbortController().signal)
-  const key = `resident-${address.slice(0, 32)}`, target = `stdio://localhost/${address.slice(0, 16)}`
-  assert.equal(published.id, 'svc-resident')
-  const pushed = calls.find(([method, path]) => method === 'PUT' && path === `/api/v1/services/items/${key}`)
+  const services = createServices({
+    home,
+    server: () => 'https://dev.example',
+    account: () => 'owner@example.test',
+    token: async () => 'device-token',
+    fetch,
+    WebSocketImpl: ReconnectSocket,
+    timing: { reconnectMin: 20, reconnectMax: 40, helloTimeout: 500 },
+  })
+  t.after(async () => { services.close(); await rm(home, { recursive: true, force: true }) })
+  await services.publish({ name: '严格发布', url: 'http://127.0.0.1:18080', slug: 'strict-app' })
+  const pushed = calls.find(([method, path]) => method === 'PUT' && path.startsWith('/api/v1/services/items/'))
   assert.ok(pushed)
-  assert.deepEqual(pushed[2], { name: '公司服务', target, resident: { plugin: 'company', slot } })
-  // One site service (slot 'office') serves every company slot of the plugin.
-  const sitePublished = await services.publishResident({ pluginId: 'company', slot: 'office', name: '公司站点', scope: 'scope-1' }, new AbortController().signal)
-  assert.equal(services.residentActive({ slot, id: sitePublished.id, scope: 'scope-1' }), true)
-  assert.equal(services.residentActive({ slot: 'office', id: sitePublished.id, scope: 'scope-1' }), true)
-  assert.equal(services.residentActive({ slot, id: sitePublished.id, scope: 'other-scope' }), false)
+  assert.deepEqual(Object.keys(pushed[2]).sort(), ['name', 'slug', 'target'])
+  // Simulate ticket rejection (4001) on first WSS connection -> reconnect must call POST /api/v1/services/workbench-ticket,
+  // NOT a second PUT /api/v1/services/publisher.
+  for (let i = 0; i < 40 && sockets.length < 1; i++) await new Promise(r => setTimeout(r, 15))
+  assert.equal(sockets.length, 1)
+  sockets[0].close(4001)
+  for (let i = 0; i < 60 && sockets.length < 2; i++) await new Promise(r => setTimeout(r, 15))
+  assert.ok(sockets.length >= 2, 'expected reconnect socket after 4001')
+  assert.equal(calls.filter(([m, p]) => m === 'PUT' && p === '/api/v1/services/publisher').length, 1)
+  assert.ok(ticketCalls >= 1, 'expected POST /api/v1/services/workbench-ticket on reconnect')
 })

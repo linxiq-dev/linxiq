@@ -12,8 +12,7 @@
  *   services   this computer's services (publish, call)
  *   plugins    plugin connectors on this computer (discovery, calls, events)
  *
- * An Agent the Server lets come for the company here only (companyOnly: a limited one, 登录分两类) uses the company
- * and nothing else of this computer, whatever it is. One let in with the least, or running on a computer that was (limited),
+ * One let in with the least, or running on a computer that was (limited),
  * gets nothing of the person's own here (the account notebook, the 做法库), whatever else it may.
  *
  * Asked every 30 seconds while signed in; the last answer is kept on disk, so a restart does not forget a narrowing
@@ -24,15 +23,6 @@ import { dirname, join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 
 export const ABILITIES = ['control', 'command', 'files', 'browser', 'services', 'plugins']
-// Company management is an independent, per-company grant. It must never be
-// inferred from a desktop ability such as `command` or `services`.
-export const COMPANY_MANAGEMENT_SCOPES = [
-  'company.ops.read',
-  'company.ops.roster',
-  'company.ops.dispatch',
-  'company.ops.approval_relay',
-  'company.ops.policy',
-]
 const EVERY_MS = 30_000
 const NAMES = { control: '操作桌面', command: '执行命令', files: '读写文件', browser: '操作浏览器', services: '管理和调用服务', plugins: '使用插件' }
 
@@ -41,8 +31,8 @@ export function abilityOf(method, params) {
   if (method.startsWith('storage.')) return 'files'
   if (method === 'service.direct') return 'services'
   if (method === 'link.end' || method === 'link.conventions' || method === 'link.flows') return null
-  // A company decides itself what each of its members may (company/here.js); it is not this computer that is used.
-  if (method === 'link.company') return null
+  // Personal WeChat wake RPC is owner-desktop-only (verified inside wechat-wake.js) and requires plugins ability.
+  if (method === 'link.wechat.wake') return 'plugins'
   // A picture of this screen; where the person is, and their pinned tools, are no use of this computer.
   if (method === 'link.canvas') return params?.op === 'frame' ? 'control' : null
   // A secret in a command needs the command ability; a request with one is the person's to allow on first use.
@@ -67,8 +57,8 @@ export function abilityOf(method, params) {
  */
 export function createAgentScopes({ home, server, token, fetch: request = globalThis.fetch, log = () => {}, every = EVERY_MS }) {
   const file = join(home, 'agent-scopes.json')
-  /** { server, items: { [agentDeviceId]: abilities }, companyOnly: [agentDeviceId], limited: [agentDeviceId] } */
-  let known = { server: undefined, items: {}, companyOnly: [], limited: [] }
+  /** { server, items: { [agentDeviceId]: abilities }, limited: [agentDeviceId] } */
+  let known = { server: undefined, items: {}, limited: [] }
   try { const saved = JSON.parse(readFileSync(file, 'utf8')); if (saved && typeof saved.items === 'object') known = saved } catch { /* none yet */ }
   let timer, asking
 
@@ -86,12 +76,12 @@ export function createAgentScopes({ home, server, token, fetch: request = global
           if (response.status === 404 && !fresh) set(base, {})
           return null
         }
-        const { items, companyOnly = [], limited = [] } = await response.json()
+        const { items, limited = [] } = await response.json()
         if (!items || typeof items !== 'object' || Array.isArray(items)) return null
         const entries = Object.entries(items)
         if (entries.some(([, abilities]) => !Array.isArray(abilities) || abilities.some(name => typeof name !== 'string'))) return null
-        if ([companyOnly, limited].some(list => !Array.isArray(list) || list.some(id => typeof id !== 'string'))) return null
-        set(base, Object.fromEntries(entries.map(([id, abilities]) => [id, abilities.filter(name => ABILITIES.includes(name))])), companyOnly, limited)
+        if (!Array.isArray(limited) || limited.some(id => typeof id !== 'string')) return null
+        set(base, Object.fromEntries(entries.map(([id, abilities]) => [id, abilities.filter(name => ABILITIES.includes(name))])), limited)
         return known
       } catch (error) { log(`agent scopes: ${error.cause?.code ?? error.message}`) }
       return null
@@ -103,10 +93,10 @@ export function createAgentScopes({ home, server, token, fetch: request = global
     const abilities = Object.hasOwn(items, deviceId) ? items[deviceId] : undefined
     return abilities === undefined || abilities.includes(ability)
   }
-  function set(base, items, companyOnly = [], limited = []) {
+  function set(base, items, limited = []) {
     const origin = new URL(base).origin
-    if (JSON.stringify(known) === JSON.stringify({ server: origin, items, companyOnly, limited })) return
-    known = { server: origin, items, companyOnly, limited }
+    if (JSON.stringify(known) === JSON.stringify({ server: origin, items, limited })) return
+    known = { server: origin, items, limited }
     try { mkdirSync(dirname(file), { recursive: true, mode: 0o700 }); writeFileAtomic(file, JSON.stringify(known) + '\n', 0o600) } catch (error) { log(`agent scopes: not saved (${error.message})`) }
   }
 
@@ -119,11 +109,6 @@ export function createAgentScopes({ home, server, token, fetch: request = global
       const base = server()
       const items = !base || !known.server || known.server === new URL(base).origin ? known.items : {}
       return allows(items, deviceId, ability)
-    },
-    /** Whether `deviceId` comes here for the company only: it calls nothing but link.company (and link.end). */
-    companyOnly(deviceId) {
-      const base = server()
-      return Boolean(base && known.server === new URL(base).origin && known.companyOnly?.includes(deviceId))
     },
     /** Whether `deviceId` came in by authorized access (or runs where one did): nothing of the person's own for it. */
     limited(deviceId) {

@@ -76,14 +76,17 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
         items = [...(list.items ?? []), ...(list.shared ?? [])]
       }
       const found = items.flatMap(item => {
-        try { return [{ name: item.name, host: new URL(item.url).hostname, url: item.url }] } catch { return [] }
+        try {
+          const parsed = new URL(item.url)
+          return [{ name: item.name, host: parsed.host.toLowerCase(), hostname: parsed.hostname.toLowerCase(), port: Number(parsed.port || 443), url: item.url }]
+        } catch { return [] }
       })
       catalog = { at: Date.now(), found }
     }
     return catalog.found
   }
 
-  /** A target → { host, name, path }: an https address of a service, or a name or hostname from the workbench. */
+  /** A target → { host, hostname, port, name, path }: an https address of a service, or a name or host from the workbench. */
   async function resolve(target) {
     const text = String(target ?? '').trim()
     if (!text) throw fail('要指明是哪个服务：它的 https 地址或名称', 'SERVICE_TARGET_UNKNOWN')
@@ -92,11 +95,13 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
     const list = await services()
     if (address) {
       if (address.protocol !== 'https:') throw fail('服务地址要是 https://…', 'SERVICE_TARGET_UNKNOWN')
-      const found = list.find(item => item.host === address.hostname)
+      const wanted = address.host.toLowerCase()
+      const found = list.find(item => item.host === wanted)
       if (!found) throw fail(MESSAGES.SERVICE_TARGET_UNKNOWN, 'SERVICE_TARGET_UNKNOWN')
       return { ...found, path: address.pathname + address.search }
     }
-    const found = list.find(item => item.host === text.toLowerCase()) ?? list.find(item => item.name === text)
+    const lower = text.toLowerCase()
+    const found = list.find(item => item.host === lower || item.hostname === lower) ?? list.find(item => item.name === text)
     if (!found) throw fail(MESSAGES.SERVICE_TARGET_UNKNOWN, 'SERVICE_TARGET_UNKNOWN')
     return { ...found, path: '/' }
   }
@@ -185,7 +190,9 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
         return { local:true, address:{host:target.hostname,port:Number(target.port)}, headers, path:target.pathname.slice(0,-1)+req.url }
       }
       const access = (await tokenFor(entry.host,entry.actor)).token
-      return { address:{host:entry.host,port:443,servername:entry.host}, headers:outgoing(req.headers,entry.host,access), path:req.url }
+      const parsed = new URL('https://' + entry.host)
+      const port = Number(parsed.port || 443)
+      return { address:{host:parsed.hostname,port,servername:parsed.hostname}, headers:outgoing(req.headers,parsed.host,access), path:req.url }
     }
     const proxy = createServer(async (req, res) => {
       let via
@@ -262,7 +269,9 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
       load()
       const text = String(target ?? '').trim()
       let host = text.toLowerCase()
-      try { host = new URL(text).hostname } catch { host = entries.find(item => item.name === text)?.host ?? host }
+      try { host = new URL(text).host.toLowerCase() } catch {
+        host = entries.find(item => item.name === text || item.host === host || item.host.split(':')[0] === host)?.host ?? host
+      }
       const entry = entries.find(item => item.host === host)
       if (!entry) throw fail('没有这个服务的本机入口', 'SERVICE_ENTRY_NOT_FOUND')
       const proxy = listening.get(host)

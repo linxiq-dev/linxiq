@@ -48,7 +48,7 @@ impl HasWindowHandle for Handle {
 const ROUND: f64 = 18.0;
 /// Cards over ordinary windows; drawings and marks over menus too (they may be about one), under the tray's
 /// stop button (tray/src/hud_mac.rs).
-fn level(kind: Kind) -> isize { match kind { Kind::Card | Kind::Company | Kind::Discussion => 3, Kind::Free => 101, Kind::Marks | Kind::Ink | Kind::Sheet => 102 } }
+fn level(kind: Kind) -> isize { match kind { Kind::Card | Kind::Window | Kind::Discussion => 3, Kind::Free => 101, Kind::Marks | Kind::Ink | Kind::Sheet => 102 } }
 
 fn main_thread() -> MainThreadMarker { MainThreadMarker::new().expect("windows are made on the main thread") }
 
@@ -389,19 +389,13 @@ pub fn menu() {
     NSApplication::sharedApplication(main).setMainMenu(Some(&bar));
 }
 
-/// The company's window came up or went: a program with a window of its own is in the Dock, one with notes only is not.
-pub fn in_dock(target: &crate::Target, shown: bool) {
-    use tao::platform::macos::{ActivationPolicy, EventLoopWindowTargetExtMacOS};
-    target.set_activation_policy_at_runtime(if shown { ActivationPolicy::Regular } else { ActivationPolicy::Accessory });
-}
-
 /// The window's number in the list of windows, as a layer's.
-pub fn company_number(window: &tao::window::Window) -> i64 {
+pub fn window_number(window: &tao::window::Window) -> i64 {
     use tao::platform::macos::WindowExtMacOS;
     let window = window.ns_window() as *const objc2_app_kit::NSWindow;
     if window.is_null() { 0 } else { unsafe { (*window).windowNumber() as i64 } }
 }
-pub fn company_rect(window: &tao::window::Window) -> Rect {
+pub fn window_rect(window: &tao::window::Window) -> Rect {
     let k = window.scale_factor();
     let (at, size) = (window.outer_position().unwrap_or_default().to_logical::<f64>(k), window.inner_size().to_logical::<f64>(k));
     Rect::new(at.x, at.y, size.width, size.height)

@@ -17,7 +17,7 @@ import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 import { RELEASE_KEYS, verifyReleaseManifest } from '../release-keys.js'
 import { newerVersion } from '../update.js'
 import { pluginOwnerError, pluginOwnerHint } from './hints.js'
-import { LXP_MAX_BYTES } from './lxp.js'
+import { LXP_MAX_BYTES, isRetiredPluginId } from './lxp.js'
 import { createPluginStore } from './runner.js'
 
 export const PLUGIN_RESOURCE = 'linxiq-plugins'
@@ -50,7 +50,7 @@ export function validateCatalog(input) {
     keys.set(keyId,pem)
     seen.add(`${id} ${platform}`)
     return {id,title,description,version,keyId,publicKey:pem,platform,file,sha256,...(url && {url})}
-  })
+  }).filter(item => !isRetiredPluginId(item.id))
 }
 
 /** The online list as it was published, or a reason it is not taken. */
@@ -115,6 +115,7 @@ export function createDistribution({
     const best = new Map()
     const rank = item => item.platform === platform ? 1 : 0
     for (const item of [...bundled.map(entry => ({ ...entry })), ...plugins.map(entry => ({ ...entry, online: true }))]) {
+      if (isRetiredPluginId(item.id)) continue
       const other = best.get(item.id)
       if (!other || rank(item) > rank(other) || rank(item) === rank(other) && newerVersion(item.version, other.version)) best.set(item.id, item)
     }
@@ -139,6 +140,7 @@ export function createDistribution({
   }
   /** `resident`: installs only what linxiq keeps running itself (residents.js), and otherwise everything but that. */
   async function install(host, { directory, server, id: pluginId, resident = false, updateOnly }) {
+    if (isRetiredPluginId(pluginId)) throw pluginOwnerError('PLUGIN_RETIRED')
     const item=(await offers({ directory, server })).items.find(p=>p.id===pluginId)
     required(item && !inaccessible(item, server), '插件包不可用')
     const source=join(folder,item.file)

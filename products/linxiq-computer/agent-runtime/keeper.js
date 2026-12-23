@@ -55,11 +55,10 @@ const checkedRef = value => {
   if (typeof value !== 'string' || !value.trim() || value.trim().length > MAX_REF || /[\u0000-\u001f\u007f]/.test(value)) throw failure(`ref: 1–${MAX_REF} characters on one line`, 'INVALID')
   return value.trim()
 }
-/** The run of a company a session works for. */
-const checkedWork = ({ company, run } = {}) => {
-  if (typeof company !== 'string' || typeof run !== 'string' || company.length > 100 || !/^[\w-]{1,60}\.[\w-]{1,100}$/.test(run)) throw failure('work: { company, run }', 'INVALID')
-  return { company, run }
-}
+/** Retired legacy session records must never re-enter normal personal recovery. */
+const isRetiredSession = record => Boolean(record?.companyGrant || record?.work ||
+  (typeof record?.ref === 'string' && record.ref.startsWith('company-run:')) ||
+  (Array.isArray(record?.requests) && record.requests.some(one => typeof one?.id === 'string' && /^(?:company-run:|company\/)/.test(one.id))))
 function checkedLimits(given) {
   const limits = Object.fromEntries(Object.keys(LIMITS).filter(name => given[name] !== undefined).map(name => [name, given[name]]))
   for (const [name, value] of Object.entries(limits)) if (!Number.isInteger(value) || value < 1 || value > LIMITS[name]) throw failure(`${name}: a whole number from 1 to ${LIMITS[name]}`, 'INVALID')
@@ -133,9 +132,9 @@ export function createKeeper({ home, version, builtinKeys = {}, environment, ada
     return agent.folder
   }
 
-  function keep(record, agent, diskAccess) {
+  function keep(record, agent) {
     const folder = join(root, record.id)
-    const session = new AgentSession({ record, agent, version, connect, stopMs, now, diskAccess,
+    const session = new AgentSession({ record, agent, version, connect, stopMs, now,
       journal: createJournal({ file: join(folder, 'journal.jsonl'), now }),
       ...(record.access === 'folder' && agent.folder?.giveBack ? { giveBack: async thread => {
         const { command } = await agentOf(record.agent)
@@ -161,7 +160,7 @@ export function createKeeper({ home, version, builtinKeys = {}, environment, ada
       const file = join(root, id, 'session.json')
       let record
       try { record = JSON.parse(readFileSync(file, 'utf8')) } catch { continue }
-      if (record.updatedAt < now() - KEEP_MS) { rmSync(join(root, id), { recursive: true, force: true }); continue }
+      if (record.updatedAt < now() - KEEP_MS || isRetiredSession(record)) { rmSync(join(root, id), { recursive: true, force: true }); continue }
       const cut = ['starting', 'running', 'waiting'].includes(record.state)
       const session = keep(record, list.find(item => item.id === record.agent) ?? { id: record.agent, name: record.agent })
       if (cut) {
@@ -205,9 +204,9 @@ export function createKeeper({ home, version, builtinKeys = {}, environment, ada
   const actions = {
     /**
      * How many Agents run by linxiq stand between the person and whoever asks, and the task it works for: for a request to
-     * another computer. `work`: the run of an AI company it was started for, so that its tools act for that (company-tool.js).
+     * another computer.
      */
-    async depth({ caller }) { const { depth = 0, ref, work } = (await commanderOf(caller))?.record ?? {}; return { depth, ...(ref ? { ref } : {}), ...(work ? { work } : {}) } },
+    async depth({ caller }) { const { depth = 0, ref } = (await commanderOf(caller))?.record ?? {}; return { depth, ...(ref ? { ref } : {}) } },
 
     async agents({ pluginScope, builtinKeys: keys } = {}) {
       rememberPluginContext(pluginScope, keys)
@@ -247,7 +246,7 @@ export function createKeeper({ home, version, builtinKeys = {}, environment, ada
       } finally { void link.stop() }
     },
 
-    async start({ agent: id, cwd, task, title, companyGrant, diskAccess, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps, work, requestId, pluginScope, builtinKeys: keys }) {
+    async start({ agent: id, cwd, task, title, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps, requestId, pluginScope, builtinKeys: keys }) {
       rememberPluginContext(pluginScope, keys)
       const agent = await agentOf(id, { pluginScope, builtinKeys: keys, cwd })
       if (!ACCESS[access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
@@ -264,25 +263,22 @@ export function createKeeper({ home, version, builtinKeys = {}, environment, ada
       room()
       const blocks = imageBlocks(images)
       const at = now()
-      const session = keep({ id: randomBytes(4).toString('hex'), agent: id, cwd, access, by, depth, ...(companyGrant && { companyGrant: true }), ...(commander ? { parent: commander.id } : {}), createdAt: at, updatedAt: at, state: 'idle',
-        ...(title ? { title: String(title).slice(0, 80) } : {}), ...(reference ? { ref: reference } : {}), ...limits, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(resume ? { nativeId: resume } : {}), ...(work ? { work: checkedWork(work) } : {}),
+      const session = keep({ id: randomBytes(4).toString('hex'), agent: id, cwd, access, by, depth, ...(commander ? { parent: commander.id } : {}), createdAt: at, updatedAt: at, state: 'idle',
+        ...(title ? { title: String(title).slice(0, 80) } : {}), ...(reference ? { ref: reference } : {}), ...limits, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(resume ? { nativeId: resume } : {}),
         // Known before anything is started: whatever happens now, asked again it is this session.
-        ...(requestId ? { requests: [{ id: requestId, turn: 1 }] } : {}) }, agent, !resume && requestId?.startsWith('company-run:') && typeof diskAccess === 'string' && /^[a-f0-9]{64}$/.test(diskAccess) ? diskAccess : undefined)
-      await session.send(task, { images: blocks, request: requestId, work: session.record.work })
+        ...(requestId ? { requests: [{ id: requestId, turn: 1 }] } : {}) }, agent)
+      await session.send(task, { images: blocks, request: requestId })
       return { session: session.info(), turn: 1 }
     },
 
-    /** `ref`, `maxMs`, `maxSteps`, `work`: for this turn and those after it, where they differ from those it was started with. */
-    async send({ session: id, text, images, queue, ref, maxMs, maxSteps, work, requestId }) {
+    /** `ref`, `maxMs`, `maxSteps`: for this turn and those after it, where they differ from those it was started with. */
+    async send({ session: id, text, images, queue, ref, maxMs, maxSteps, requestId }) {
       const session = find(id), { limits } = checkedLimits({ maxMs, maxSteps })
-      // Each company run owns a single turn. Further prompts require a fresh, verified lease.
-      if (session.record.companyGrant) throw failure('请通过公司派发下一轮任务', 'PERMISSION_DENIED')
       if (!session.busy) room()
       const blocks = imageBlocks(images)
       if (ref !== undefined) session.record.ref = checkedRef(ref)
-      if (work) session.record.work = checkedWork(work)
       if (limits) session.record.limits = { ...session.record.limits, ...limits }
-      const delivered = await session.send(text, { images: blocks, queue: queue === true, request: requestId, work: work && session.record.work })
+      const delivered = await session.send(text, { images: blocks, queue: queue === true, request: requestId })
       return { delivered, session: session.info(), ...(delivered === 'started' ? { turn: session.record.turns } : {}) }
     },
 

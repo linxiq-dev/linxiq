@@ -16,12 +16,6 @@ MCP 使用同一账号下授权的设备。DeepSeek Harness 用户可选装
 
 从 [插件与事件接入指南](docs/design/plugins.md) 开始。Windows 托盘的「插件中心」和 `linxiq plugin ui` 都会切换到同一原生窗口。安装插件不会自动订阅事件或启用发送。
 
-## AI 公司
-
-成员是人和 Agent 的公司：你派活、验收，他们分工做。怎么开、怎么招人、Muse、Claude Code、Codex、ChatGPT 怎么上线、电脑坏了怎么办，见 [AI 公司](docs/ai-team.md)。
-
-An AI company: people and Agents share out tasks and the person has the last word. See [the guide (Chinese)](docs/ai-team.md).
-
 ## Build / 构建
 
 Use Node.js 24 and the pinned pnpm from `package.json`.

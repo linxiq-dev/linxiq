@@ -14,8 +14,6 @@ export const FOREIGN_SCREEN_METHODS = new Set([
 let guests
 export function assistGuestsAre(found) { guests = found }
 
-const companyActions = new Set(['describe', 'start', 'send', 'stop', 'sessions', 'answer'])
-
 /** The grant a peer came in with, or undefined for a device of this computer's account. */
 export function peerGrant(peer) {
   if (peer?.assist) return { kind: 'assist', grantId: peer.assist.grantId, permissions: guests?.permissions(peer) ?? peer.assist.permissions, admitted: guests?.admitted(peer) ?? true, assist: peer.assist }
@@ -34,10 +32,9 @@ export function grantedTool(name, permissions, kind) {
  * its operator (link.operator, when its plugin closes), and everybody of it may ask for more and talk (link.assist): that
  * is all an Agent may which the person here did not let in.
  */
-export function foreignMethodAllowed(name, grant, params) {
+export function foreignMethodAllowed(name, grant) {
   if (grant.kind === 'assist' && name === 'link.assist') return true
   if (grant.admitted === false) return false
-  if (name === 'link.agents') return grant.kind === 'organization' && !!grant.permissions?.company && companyActions.has(params?.action)
   if (grant.permissions.mode === 'off') return false
   return name.startsWith('deviceTools/screen') || name === 'link.mcp' || (name === 'link.terminal' && grant.permissions.commands === true) || (grant.kind === 'assist' && name === 'link.operator')
 }

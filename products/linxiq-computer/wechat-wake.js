@@ -5,9 +5,39 @@
  */
 import { realpath } from 'node:fs/promises'
 import { randomUUID, createHash } from 'node:crypto'
-import { companyRunCodec } from './company-run-channel.js'
 import { normalizeRule, wakeFingerprint } from './plugins/event-router.js'
 import { levelFor } from './agent-runtime/device-policy.js'
+
+export const WECHAT_WAKE_CAPABILITY = 'link.wechat.wake.v1'
+export const WECHAT_WAKE_RPC = 'link.wechat.wake'
+
+const MAX_WAKE_CIPHERTEXT = 65_536
+const WAKE_SALT = 'linxiq-wechat-wake-v1'
+
+function wakeCodec(crypto, identity) {
+  const aadOf = (m, dir) => JSON.stringify([WAKE_SALT, dir, m.id, m.expires, m.address.source, m.address.target,
+    m.address.rule, m.address.agent, m.address.access, m.address.fingerprint])
+  const shared = (pair, dir, side) => {
+    const local = identity()
+    const own = side === 'sender' ? (dir === 'request' ? pair.source : pair.target) : (dir === 'request' ? pair.target : pair.source)
+    const peer = side === 'sender' ? (dir === 'request' ? pair.target : pair.source) : (dir === 'request' ? pair.source : pair.target)
+    check(local?.deviceId === own.id && local.publicKey === own.key && typeof local.privateKey === 'string' && typeof peer.key === 'string')
+    return crypto.deriveSharedKey(local.privateKey, peer.key, WAKE_SALT)
+  }
+  return {
+    pack(pair, m, value, dir) {
+      const plaintext = Buffer.from(JSON.stringify(value), 'utf8')
+      check(plaintext.byteLength <= MAX_WAKE_CIPHERTEXT)
+      return crypto.encryptFrame(shared(pair, dir, 'sender'), plaintext, aadOf(m, dir))
+    },
+    open(pair, m, payload, dir) {
+      check(payload && typeof payload === 'object' && typeof payload.nonce === 'string' && payload.nonce.length > 0 && payload.nonce.length <= 32 &&
+        typeof payload.ciphertext === 'string' && payload.ciphertext.length > 0 && payload.ciphertext.length <= MAX_WAKE_CIPHERTEXT * 2)
+      const bytes = crypto.decryptFrame(shared(pair, dir, 'receiver'), payload, aadOf(m, dir))
+      return JSON.parse(Buffer.from(bytes).toString('utf8'))
+    },
+  }
+}
 
 const busy = s => ['starting','running','waiting'].includes(s.state) || s.queued > 0
 const levels = ['read','folder','full']
@@ -136,14 +166,15 @@ export function wakeExecutor({ runtime, policy, programs }) {
 }
 
 export function createWechatWake({ crypto, identity, session, remote, controller, runtime, policy, programs, review, audit = ()=>{} }) {
-  const codec = companyRunCodec(crypto, identity), execute = wakeExecutor({runtime,policy,programs})
+  const codec = wakeCodec(crypto, identity), execute = wakeExecutor({runtime,policy,programs})
   const directory = agent => wakeDirectory({runtime,policy,programs},agent)
   const working = new Set()
   const auth = async (address, ctx) => {
     check(ctx.current())
     const found = await remote('/api/v1/services/plugin-access/wake',address,ctx.signal,ctx.current)
-    check(ctx.current() && found.source.id===address.source && found.target.id===address.target)
-    return { ...found, company:address.rule, id:'wechat-wake:'+address.fingerprint }
+    check(ctx.current() && found.source.id===address.source && found.target.id===address.target &&
+      (!found.capability || found.capability===WECHAT_WAKE_CAPABILITY))
+    return { ...found, id:'wechat-wake:'+address.fingerprint }
   }
   const validate = (p, address, pair) => {
     const rule=normalizeRule(p?.rule), e=p?.event
@@ -156,18 +187,19 @@ export function createWechatWake({ crypto, identity, session, remote, controller
       Number.isSafeInteger(p.expires) && p.expires>Date.now())
   }
   async function receive(m,peer,signal) {
-    const a=m.address
-    check(peer.agent===false && !peer.enrollTokenId && a?.target===identity().deviceId && a.source!==a.target &&
-      m.lane==='command' && Number.isSafeInteger(m.expires) && m.expires>Date.now() && m.expires<=Date.now()+30_000 &&
-      /^[a-f0-9-]{36}$/.test(m.id) && Array.isArray(m.pieces) && m.pieces.length<=5)
+    const a=m?.address
+    check(peer?.agent===false && !peer.enrollTokenId && !peer.organization && !peer.assist &&
+      m?.version===1 && a?.target===identity().deviceId && a.source!==a.target &&
+      Number.isSafeInteger(m.expires) && m.expires>Date.now() && m.expires<=Date.now()+30_000 &&
+      /^[a-f0-9-]{36}$/.test(m.id))
     const ctx=session(AbortSignal.any([signal,AbortSignal.timeout(Math.max(1,m.expires-Date.now()))]))
     const pair=await auth(a,ctx)
     check(peer.identity===pair.source.identity)
-    const job=codec.open(pair,m,m.pieces,'request')
+    const job=codec.open(pair,m,m.payload,'request')
     validate(job,a,pair)
     const result=await execute(job,ctx.current,ctx.signal)
     check(ctx.current() && m.expires>Date.now())
-    return {pieces:codec.pack(pair,m,result,'reply')}
+    return {version:1,payload:codec.pack(pair,m,result,'reply')}
   }
   async function dispatch(job, invoke, current) {
     const { rule,deliveryId }=job, w=rule.wake
@@ -183,11 +215,13 @@ export function createWechatWake({ crypto, identity, session, remote, controller
       result=await execute(job,active,ctx.signal)
     } else {
       const {client,target}=await (await controller()).connect(address.target)
-      check(target?.deviceId===pair.target.id && target.publicKey===pair.target.key && active() && await still())
-      const m={op:'wechat.wake',address,id:randomUUID(),lane:'command',expires:Date.now()+20_000}
-      const answer=await client.rpc('link.company',{...m,pieces:codec.pack(pair,m,job,'request')},ctx.signal,{timeoutMs:20_000})
-      check(active() && m.expires>Date.now())
-      result=codec.open(pair,m,answer.pieces,'reply')
+      check(target?.deviceId===pair.target.id && target.publicKey===pair.target.key &&
+        (!Array.isArray(target?.capabilities) || target.capabilities.includes(WECHAT_WAKE_CAPABILITY)) &&
+        active() && await still())
+      const m={version:1,address,id:randomUUID(),expires:Date.now()+20_000}
+      const answer=await client.rpc(WECHAT_WAKE_RPC,{...m,payload:codec.pack(pair,m,job,'request')},ctx.signal,{timeoutMs:20_000})
+      check(active() && m.expires>Date.now() && answer?.version===1)
+      result=codec.open(pair,m,answer.payload,'reply')
     }
     if (result?.state==='waiting' || !active() || !await still()) return
     let ok=result?.state==='done', reviewed=false

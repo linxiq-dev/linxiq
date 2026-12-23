@@ -238,11 +238,11 @@ export function createTerminalWindow({ pages, file, link, log = () => {}, now = 
       const device = await link.find(deviceId)
       if (device.online === false) throw new Error(`${device.name} 不在线`)
       add(device)
-      await pages.open({ id: ID, kind: 'company', title: '灵栖终端', file: file(), asks: true, aside: true, heard: message => void heardFrom(message).catch(error => log(`terminal: ${error.stack ?? error}`)),
+      await pages.open({ id: ID, kind: 'window', title: '灵栖终端', file: file(), asks: true, aside: true, heard: message => void heardFrom(message).catch(error => log(`terminal: ${error.stack ?? error}`)),
         closed: () => { focus = false; for (const tab of [...tabs.values()]) drop(tab) } })
       return { deviceId: device.deviceId, name: device.name }
     },
-    /** While an Agent's real input is under way nothing typed here counts (company/pages.js deaf). */
+    /** While an Agent's real input is under way nothing typed here counts (pages.js deaf). */
     deaf(on) { deaf = on; if (pages.isOpen(ID)) tell({ deaf }) },
     isOpen: () => pages.isOpen(ID),
     /** The person types in it: an Esc is the program's in there, not for what is drawn on the screen. */

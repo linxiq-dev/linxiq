@@ -201,3 +201,51 @@ test('替 Agent 调服务：换令牌时带上 linxiq_actor，按 Agent 分开�
   assert.equal(answer.status, 200)
   assert.match(seen.requests.at(-1).headers['linxiq-token'], /-for-agent-2$/)
 })
+
+test('国内 :20444 规范地址：按 host（含端口）解析、换令牌、建本机回环入口并原样送出 Host 头', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'linxiq-access-20444-'))
+  const cnHost = 'xiaoshuo.app.linxiq.cn:20444'
+  const seen = { resources: [], reqHeaders: [] }
+  const service = createServer((req, res) => {
+    seen.reqHeaders.push(req.headers)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, path: req.url }))
+  })
+  service.listen(0, '127.0.0.1'); await once(service, 'listening')
+  const servicePort = service.address().port
+  const upstream = {
+    request: (options, onResponse) => {
+      assert.equal(options.host, 'xiaoshuo.app.linxiq.cn')
+      assert.equal(options.port, 20444)
+      assert.equal(options.servername, 'xiaoshuo.app.linxiq.cn')
+      return httpRequest({ host: '127.0.0.1', port: servicePort, method: options.method, path: options.path, headers: options.headers, agent: false }, onResponse)
+    },
+    connect: (_options, onConnect) => netConnect(servicePort, '127.0.0.1', onConnect),
+  }
+  const fetch = async (input, init = {}) => {
+    const url = new URL(String(input))
+    if (url.origin === SERVER && url.pathname === '/api/v1/services/directory') return Response.json({ error: { code: 'METHOD_NOT_FOUND' } }, { status: 404 })
+    if (url.origin === SERVER && url.pathname === '/api/v1/workbench/services') {
+      return Response.json({ items: [{ name: '小说工作台', url: `https://${cnHost}/` }], shared: [] })
+    }
+    if (url.origin === SERVER && url.pathname === '/oauth/token') {
+      const form = new URLSearchParams(String(init.body))
+      seen.resources.push(form.get('resource'))
+      return Response.json({ access_token: 'cn-svc-token', expires_in: 900, token_type: 'Bearer' })
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  }
+  const access = createServiceAccess({ home, server: () => SERVER, account: () => 'owner@example.test', token: async () => 'device-access', fetch, upstream })
+  t.after(async () => { access.close(); service.close(); service.closeAllConnections(); await rm(home, { recursive: true, force: true }) })
+
+  assert.equal((await access.resolve(`https://${cnHost}/chapter/1`)).host, cnHost)
+  assert.equal((await access.resolve('小说工作台')).host, cnHost)
+  const port = await freePort()
+  const entry = await access.connect('小说工作台', port)
+  assert.equal(entry.host, cnHost)
+  const res = await get(port, '/chapter/1')
+  assert.equal(res.status, 200)
+  assert.deepEqual(seen.resources, [`https://${cnHost}`])
+  assert.equal(seen.reqHeaders.at(-1).host, cnHost)
+  assert.equal(seen.reqHeaders.at(-1)['linxiq-token'], 'cn-svc-token')
+})

@@ -2,21 +2,20 @@
  * 服务 on the home page (services.js): the account's web services as the workbench shows them (its Remote), with the
  * ones this computer publishes; publishing one here, pausing, removing, sharing.
  *
- *   view → here    { type: 'refresh' } | { type: 'publish', name, url } | { type: 'publish', name, command } (a stdio MCP server)
+ *   view → here    { type: 'refresh' } | { type: 'publish', name, url, slug? } | { type: 'publish', name, command, slug? } (a stdio MCP server)
  *                  | { type: 'remove', key } | { type: 'open', url }
  *                  | { type: 'pause', key, paused } (this computer's) | { type: 'remote-pause', id, paused }
  *                  | { type: 'remote-remove', id } (another computer's, through the workbench)
- *                  | { type: 'protocol', protocol } (the tunnel's: http2, quic or auto)
  *   here → view    { type: 'state', items, available, workbench?, busy?, notice?, error? }
  */
 import { callsView } from './activity-text.js'
 
 /**
- * @param {{ list: () => object, publish: (request: object) => Promise<object>, remove: (key: string) => Promise<object>, protocol: (value: string) => object,
+ * @param {{ list: () => object, publish: (request: object) => Promise<object>, remove: (key: string) => Promise<object>,
  *   workbench: () => string | undefined, open: (url: string) => void, openLink?: (url: string) => Promise<string | undefined>, log?: (line: string) => void,
  *   sharing?: ReturnType<import('./service-sharing.js').createServiceSharing>, canShare?: () => boolean, now?: () => number }} options
  */
-export function createServicesPage({ list, publish, remove, pause, protocol, workbench, open, openLink, direct, log = () => {}, sharing, canShare = () => false, now = Date.now }) {
+export function createServicesPage({ list, publish, remove, pause, workbench, open, openLink, direct, log = () => {}, sharing, canShare = () => false, now = Date.now }) {
   let busy = null, notice, error
 
   /** The account's services, each of mine with who called it lately in words (callsView: 3 分钟前 as of now). */
@@ -76,12 +75,10 @@ export function createServicesPage({ list, publish, remove, pause, protocol, wor
       }
       if (busy) return
       if (m?.type === 'publish' && typeof m.name === 'string' && typeof m.command === 'string') {
-        await run('正在试运行命令并发布（第一次运行 npx 之类要下载，可能要一两分钟）…', () => publish({ name: m.name, command: m.command }),
+        await run('正在试运行命令并发布（第一次运行 npx 之类要下载，可能要一两分钟）…', () => publish({ name: m.name, command: m.command, ...(typeof m.slug === 'string' && m.slug.trim() ? { slug: m.slug } : {}) }),
           item => item.note ? `已发布「${item.name}」。${item.note}` : `已发布「${item.name}」，MCP 客户端填它的地址即可`)
       } else if (m?.type === 'publish' && typeof m.name === 'string' && typeof m.url === 'string') {
-        await run('正在发布（第一次要建隧道、下载 Cloudflare 连接器，可能要一两分钟）…', () => publish({ name: m.name, url: m.url }), item => `已发布「${item.name}」，地址在下面的列表里`)
-      } else if (m?.type === 'protocol' && typeof m.protocol === 'string') {
-        await run('正在切换隧道协议…', async () => protocol(m.protocol), result => `隧道协议改为 ${result.protocol.toUpperCase()}，正在重连`)
+        await run('正在发布服务并建立国内通道…', () => publish({ name: m.name, url: m.url, ...(typeof m.slug === 'string' && m.slug.trim() ? { slug: m.slug } : {}) }), item => `已发布「${item.name}」，地址在下面的列表里`)
       } else if (m?.type === 'remove' && typeof m.key === 'string') {
         await run('正在移除…', () => remove(m.key), result => `已移除「${result.removed}」`)
       } else if (m?.type === 'pause' && typeof m.key === 'string' && typeof m.paused === 'boolean' && pause) {

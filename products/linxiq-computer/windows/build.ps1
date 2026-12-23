@@ -219,7 +219,7 @@ foreach ($key in $deps.Keys) {
 }
 
 # The tray, the remote desktop window, what Agents run as their linxiq MCP server, the
-# company's window and the canvas Agents draw on (linxiq-pages, WebView2), the desktop pet's window (its frames download on demand), the service and dsh-screen (MSVC).
+# web/canvas windows (linxiq-pages, WebView2), the desktop pet's window (its frames download on demand), the service and dsh-screen (MSVC).
 $env:CARGO_TARGET_DIR = Join-Path $out 'cargo-target-msvc'
 foreach ($crate in (Join-Path $link 'tray'), (Join-Path $link 'view'), (Join-Path $link 'mcp'), (Join-Path $link 'pet'), (Join-Path $link 'pages'), (Join-Path $link 'service'), (Join-Path $root 'products\dsh-screen')) {
   Step "cargo build ($(Split-Path -Leaf $crate))"

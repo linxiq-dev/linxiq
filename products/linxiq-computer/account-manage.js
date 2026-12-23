@@ -5,7 +5,6 @@
  * only for as long as the Server keeps it (8 hours). What waits for the person is allowed on the web, never here.
  */
 import { passwordProof } from './vault-crypto.js'
-import { editCompanyShare } from './account-window.js'
 
 const TEXT = {
   // Refused credentials: this computer's sign-in (a password is checked only when one is typed: unlock).
@@ -195,17 +194,11 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     const path = `/api/v1/organizations/${organization}/devices/${device}`
     if (m.share === false) { await change(path, 'DELETE'); return '已停止共享' }
     const origin = server(), who = account()
-    const given = m.permissions && Object.hasOwn(m.permissions, 'company') ? m.permissions : await editCompanyShare(m, call)
-    if (!given) return '已取消，原来的共享没变'
+    if (!m.permissions || typeof m.permissions !== 'object') return '已取消，原来的共享没变'
     if (origin !== server() || who !== account()) throw new Error('账号已切换，请重新设置共享')
-    const permissions = ordinaryPermissions(given)
-    if (given.company) {
-      if (given.mode === 'off') permissions.mode = 'off'
-      permissions.company = given.company
-    }
-    m.permissions = { ...permissions, company: permissions.company ?? null }
+    const permissions = ordinaryPermissions(m.permissions)
     await change(path, 'PUT', permissions)
-    return permissions.mode === 'off' ? '已给公司用，组织成员不能查看屏幕' : '已共享'
+    return '已共享'
   }
 
   /**

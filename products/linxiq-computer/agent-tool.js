@@ -29,7 +29,7 @@ export const AGENT_TOOL = {
       access: { type: 'string', enum: ['read', 'ask', 'folder', 'edit', 'full'], description: 'For start: what it may do on its own. read: look only; ask: every change is asked of the person; folder: it changes files only inside cwd, held there by the operating system, without network, and whatever else it wants is refused at once (only Agents that agents lists with "folder"); edit (default): change files in cwd, ask for the rest; full: everything, where the person allows that' },
       model: { type: 'string', description: 'For start: a model, as the Agent names it (its own default without)' },
       effort: { type: 'string', description: 'For start: how hard it thinks, as the Agent names it' },
-      ref: { type: 'string', maxLength: 120, description: 'For start: the task it is for, such as company and task number; kept with the session, and what it does is put under it in that computer\'s operation record' },
+      ref: { type: 'string', maxLength: 120, description: 'For start: the task it is for, such as a task reference; kept with the session, and what it does is put under it in that computer\'s operation record' },
       maxMs: { type: 'integer', minimum: 1, description: 'For start: the longest one turn may take, in ms; it is then stopped (state limit), what it did stays, and send lets it go on for as long again' },
       maxSteps: { type: 'integer', minimum: 1, description: 'For start: the most steps (tool calls) of one turn; the same' },
       resume: { type: 'string', description: 'For start: an earlier conversation of the Agent to go on with (from sessions history)' },

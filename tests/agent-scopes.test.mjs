@@ -24,6 +24,7 @@ test('每种调用需要对应能力，插件发现、工具调用和事件需�
   assert.equal(abilityOf('link.browserOpen', {}), 'browser')
   assert.equal(abilityOf('link.end', {}), null)
   assert.equal(abilityOf('link.say', {}), 'control')
+  assert.equal(abilityOf('link.wechat.wake', {}), 'plugins')
 })
 
 test('被收窄的 Agent 只能做留给它的事；没收窄的照旧；答案存盘，重启后服务器没回答前也记得', async t => {
@@ -94,24 +95,20 @@ test('freshAllows checks the current policy and rejects when it cannot read it',
   assert.equal(await scopes.freshAllows('muse', 'plugins'), true, 'a current unrestricted policy allows it')
 })
 
-test('只为公司来的 Agent（授权接入的最小可用）：服务器说了就记下，换了服务器不算；没说的照旧', async t => {
+test('授权接入的最小可用 Agent（limited）：服务器说了就记下，换了服务器不算；没说的照旧', async t => {
   const home = await mkdtemp(join(tmpdir(), 'linxiq-scopes-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   let server = 'https://remote.example'
-  const fetch = async () => new Response(JSON.stringify({ items: { worker: [], helper: ['files'] }, companyOnly: ['worker'], limited: ['worker', 'helper'] }), { status: 200 })
+  const fetch = async () => new Response(JSON.stringify({ items: { worker: [], helper: ['files'] }, limited: ['worker', 'helper'] }), { status: 200 })
   const scopes = createAgentScopes({ home, server: () => server, token: async () => 'host-token', fetch, every: 3_600_000 })
   await scopes.refresh()
-  assert.equal(scopes.companyOnly('worker'), true)
-  assert.equal(scopes.companyOnly('other'), false)
   assert.deepEqual(['worker', 'helper', 'other'].map(id => scopes.limited(id)), [true, true, false], 'let in with the least: no notebook here')
   assert.equal(scopes.allows('worker', 'command'), false)
-  // Saved: a restart remembers it before the Server answers again.
   const again = createAgentScopes({ home, server: () => server, token: async () => 'host-token', fetch: async () => { throw new Error('offline') }, every: 3_600_000 })
-  assert.equal(again.companyOnly('worker'), true)
+  assert.equal(again.limited('worker'), true)
   server = 'https://elsewhere.example'
-  assert.equal(again.companyOnly('worker'), false, 'another Server says nothing of it')
-  // An older Server says nothing of it: nobody is.
+  assert.equal(again.limited('worker'), false, 'another Server says nothing of it')
   const older = createAgentScopes({ home: await mkdtemp(join(tmpdir(), 'linxiq-scopes-')), server: () => 'https://remote.example', token: async () => 'host-token',
     fetch: async () => new Response(JSON.stringify({ items: {} }), { status: 200 }), every: 3_600_000 })
-  await older.refresh(); assert.equal(older.companyOnly('worker'), false)
+  await older.refresh(); assert.equal(older.limited('worker'), false)
 })

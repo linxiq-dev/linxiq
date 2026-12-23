@@ -1,16 +1,13 @@
 /**
  * The service workbench on this computer: web services of this computer the person publishes (a name and a local
- * address), opened from anywhere at https://<name>-<random>.linxiq.com after signing in to linxiq, shared from the
- * workbench page. linxiq-remote's services.ts keeps the directory and makes this computer's Cloudflare Tunnel; here:
+ * address), opened at `https://<slug>.app.linxiq.cn:20444/` after signing in to linxiq, shared from the workbench.
  *
- *   the list    <home>/services/<account>.json: each service's key, name and target (only this computer sets targets),
- *               or the command of a stdio MCP server (service-stdio.js: the gateway answers its requests here, each MCP
- *               session runs its own copy as the person); the Server knows it by a target stdio://localhost/<hash> only
- *   the gateway service-gateway.js on 127.0.0.1: forwards a request only with the edge Worker's assertion for it
- *   the tunnel  service-tunnel.js: cloudflared with this computer's token (<home>/services/<account>.tunnel, private)
- *   the channel service-channel.js: where no tunnel connects in 20 s (a cloud sandbox cuts HTTP/2 to its edge, drops
- *               UDP), a connection this computer holds at the Worker instead; back to the tunnel once it has held 30 s
- *               (LINXIQ_SERVICE_TRANSPORT=tunnel|channel decides without trying)
+ *   the list    <home>/services/<account>.json: each service's key, name, optional slug and target (only this computer
+ *               sets targets), or the command of a stdio MCP server (service-stdio.js)
+ *   the gateway service-gateway.js on 127.0.0.1: forwards a request only with a signed Ed25519 assertion for it
+ *   the channel service-workbench-channel.js: outbound WSS to `wss://publisher.app.linxiq.cn:20444/_linxiq/publisher`
+ *               with 16 KiB binary DATA frames, 64 KiB credit window, WS 101 tunneling and `rtc.*` WebRTC bridge
+ *   direct      service-browser-direct.js (browser WebRTC DataChannel) + storage/service-peer.js (desktop LAN/P2P)
  *   the Server  PUT publisher / items, a long poll for changes (a visitor removed, paused), a heartbeat every 30 s
  *
  * A target is this computer (127.0.0.1, localhost, ::1) or an address of its local network, never linxiq's own ports.
@@ -22,22 +19,14 @@ import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { createGateway } from './service-gateway.js'
-import { residentServiceHandler } from './resident-service.js'
-import { cloudflaredBinary, createTunnel, DEFAULT_TUNNEL_PROTOCOL, TUNNEL_PROTOCOLS } from './service-tunnel.js'
-import { createChannel } from './service-channel.js'
-import { startCompanyWebChannel } from './company-web-channel.js'
+import { createWorkbenchChannel, WORKBENCH_PUBLISHER_HOST, WORKBENCH_PUBLISHER_PATH } from './service-workbench-channel.js'
 import { createStdioService, stdioCommand } from './service-stdio.js'
-import { startBrowserDirectHost } from './service-browser-direct.js'
+import { createBrowserDirectBridge } from './service-browser-direct.js'
 import { isLoopback, normalizeDirectPaths } from './service-direct-resource.js'
 
 const BEAT_MS = 30_000
 const POLL_MS = 25_000
 const MEMBERSHIP_LEASE_MS = 60_000
-/** No tunnel connection this long: the channel. A tunnel connected this long: back to it (the channel kept a while). */
-const CHANNEL_AFTER_MS = 20_000
-const TUNNEL_BACK_MS = 30_000
-const CHANNEL_GRACE_MS = 60_000
-const WATCH_MS = 5_000
 /** Services one computer publishes (the Server's limit too, besides the account's 20). */
 const MAX_SERVICES = 10
 /** How long the account's service hostnames are kept for the Agents' browser (agentOpenLink). */
@@ -45,6 +34,8 @@ const HOSTS_TTL_MS = 60_000
 /** Ports of linxiq itself on this computer (the browser extensions' loopback, the gateway): never a published target. */
 const OWN_PORTS = new Set([47821, 47822, 47823, 47831, 47832, 47833])
 const LOCAL_HOST = /^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\]|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})$/i
+const SERVICE_SLUG = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+const RESERVED_SLUGS = new Set(['publisher', 'www', 'api', 'app', 'ws', 'auth', 'admin', 'static', 'assets'])
 const MESSAGES = {
   METHOD_NOT_FOUND: '这个灵栖服务器还没有开通服务工作台',
   SERVICE_UNSUPPORTED: '只有登录了灵栖账号的电脑能发布服务',
@@ -53,11 +44,18 @@ const MESSAGES = {
   SERVICE_NOT_FOUND: '没有这个服务',
   SERVICE_LOCAL_TARGET_REQUIRED: '这台服务器只能发布本机回环地址上的服务',
   SERVICE_TARGET_NOT_ALLOWED: '灵栖不允许发布这个转发目标',
-  TUNNEL_PROVIDER_FAILED: 'Cloudflare 隧道没能创建或更新，请稍后再试',
-  TUNNEL_PROVIDER_UNAVAILABLE: '灵栖服务器连不上 Cloudflare，请稍后再试',
+  SERVICE_SLUG_TAKEN: '这个域名前缀已被占用，请换一个',
+  SERVICE_SLUG_INVALID: '域名前缀只能使用小写字母、数字和短横线（1-63 位）',
   RATE_LIMITED: '操作太频繁，请稍后再试',
 }
 const fail = (message, code) => Object.assign(new Error(message), { code })
+
+export function normalizeServiceSlug(raw) {
+  if (raw === undefined || raw === null || raw === '') return undefined
+  const value = String(raw).trim().toLowerCase()
+  if (!SERVICE_SLUG.test(value) || RESERVED_SLUGS.has(value)) throw fail(MESSAGES.SERVICE_SLUG_INVALID, 'INVALID_ARGUMENT')
+  return value
+}
 
 /** The target the Server keeps for a command (never the command itself, which may hold a key): changes with it. */
 export function stdioTarget({ command, cwd }) {
@@ -93,57 +91,33 @@ function keyFor(name, taken) {
 }
 
 export function createServices({ home, direct, server, account, token, log = () => {}, fetch: request = globalThis.fetch,
-  protocol = () => DEFAULT_TUNNEL_PROTOCOL, setProtocol = () => {}, Tunnel, WebSocketImpl,
-  transport = () => process.env.LINXIQ_SERVICE_TRANSPORT || 'auto', timing = {}, stdio = createStdioService,
-  /** Each visitor's request let in: the service's name and who called (the Worker's assertion), for the activity. */
+  WebSocketImpl, timing = {}, stdio = createStdioService,
+  /** Each visitor's request let in: the service's name and who called (the assertion), for the activity. */
   onCall = () => {},
-  resident = undefined,
-  /** A service went down (two looks in a row) or is back: { id, name, target?, state, since, at, error?, told, asked }; `since`:
-   *  when it went down, `told`: who has heard that, `asked`: who may have. → { told, asked?, missed? }: who has heard this now,
-   *  who may have, and why somebody has not; then it is said again with the next look. The second argument takes the same as it
-   *  happens, { asking(all), heard(one) }: linxiq may end before everybody has answered. */
+  /** A service went down (two looks in a row) or is back: { id, name, target?, state, since, at, error?, told, asked }. */
   onTurn = async () => ({ told: [] }),
   /** Why there is no Server to ask now (not signed in, signed out there, still connecting), in the person's words. */
   notReady = () => '这台电脑还没有登录灵栖账号' }) {
   let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting, publishing = false
-  let membershipUntil = 0, membershipTimer, directCompanyKey, stopCompanyWeb
+  let membershipUntil = 0, membershipTimer
   let browserDirect
-  /** The account's service hostnames (agentOpenLink): { at, hosts }. */
+  /** The account's service hosts (agentOpenLink): { at, hosts }. */
   let accountHosts
   const health = new Map()
   /** Services that did not answer just now, by key: how often in a row, since when. And those whose turn is being told, or could not be. */
   const silent = new Map(), telling = new Set(), untold = new Set()
   /** The stdio MCP servers of command services, by key: { target, service } (no command runs before a session asks). */
   const bridges = new Map()
-  const residentSlots = new Map()
-  const activeResident = item => {
-    const entry = residentSlots.get(item.key)
-    return resident && entry && entry.accountFile === files().list && entry.target === item.target && resident.available(entry.pluginId, entry.scope) ? entry : undefined
-  }
-  const times = { channelAfter: CHANNEL_AFTER_MS, tunnelBack: TUNNEL_BACK_MS, grace: CHANNEL_GRACE_MS, watch: WATCH_MS, beat: BEAT_MS, ...timing }
-  /** The way the Worker reaches this computer, as the Server has it; the channel and its ticket; the watch over both. */
-  let via = 'tunnel', channel, channelTicket, watch, waysSince = 0, tunnelUpSince = 0, switching = false, channelStop, starts = 0
-  const tunnel = createTunnel({ binary: () => binaryPath, protocol: () => process.env.LINXIQ_TUNNEL_PROTOCOL || protocol(), log })
-  let binaryPath
+  const times = { beat: BEAT_MS, ...timing }
+  let channel, publisherTicket
   const gateway = createGateway({
-    edgeKey: () => publisher?.edgeKey,
-    companyKey: () => directCompanyKey,
+    edgeKey: () => publisher?.assertionPublicKey ?? publisher?.edgeKey,
     route: id => {
       for (const item of items) {
         const found = remote.get(item.key)
         if (found?.id !== id) continue
-        const entry = item.resident ? activeResident(item) : undefined
-        if (item.resident && !entry) return undefined
-        const destination = entry ? { handle: residentServiceHandler({ key: entry.slot, pluginId: entry.pluginId,
-          dispatch: (params, signal, proof) => {
-            const current = () => {
-              const latest = remote.get(item.key)
-              return activeResident(item) === entry && latest?.id === id && latest.version === found.version && !latest.paused && !latest.disabled
-            }
-            if (!current()) throw fail('插件会话已更换', 'PLUGIN_SCOPE_CHANGED')
-            return resident.request(entry.pluginId, entry.scope, params, signal, current, proof)
-          } }) } : item.command ? { handle: bridgeFor(item).handle } : { target: new URL(item.target) }
-        return { id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), ...destination, host: found.host, version: found.version, companyOffice: entry?.pluginId === 'company' && entry.slot === 'office',
+        const destination = item.command ? { handle: bridgeFor(item).handle } : { target: new URL(item.target) }
+        return { id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), ...destination, host: found.host, version: found.version,
           ...(Array.isArray(item.directPaths) && Array.isArray(found.directPaths) &&
             { directPaths: item.directPaths.filter(path => found.directPaths.includes(path)) }),
           userIds: found.userIds && (Date.now() < membershipUntil ? found.userIds : []),
@@ -158,7 +132,7 @@ export function createServices({ home, direct, server, account, token, log = () 
   const files = () => {
     const scope = createHash('sha256').update(JSON.stringify([server() ?? '', account() ?? ''])).digest('hex').slice(0, 24)
     const dir = join(home, 'services')
-    return { dir, list: join(dir, `${scope}.json`), tunnel: join(dir, `${scope}.tunnel`) }
+    return { dir, list: join(dir, `${scope}.json`), legacyTunnel: join(dir, `${scope}.tunnel`) }
   }
   /** The list of this account (another account signed in here has its own). */
   function load() {
@@ -166,7 +140,6 @@ export function createServices({ home, direct, server, account, token, log = () 
     if (loadedFrom === list) return
     browserDirect?.close(); browserDirect = undefined
     closeBridges([])
-    residentSlots.clear()
     loadedFrom = list; remote = new Map(); remoteVersion = -1
     clearTimeout(membershipTimer); membershipUntil = 0
     try {
@@ -213,95 +186,94 @@ export function createServices({ home, direct, server, account, token, log = () 
     return data
   }
 
-  /** Gateway, tunnel and the Server's record of this computer: ready before anything is published. */
+  function extractPublisherAuth(answer) {
+    const publisherHost = answer.publisherHost ?? WORKBENCH_PUBLISHER_HOST
+    const publisherUrl = answer.publisherUrl ?? `wss://${publisherHost}${WORKBENCH_PUBLISHER_PATH}`
+    const rawTicket = typeof answer.ticket === 'string' ? answer.ticket : undefined
+    const expiresAt = Number(answer.expiresAt ?? (Date.now() + 60_000))
+    const assertionPublicKey = answer.assertionPublicKey ?? answer.edgeKey
+    return {
+      publisherUrl,
+      publisherHost,
+      hostSuffix: answer.hostSuffix,
+      assertionPublicKey,
+      ticket: rawTicket,
+      expiresAt,
+    }
+  }
+
+  function applyPublisherAuth(answer) {
+    const auth = extractPublisherAuth(answer)
+    publisher = {
+      ...(auth.assertionPublicKey ? { assertionPublicKey: auth.assertionPublicKey } : publisher?.assertionPublicKey ? { assertionPublicKey: publisher.assertionPublicKey } : {}),
+      ...(auth.hostSuffix ? { hostSuffix: auth.hostSuffix } : publisher?.hostSuffix ? { hostSuffix: publisher.hostSuffix } : {}),
+      publisherHost: auth.publisherHost,
+      publisherUrl: auth.publisherUrl,
+    }
+    publisherTicket = auth.ticket ? { ticket: auth.ticket, expiresAt: auth.expiresAt, url: auth.publisherUrl } : undefined
+    save()
+    return auth
+  }
+
+  async function refreshPublisher(port) {
+    const answer = await call('PUT', '/api/v1/services/publisher?memberSessions=1', { gatewayPort: port })
+    return applyPublisherAuth(answer)
+  }
+
+  async function fetchWorkbenchTicket() {
+    const answer = await call('POST', '/api/v1/services/workbench-ticket', {})
+    return applyPublisherAuth(answer)
+  }
+
+  /** Gateway, outbound workbench publisher channel, and the Server's record of this computer. */
   function ensure() {
     return starting ??= (async () => {
       const port = await gateway.listen()
-      const answer = await call('PUT', '/api/v1/services/publisher?memberSessions=1', { gatewayPort: port })
-      publisher = { deviceHost: answer.deviceHost, edgeKey: answer.edgeKey, domain: answer.domain }
-      if (resident && answer.directCompanyKey) {
-        stopCompanyWeb?.()
-        directCompanyKey = answer.directCompanyKey
-        stopCompanyWeb = startCompanyWebChannel({ call, gatewayPort: () => gateway.port,
-          setKey: key => { directCompanyKey = key }, log })
-      }
-      // A Server without channels gives no ticket: the tunnel only. Where the Worker sends requests now (a restart
-      // in a sandbox finds the channel: it opens at once).
-      channelTicket = answer.channel
-      via = answer.via === 'channel' && channelTicket ? 'channel' : 'tunnel'
-      const { dir, tunnel: tokenFile } = files()
-      mkdirSync(dir, { recursive: true, mode: 0o700 })
-      writeFileAtomic(tokenFile, answer.tunnelToken, 0o600)
-      save()
-      if (transport() === 'tunnel' || !channelTicket) {
-        binaryPath = await cloudflaredBinary({ home, server, token, log, fetch: request })
-        tunnel.start(answer.tunnelToken)
-      } else if (transport() !== 'channel') {
-        // The connector (40 MB) downloads behind: the channel does not wait for it, and a network that never lets it
-        // through (a sandbox) is served by the channel all the same.
-        const generation = ++starts
-        void cloudflaredBinary({ home, server, token, log, fetch: request }).then(path => {
-          binaryPath = path
-          if (generation === starts && watch) tunnel.start(answer.tunnelToken)
-        }, error => log(`services: ${error.message}; the channel serves this computer`))
-      }
+      await refreshPublisher(port)
+      openChannel()
       startLoops()
-      watchWays()
     })().finally(() => { starting = undefined })
   }
 
-  // ---- The tunnel or the channel ----
-
-  async function report(next) {
-    const answer = await call('POST', '/api/v1/services/channel', { via: next })
-    channelTicket = { ticket: answer.ticket, expiresAt: answer.expiresAt }
-    if (via !== next) log(`services: the Worker now reaches this computer by its ${next}`)
-    via = next
-  }
   function openChannel() {
-    clearTimeout(channelStop); channelStop = undefined
-    if (channel || !publisher?.deviceHost || !channelTicket) return
-    channel = createChannel({
-      host: publisher.deviceHost, gatewayPort: () => gateway.port, Tunnel, ...(WebSocketImpl ? { WebSocketImpl } : {}), log,
+    if (channel || !publisherTicket) return
+    channel = createWorkbenchChannel({
+      url: () => publisher?.publisherUrl,
+      gatewayPort: () => gateway.port,
+      direct: () => browserDirect,
+      ...(WebSocketImpl ? { WebSocketImpl } : {}),
+      log,
+      timing,
       ticket: async fresh => {
-        if (fresh || !channelTicket || channelTicket.expiresAt - Date.now() < 5 * 60_000) await report(via)
-        return channelTicket.ticket
+        const current = publisherTicket
+        publisherTicket = undefined
+        if (!fresh && current && current.expiresAt - Date.now() > 5_000) return current
+        await fetchWorkbenchTicket()
+        const next = publisherTicket
+        publisherTicket = undefined
+        return next
       },
     })
     channel.start()
   }
   function closeChannel() {
-    clearTimeout(channelStop); channelStop = undefined
     channel?.stop(); channel = undefined
-  }
-  /** Every few seconds: which way connects, and the Server told when that changes. */
-  async function checkWays() {
-    if (switching || !publisher) return
-    switching = true
-    try {
-      const mode = transport(), now = Date.now(), up = tunnel.status().connections > 0
-      tunnelUpSince = up ? tunnelUpSince || now : 0
-      const wantChannel = mode === 'channel' || (mode === 'auto' && channelTicket && !up && (via === 'channel' || now - waysSince >= times.channelAfter))
-      if (wantChannel) {
-        openChannel()
-        if (via !== 'channel' && channel?.status().connected) await report('channel')
-      } else if (via === 'channel' && (mode === 'tunnel' || (up && (!channel || now - tunnelUpSince >= times.tunnelBack)))) {
-        await report('tunnel')
-        // Requests on their way down the channel finish there.
-        channelStop ??= setTimeout(closeChannel, times.grace)
-        channelStop.unref?.()
-      } else if (via === 'tunnel' && channel && !channelStop && up) closeChannel()
-    } catch (error) { log(`services: ${error.message}`) }
-    finally { switching = false }
-  }
-  function watchWays() {
-    if (watch) return
-    waysSince = Date.now(); tunnelUpSince = 0
-    watch = setInterval(() => void checkWays(), times.watch); watch.unref?.()
-    void checkWays()
   }
 
   function applyRemote(view) {
+    if (view?.assertionPublicKey || view?.publisherUrl || view?.hostSuffix || view?.publisherHost) {
+      const nextPub = {
+        ...(publisher ?? {}),
+        ...(view.assertionPublicKey ? { assertionPublicKey: view.assertionPublicKey } : {}),
+        ...(view.hostSuffix ? { hostSuffix: view.hostSuffix } : {}),
+        ...(view.publisherHost ? { publisherHost: view.publisherHost } : {}),
+        ...(view.publisherUrl ? { publisherUrl: view.publisherUrl } : {}),
+      }
+      if (JSON.stringify(nextPub) !== JSON.stringify(publisher)) {
+        publisher = nextPub
+        save()
+      }
+    }
     const next = new Map((view.items ?? []).map(item => [item.key, item]))
     clearTimeout(membershipTimer)
     membershipUntil = Date.now() + MEMBERSHIP_LEASE_MS
@@ -333,7 +305,7 @@ export function createServices({ home, direct, server, account, token, log = () 
       return found?.directPaths?.length && !found.paused && !found.disabled && Array.isArray(item.directPaths) && item.directPaths.length
     })
     if (!enabled) { browserDirect?.close(); browserDirect = undefined; return }
-    browserDirect ??= startBrowserDirectHost({ call, gateway })
+    browserDirect ??= createBrowserDirectBridge({ gateway })
     browserDirect.check()
   }
 
@@ -352,7 +324,6 @@ export function createServices({ home, direct, server, account, token, log = () 
   }
 
   function check(item) {
-    if (item.resident) return Promise.resolve(activeResident(item) ? { ok: true } : { ok: false, error: '宿主插件尚未就绪' })
     if (item.command) return Promise.resolve(bridgeFor(item).check())
     return new Promise(resolve => {
       const url = new URL(item.target)
@@ -398,7 +369,6 @@ export function createServices({ home, direct, server, account, token, log = () 
       if (missed) throw missed
       untold.delete(item.key)
     } catch (error) {
-      // Said once: it is tried with every look, and a company may be away for days.
       if (!untold.has(item.key)) log(`services: ${item.name}: ${error.message}`)
       untold.add(item.key)
     } finally { telling.delete(item.key) }
@@ -408,40 +378,37 @@ export function createServices({ home, direct, server, account, token, log = () 
     if (!beat) { beat = setInterval(() => void heartbeat(), times.beat); beat.unref?.(); void heartbeat() }
   }
   function stopAll() {
-    starts++
     browserDirect?.close(); browserDirect = undefined
-    stopCompanyWeb?.(); stopCompanyWeb = undefined; directCompanyKey = undefined
     clearTimeout(membershipTimer); membershipUntil = 0
-    clearInterval(watch); watch = undefined; closeChannel()
-    tunnel.stop(); gateway.close(); closeBridges([])
+    closeChannel(); publisherTicket = undefined
+    gateway.close(); closeBridges([])
     clearInterval(beat); beat = undefined
   }
 
   /**
    * Publishes (or updates) a service: `name` and `url` (the local address), or `command` (and `cwd`) for an MCP server
-   * that speaks stdio. `by`: an Agent here ({ kind: 'agent', name }) or the command line ({ kind: 'cli' }); none for
-   * the person at the tray.
+   * that speaks stdio. Optional `slug` sets the subdomain label under `*.app.linxiq.cn:20444`.
    */
-  async function publish({ name, url, command, cwd, key, authorization, directPaths } = {}, { localOnly, submit = call, by, probeMs = 60_000, internalResident } = {}) {
+  async function publish({ name, url, command, cwd, key, slug, authorization, directPaths } = {}, { localOnly, submit = call, by, probeMs = 60_000 } = {}) {
     if (publishing) throw fail('正在发布另一项服务，请稍后再试', 'SERVICE_PUBLISH_BUSY')
     load()
     const label = String(name ?? '').trim()
     if (!label || label.length > 64) throw fail('请给服务起个名字（不超过 64 个字）', 'INVALID_ARGUMENT')
+    const chosenSlug = normalizeServiceSlug(slug)
     const run = command === undefined || command === null || command === '' ? undefined : stdioCommand(command, cwd)
     // The app's own Authorization (a cloud connector cannot send it: its header carries linxiq's token): kept here only.
     // undefined keeps what was set; '' or null clears it.
     if (authorization !== undefined && authorization !== null && authorization !== ''
       && (typeof authorization !== 'string' || authorization.length > 4096 || /[\0\r\n]/.test(authorization))) throw fail('Authorization 要写在一行里（不超过 4096 个字）', 'INVALID_ARGUMENT')
     if (run && url) throw fail('地址和命令只能给一个：网页应用给地址，只支持 stdio 的 MCP 服务给命令', 'INVALID_ARGUMENT')
-    const { target, entry } = internalResident ? { target: internalResident.target } : run ? { target: stdioTarget(run) } : serviceAddress(url, { localOnly })
-    let item = items.find(other => (key && other.key === key) || (!internalResident && other.name === label))
+    const { target, entry } = run ? { target: stdioTarget(run) } : serviceAddress(url, { localOnly })
+    let item = items.find(other => (key && other.key === key) || other.name === label)
     const paths = normalizeDirectPaths(directPaths ?? (item?.target === target ? item.directPaths ?? [] : []))
-    if (paths.length && (run || internalResident || !isLoopback(new URL(target).hostname)))
+    if (paths.length && (run || !isLoopback(new URL(target).hostname)))
       throw fail('浏览器直连只适用于发布自本机回环地址的网页资源', 'SERVICE_LOCAL_TARGET_REQUIRED')
-    if (item?.resident && !internalResident || item && internalResident && (!item.resident || item.target !== target)) throw fail('发布的目标和插件不匹配', 'SERVICE_TARGET_NOT_ALLOWED')
     if (!item) {
       if (items.length >= MAX_SERVICES) throw fail(MESSAGES.SERVICE_DEVICE_LIMIT_REACHED, 'SERVICE_DEVICE_LIMIT_REACHED')
-      item = { key: internalResident ? key : keyFor(label, new Set(items.map(other => other.key))), name: label, target, ...internalResident && { resident: true }, ...(by ? { by } : {}) }
+      item = { key: keyFor(label, new Set(items.map(other => other.key))), name: label, target, ...(by ? { by } : {}) }
     }
     const scope = loadedFrom
     publishing = true
@@ -458,13 +425,17 @@ export function createServices({ home, direct, server, account, token, log = () 
       }
       await ensure()
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
-      const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target, ...(entry ? { entry } : {}), ...(item.by ? { by: item.by } : {}), ...(internalResident ? { resident: { plugin: internalResident.pluginId, slot: internalResident.slot } } : {}),
+      const effectiveSlug = chosenSlug ?? item.slug
+      const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target, ...(effectiveSlug ? { slug: effectiveSlug } : {}), ...(entry ? { entry } : {}), ...(item.by ? { by: item.by } : {}),
         ...(paths.length && { directPaths: paths }) })
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
       if (item.id && item.target !== target) gateway.revoke(item.id)
       if (item.id && (item.target !== target || authorization !== undefined || JSON.stringify(item.directPaths ?? []) !== JSON.stringify(paths)))
         browserDirect?.revoke(item.id)
       Object.assign(item, { name: label, target, id: published.id, host: published.host, url: published.url, at: Date.now() })
+      const resolvedSlug = published.slug ?? effectiveSlug
+      if (resolvedSlug) item.slug = resolvedSlug
+      else delete item.slug
       if (entry) item.entry = entry
       else delete item.entry
       if (paths.length) item.directPaths = paths
@@ -473,7 +444,6 @@ export function createServices({ home, direct, server, account, token, log = () 
       else { delete item.command; delete item.cwd }
       if (typeof authorization === 'string' && authorization) item.authorization = authorization
       else if (authorization === '' || authorization === null) delete item.authorization
-      if (internalResident) residentSlots.set(item.key, { ...internalResident, accountFile: scope })
       if (!items.includes(item)) items.push(item)
       remote.set(item.key, published)
       save()
@@ -495,7 +465,7 @@ export function createServices({ home, direct, server, account, token, log = () 
     if (!item) throw fail('没有这个服务', 'SERVICE_NOT_FOUND')
     try { await call('DELETE', `/api/v1/services/items/${item.key}`, by ? { by } : undefined) } catch (error) { if (error.code !== 'SERVICE_NOT_FOUND') throw error }
     if (item.id) gateway.revoke(item.id)
-    items = items.filter(entry => entry !== item); remote.delete(item.key); health.delete(item.key); residentSlots.delete(item.key)
+    items = items.filter(entry => entry !== item); remote.delete(item.key); health.delete(item.key)
     save(); closeBridges()
     if (!items.length) stopAll()
     else refreshBrowserDirect()
@@ -514,19 +484,20 @@ export function createServices({ home, direct, server, account, token, log = () 
     return view(item)
   }
 
-  /** How visitors reach this computer now: its tunnel, the channel it holds at the Worker, or neither yet. */
+  /** How visitors reach this computer now: its domestic workbench channel or not yet connected. */
   function reach() {
-    if (tunnel.status().connections > 0 && via === 'tunnel') return 'tunnel'
-    if (via === 'channel' && channel?.status().connected) return 'channel'
-    return tunnel.status().connections > 0 ? 'tunnel' : 'none'
+    return channel?.status().connected ? 'workbench' : 'none'
   }
 
   function view(item) {
     const found = remote.get(item.key), checked = health.get(item.key)
     const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : reach() !== 'none' ? 'online' : 'connecting'
-    return { key: item.key, name: item.name, target: item.target, ...(item.entry ? { entry: item.entry } : {}), ...(item.resident ? { resident: true } : {}),
+    const slug = item.slug ?? found?.slug
+    const directPaths = item.directPaths?.length ? item.directPaths : undefined
+    return { key: item.key, name: item.name, target: item.target, ...(slug ? { slug } : {}), ...(item.entry ? { entry: item.entry } : {}),
       ...(item.authorization ? { authorization: true } : {}),
-      ...(item.command ? { mcp: 'stdio', command: item.command, ...(item.cwd ? { cwd: item.cwd } : {}), sessions: bridges.get(item.key)?.service.status().sessions ?? 0 } : {}), ...(item.url ? { url: item.url } : {}), ...(typeof found?.openUrl === 'string' && { openUrl: found.openUrl }), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
+      ...(directPaths ? { directPaths } : {}),
+      ...(item.command ? { mcp: 'stdio', command: item.command, ...(item.cwd ? { cwd: item.cwd } : {}), sessions: bridges.get(item.key)?.service.status().sessions ?? 0 } : {}), ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
       ...(item.by ? { by: item.by } : {}) }
   }
 
@@ -538,51 +509,28 @@ export function createServices({ home, direct, server, account, token, log = () 
     },
     publish,
     peer: gateway.peer,
-    residentActive({ slot, id, scope }) {
-      for (const item of items) {
-        const found = remote.get(item.key), resident = item.resident && activeResident(item)
-        // One site service hosts every company of the plugin (slot 'office'); a company slot is served through it too.
-        const serves = resident?.slot === slot || (resident?.slot === 'office' && /^[0-9a-f-]{36}$/i.test(slot))
-        if (found?.id === id && resident && serves && resident.scope === scope && !found.paused && !found.disabled) return true
-      }
-      return false
-    },
-    async publishResident({ pluginId, slot, name, scope }, signal) {
-      if (!resident || typeof pluginId !== 'string' || !/^[a-z0-9-]{1,48}$/.test(pluginId) || typeof slot !== 'string' || !/^[-a-z0-9]{1,48}$/.test(slot) || signal?.aborted)
-        throw fail('不是可发布的常驻服务', 'SERVICE_TARGET_NOT_ALLOWED')
-      const address = createHash('sha256').update(JSON.stringify(['resident', pluginId, slot])).digest('hex')
-      const result = await publish({ name, key: `resident-${address.slice(0, 32)}` }, { internalResident: { pluginId, slot, scope, target: `stdio://localhost/${address.slice(0, 16)}` } })
-      if (signal?.aborted) throw fail('插件会话已经结束', 'PLUGIN_SCOPE_CHANGED')
-      const id = items.find(item => item.key === result.key)?.id
-      return { id, url: result.url }
-    },
     remove,
     setPaused,
     /**
      * The 打开 button: a one-use link (POST /api/v1/workbench/open) that lets this computer's browser into the service
      * without the web sign-in; undefined when the Server gave something else.
      */
-    async openLink(url, { autoRoute = true } = {}) {
-      // The page asked for (/app?tab=1): the link lands there; a Server without pages takes the hostname alone.
+    async openLink(url) {
       const address = new URL(url), asked = address.pathname + address.search + address.hash
-      const { url: link } = asked === '/' ? await call('POST', '/api/v1/workbench/open', { host: address.hostname })
-        : await call('POST', '/api/v1/workbench/open', { host: address.hostname, page: asked })
-          .catch(error => { if (error.code === 'INVALID_MESSAGE') return call('POST', '/api/v1/workbench/open', { host: address.hostname }); throw error })
-      // The Server's own public address (linxiq.cn:20443), which may not be how this computer reaches it (an IP):
-      // the Worker sends the browser back there, so the page that arms it is there too.
+      const host = address.host.toLowerCase()
+      const { url: link } = asked === '/' ? await call('POST', '/api/v1/workbench/open', { host })
+        : await call('POST', '/api/v1/workbench/open', { host, page: asked })
+          .catch(error => { if (error.code === 'INVALID_MESSAGE') return call('POST', '/api/v1/workbench/open', { host }); throw error })
       let page
       try { page = new URL(link) } catch { page = undefined }
       if (page && (page.protocol === 'https:' || page.origin === new URL(server()).origin) && page.pathname === '/app/service-open'
         && /^#[A-Za-z0-9_-]{43}$/.test(page.hash)) return page.href
-      if (autoRoute && page?.protocol === 'https:' && !page.username && !page.password && !page.hash && page.pathname === '/app/service-route' &&
-          page.searchParams.get('host') === address.hostname && (page.searchParams.get('page') ?? '/') === asked)
-        return page.href
-      log(`services: open link: the Server answered something else`)
+      log('services: open link: the Server answered something else')
       return undefined
     },
     /**
      * An Agent's browser here opening `url`: a one-use link when it is one of the account's services (its own or one
-     * shared with it; hostnames read from the workbench at most once a minute), else undefined.
+     * shared with it; hosts read from the workbench at most once a minute), else undefined.
      */
     async agentOpenLink(url) {
       let address
@@ -590,35 +538,32 @@ export function createServices({ home, direct, server, account, token, log = () 
       if (address.protocol !== 'https:') return undefined
       if (!accountHosts || Date.now() - accountHosts.at > HOSTS_TTL_MS) {
         const list = await call('GET', '/api/v1/workbench/services')
-        const hosts = [...(list.items ?? []), ...(list.shared ?? [])].flatMap(item => { try { return [new URL(item.url).hostname] } catch { return [] } })
+        const hosts = [...(list.items ?? []), ...(list.shared ?? [])].flatMap(item => { try { return [new URL(item.url).host.toLowerCase()] } catch { return [] } })
         accountHosts = { at: Date.now(), hosts: new Set(hosts) }
       }
-      if (!accountHosts.hosts.has(address.hostname)) return undefined
+      if (!accountHosts.hosts.has(address.host.toLowerCase())) return undefined
       const local = direct && await direct(address.href).catch(()=>undefined)
-      return local ?? this.openLink(address.href, { autoRoute: false })
+      return local ?? this.openLink(address.href)
     },
     list() {
       load()
-      return { items: items.map(view), reach: reach(), tunnel: tunnel.status(), via, ...(channel ? { channel: channel.status() } : {}), protocols: TUNNEL_PROTOCOLS,
-        ...(publisher ? { deviceHost: publisher.deviceHost } : {}) }
-    },
-    /** How the tunnel connects (http2, quic or auto): kept in this computer's settings; the tunnel reconnects at once. */
-    setProtocol(value) {
-      if (!TUNNEL_PROTOCOLS.includes(value)) throw fail(`隧道协议只能是 ${TUNNEL_PROTOCOLS.join('、')}`, 'INVALID_ARGUMENT')
-      setProtocol(value)
-      tunnel.restart()
-      return { protocol: value }
+      return {
+        items: items.map(view),
+        reach: reach(),
+        channel: channel?.status() ?? { running: false, connected: false, activeStreams: 0, queuedBytes: 0 },
+        ...(publisher?.hostSuffix ? { hostSuffix: publisher.hostSuffix } : {}),
+      }
     },
     /** By the IDs the Server has for them. */
     published() { load(); return items.filter(item => item.id).map(({ id, name }) => ({ id, name })) },
     /** For the account's other devices and Agents (describe): what is published here. */
     brief() {
       load()
-      return items.filter(item => item.url).map(item => ({ name: item.name, url: item.url, status: view(item).status, ...(item.command ? { mcp: 'stdio' } : {}) }))
+      return items.filter(item => item.url).map(item => ({ name: item.name, url: item.url, status: view(item).status, ...(item.directPaths?.length ? { directPaths: item.directPaths } : {}), ...(item.command ? { mcp: 'stdio' } : {}) }))
     },
     close() { closed = true; stopAll() },
-    /** Forgets this account's list and the tunnel token here (the Server's directory is changed in the workbench). */
-    forget() { stopAll(); const { list, tunnel: tokenFile } = files(); rmSync(list, { force: true }); rmSync(tokenFile, { force: true }); loadedFrom = undefined; load() },
+    /** Forgets this account's local service list (the Server's directory is changed in the workbench). */
+    forget() { stopAll(); const { list, legacyTunnel } = files(); rmSync(list, { force: true }); rmSync(legacyTunnel, { force: true }); loadedFrom = undefined; load() },
     exists: () => existsSync(files().list),
   }
 }

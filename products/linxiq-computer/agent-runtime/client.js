@@ -16,11 +16,10 @@
  */
 import { spawn } from 'node:child_process'
 import { hostname } from 'node:os'
-import { ACCESS, AGENTS, accessWithin } from './catalog.js'
+import { ACCESS, accessWithin } from './catalog.js'
 import { failure } from './connection.js'
 import { askKeeper } from './pipe.js'
 import { deniedText, peerGrant } from '../peer-grant.js'
-import { askSharedPermissionHere, resumeShares, sharedAgent } from '../company/shares.js'
 
 const ACTIONS = new Set(['agents', 'sessions', 'start', 'send', 'read', 'wait', 'stop', 'close', 'answer'])
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -85,7 +84,7 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     watching = (async () => {
       try {
         for (;;) {
-          const { asks, busy, sharedPermissions } = await ask(home, 'asks', { known: [...held.keys()], waitMs: 25_000 })
+          const { asks, busy } = await ask(home, 'asks', { known: [...held.keys()], waitMs: 25_000 })
           if (closed) return
           await note(home)
           const there = new Set(asks.map(item => item.id))
@@ -93,7 +92,7 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
           for (const item of asks) if (!held.has(item.id)) {
             const lifetime = new AbortController()
             held.set(item.id, lifetime)
-            void decide(home, item, lifetime.signal, sharedPermissions).catch(error => log(`agents: ${error.code ?? error.message}`))
+            void decide(home, item, lifetime.signal).catch(error => log(`agents: ${error.code ?? error.message}`))
           }
           if (!busy) return
         }
@@ -122,18 +121,8 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     signal.addEventListener('abort', () => { if (!--open.waiting) { open.stop.abort(); if (asking.get(agent) === open) asking.delete(agent) } }, { once: true })
     return open.answer
   }
-  async function decide(home, item, signal, sharedPermissions) {
+  async function decide(home, item, signal) {
     const { id, session, agent, agentName, title, details, cwd, sessionTitle, access, turn = 0 } = item, every = access === 'ask' || each()
-    if (item.share) {
-      await askSharedPermissionHere(item, (decision, challenge) =>
-        ask(home, 'answer', { session, ask: id, decision, challenge, by: '电脑主人在本机确认', person: true }, signal), signal)
-      return
-    }
-    if (!sharedPermissions) {
-      // A keeper left running by an older client has no way to bind its shared asks to a signed answer.
-      const { session: info } = await ask(home, 'wait', { session, waitMs: 0 }, signal)
-      if (!info || signal.aborted || info.requests?.at(-1)?.id.startsWith('company/')) return
-    }
     let refusal, reason
     // Where the person lets their Agents run commands, one working here may too: recorded, not asked.
     const free = !every && trusting()
@@ -157,8 +146,8 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     await ask(home, 'answer', { session, ask: id, decision: refusal ? 'reject' : 'allow', ...(reason ? { reason } : {}), by: free ? 'commands are on here' : allowed.has(agent) && !every ? 'allowed before' : 'person', person: true }).catch(error => log(`agents: ${error.message}`))
   }
 
-  // Only local requests, the account's own peers, and operations prepared by the share guard reach the keeper.
-  async function execute({ action, person, challenge: ignored, caller, pluginScope: _ignoredScope, builtinKeys: _ignoredKeys, ...params } = {}, signal, elsewhere = false, challenge, company = false, ceiling) {
+  // Only local requests and the account's own peers reach the keeper.
+  async function execute({ action, person, challenge: _ignored, caller, pluginScope: _ignoredScope, builtinKeys: _ignoredKeys, ...params } = {}, signal, elsewhere = false, ceiling) {
     if (!elsewhere) params.caller = caller
     if (action === 'depth') return ask(homeNow(), 'depth', params).catch(() => ({ depth: 0 }))
     if (!ACTIONS.has(action)) throw failure(`Unknown action ${String(action).slice(0, 40)}`, 'INVALID')
@@ -168,38 +157,22 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
       if (ctx?.pluginScope) params.pluginScope = ctx.pluginScope
       if (ctx?.builtinKeys && typeof ctx.builtinKeys === 'object') params.builtinKeys = ctx.builtinKeys
     }
-    // Only the in-process executor that verifies a target-owner grant can enter
-    // this branch. No RPC field can opt a normal command into a company grant.
     const configured = limit()
-    const max = Object.hasOwn(ACCESS, configured) ? configured : (company || ceiling) && configured === undefined ? 'full' : 'edit'
+    const max = Object.hasOwn(ACCESS, configured) ? configured : ceiling && configured === undefined ? 'full' : 'edit'
     const most = ceiling && Object.hasOwn(ACCESS, ceiling) && accessWithin(ceiling, max) ? ceiling : max
-    if (!company || action !== 'start' || params.resume || !params.requestId?.startsWith('company-run:')) delete params.diskAccess
     if (action === 'start') {
-      if (company && params.access === 'full') {
-        if (!AGENTS.find(agent => agent.id === params.agent)?.modes?.full || params.resume || !params.requestId?.startsWith('company-run:'))
-          throw failure('这个程序不支持公司完全访问模式', 'ACCESS_UNAVAILABLE')
-        params.companyGrant = true
-      } else delete params.companyGrant
       params.access ??= accessWithin('edit', most) ? 'edit' : most
       if (!ACCESS[params.access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
       if (!accessWithin(params.access, most)) throw failure(`当前电脑对 Agent 的权限上限为「${ACCESS[most].name}」(at most "${most}")，不足以执行「${ACCESS[params.access].name}」。请前往灵栖「设置 → Agent 接入」调整权限，不会绕过你的权限设置。`, 'ACCESS_LIMIT')
     }
     let result
-    try { result = await call(action, challenge ? { ...params, person: true, challenge } : params, signal) } finally {
+    try { result = await call(action, params, signal) } finally {
       // What watch() does not come by: a session closed, or one that did not start.
       if (['start', 'send', 'close'].includes(action)) void Promise.resolve().then(() => note(homeNow())).catch(() => {})
     }
     if (action === 'start' || action === 'send') watch()
     if (action !== 'agents') return result
-    if (!company) return { ...result, limit: most }
-    return { ...result, limit: most, agents: result.agents.map(agent => ({ ...agent,
-      full: most === 'full' && !!AGENTS.find(entry => entry.id === agent.id)?.modes?.full })) }
-  }
-  async function scoped(request, signal, challenge) {
-    if (['start', 'send'].includes(request.action) && !(await call('hello', {}, signal)).sharedPermissions) {
-      throw failure('共享电脑上运行 Agent 的组件需要更新，请等正在做的活停下后重试', 'AGENTS_UNSUPPORTED')
-    }
-    return execute(request, signal, true, challenge)
+    return { ...result, limit: most }
   }
 
   return {
@@ -207,17 +180,12 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     async handle(request, signal, { elsewhere = false, peer, ceiling } = {}) {
       const grant = peerGrant(peer)
       if (grant || elsewhere && !peer?.deviceId) throw failure(deniedText(grant), 'PERMISSION_DENIED')
-      return execute(request, signal, elsewhere, undefined, false, ceiling)
-    },
-    // Local function reference, never exposed on the control pipe.
-    company: (request, signal) => execute(request, signal, false, undefined, true),
-    async shared(source, request, signal) {
-      return sharedAgent(source, request, scoped, signal)
+      return execute(request, signal, elsewhere, ceiling)
     },
     /** linxiq started again: the Agents went on meanwhile, and what they asked is taken up. */
     async resume() {
       const busy = await Promise.resolve().then(() => ask(homeNow(), 'hello')).then(there => there.busy, () => undefined)
-      if (busy) { watch(); resumeShares(scoped) }
+      if (busy) watch()
       else if (busy === 0) await note(homeNow())
     },
     /** Whether an Agent is at work (linxiq then does not update where that would end it). */

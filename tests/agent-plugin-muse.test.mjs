@@ -8,8 +8,6 @@ import { AGENTS, inspectAgents, installedAgents } from '../products/linxiq-compu
 import { createAgentRuntime } from '../products/linxiq-computer/agent-runtime/client.js'
 import { createKeeper } from '../products/linxiq-computer/agent-runtime/keeper.js'
 import { createAgentsPage } from '../products/linxiq-computer/agents-window.js'
-import { createAcpRunExecutor } from '../products/linxiq-computer/company-run-acp.js'
-import { diskTool, openTaskDisk, taskDiskRequest } from '../products/linxiq-computer/company/run-disk.js'
 import { pluginStorage, resolveAccountFolder } from '../products/linxiq-computer/plugins/paths.js'
 import { createPluginStore, signPlugin } from '../products/linxiq-computer/plugins/runner.js'
 
@@ -247,7 +245,7 @@ test('handles disabled, uninstalled, tampered signature, old version, unconfigur
   assert.match(loginRes.diagnostics[0].reason, /尚未登录|已过期/)
 })
 
-test('never bypasses user permission limit and surfaces actionable Chinese guidance in Agent 接入 & company-run-acp', async () => {
+test('never bypasses user permission limit and surfaces actionable Chinese guidance in Agent 接入', async () => {
   const seen = []
   const runtime = createAgentRuntime({
     home: () => tmpdir(),
@@ -266,27 +264,13 @@ test('never bypasses user permission limit and surfaces actionable Chinese guida
     },
   })
   // Caller-supplied spoofed pluginScope must be overridden by host pluginContext
-  const listed = await runtime.company({ action: 'agents', pluginScope: '0'.repeat(64) })
+  const listed = await runtime.handle({ action: 'agents', pluginScope: '0'.repeat(64) })
   assert.equal(seen[0].params.pluginScope, 'b'.repeat(64))
   assert.equal(listed.limit, 'read')
-  assert.equal(listed.agents[0].full, false)
 
   await assert.rejects(
-    runtime.company({ action: 'start', agent: 'muse', cwd: tmpdir(), task: 'do work', access: 'full', requestId: 'company-run:' + 'a'.repeat(64) }),
-    err => err.code === 'ACCESS_LIMIT' && /不会绕过你的权限设置/.test(err.message),
-  )
-
-  // company-run-acp refuses full access when limit is read with actionable Chinese message
-  const executor = createAcpRunExecutor({
-    deviceId: 'dev-1',
-    runtime: (req, sig) => runtime.company(req, sig),
-  })
-  await assert.rejects(
-    executor.start(
-      { fence: 'f1', targetDeviceId: 'dev-1', expectedDeviceId: 'dev-1', inode: '0:0', scope: { agent: 'muse', cwd: tmpdir(), access: 'full' } },
-      { task: { id: 'LX-1', title: 't', number: 1 }, prompt: 'p', limits: { ms: 60_000, steps: 10 } },
-    ),
-    /权限上限|不会自动绕过权限设置/,
+    runtime.handle({ action: 'start', agent: 'muse', cwd: tmpdir(), task: 'do work', access: 'full' }),
+    err => err.code === 'ACCESS_LIMIT',
   )
 
   // Agent 接入 page renders plugin-backed Muse row with permission limit explanation
@@ -305,58 +289,4 @@ test('never bypasses user permission limit and surfaces actionable Chinese guida
   assert.equal(museDispatch.full, false)
   assert.match(museDispatch.reason, /权限上限/)
   runtime.close()
-})
-
-test('company/run-disk.js enforces write permissions, 100 MiB cap, and idempotent direct_commit IDs', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'lx-run-disk-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const st = (await import('node:fs/promises')).stat
-  const rp = await (await import('node:fs/promises')).realpath(dir)
-  const info = await st(rp, { bigint: true })
-  const inode = `${info.dev}:${info.ino}`
-
-  const sent = []
-  const writeDisk = openTaskDisk(
-    { scope: { cwd: rp, access: 'full' }, inode },
-    async body => { sent.push(body); return { ok: true, path: '交付/项目A/LX-1/out.bin', state: 'done' } },
-    false,
-  )
-  const claimed = await taskDiskRequest({ credential: writeDisk.start, claim: true })
-  assert.equal(claimed.upload, true)
-
-  const ac = new AbortController()
-  await diskTool(claimed, taskDiskRequest, { action: 'direct_grant', area: '交付' }, ac.signal)
-  assert.equal(sent[0].action, 'disk.direct.grant')
-
-  // > 100 MiB is rejected locally before hitting host
-  await assert.rejects(
-    diskTool(claimed, taskDiskRequest, {
-      action: 'direct_commit', area: '交付', name: 'huge.bin',
-      size: 100 * 1024 * 1024 + 1, sha256: 'a'.repeat(64),
-      stagedKey: '_direct/r1/' + 'b'.repeat(40), receipt: 'gwr.abc.def',
-    }, ac.signal),
-    /100 MiB/,
-  )
-
-  // Identical direct_commit calls derive identical idempotent request IDs
-  const commitArgs = {
-    action: 'direct_commit', area: '交付', name: 'out.bin',
-    size: 1024, sha256: 'a'.repeat(64),
-    stagedKey: '_direct/r1/' + 'b'.repeat(40), receipt: 'gwr.abc.def',
-  }
-  await diskTool(claimed, taskDiskRequest, commitArgs, ac.signal)
-  await diskTool(claimed, taskDiskRequest, commitArgs, ac.signal)
-  assert.equal(sent[1].action, 'disk.direct.commit')
-  assert.equal(sent[1].id, sent[2].id)
-
-  // Read-only run cannot call direct_grant / direct_commit / direct_abort
-  const roDisk = openTaskDisk({ scope: { cwd: rp, access: 'read' }, inode }, async () => ({ ok: true }), false)
-  const roClaim = await taskDiskRequest({ credential: roDisk.start, claim: true })
-  assert.equal(roClaim.upload, false)
-  await assert.rejects(
-    diskTool(roClaim, taskDiskRequest, { action: 'direct_grant', area: '交付' }, ac.signal),
-    /尚未获准/,
-  )
-  writeDisk.close()
-  roDisk.close()
 })

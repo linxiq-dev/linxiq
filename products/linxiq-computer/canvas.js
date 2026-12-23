@@ -11,7 +11,7 @@
  *   say           words to the person, in the discussion (讨论) beside all that (canvas/discussion.js); they answer there, or with 回一句 on anything drawn
  *
  * and with each: up to three buttons or one line of input, whose answer comes back. The windows are linxiq-pages'
- * (company/pages.js).
+ * (pages.js).
  *
  *   { …, id?, wait? }     show it; the same id again: the same thing, new content ({ id, data }: only new data for a drawing)
  *   { id, wait }          the answer, also one given while nobody waited
@@ -28,7 +28,7 @@
  * and shows no other computer, what the person here says is theirs and not its user's, and all of it goes with the assistance
  * (leave); nothing of it is kept or found again.
  *
- * linxiq itself puts cards up with put(): a piece of work waits for the person (company/); they are not kept here.
+ * linxiq itself puts cards up with put(): an urgent prompt waits for the person; they are not kept here.
  */
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
@@ -157,7 +157,7 @@ const below = ({ text, buttons }) => !text && !buttons ? '' : `
 <div style="width:max-content;max-width:100%;margin-top:12px;padding:12px 16px;border-radius:18px;background:var(--card);color:var(--ink);box-shadow:0 6px 24px rgba(27,42,74,.2)">${text ? `<div style="white-space:pre-wrap">${html(text)}</div>` : ''}${buttons ? `<div style="display:flex;gap:8px;${text ? 'margin-top:10px' : ''}">${buttons.map((name, at) => `<button onclick="linxiq.answer({__button:this.textContent})" style="padding:6px 16px;border-radius:11px;font-weight:600;${at ? 'background:var(--soft)' : 'background:var(--button);color:#fff'}">${html(name)}</button>`).join('')}</div>` : ''}</div>`
 
 /**
- * @param {{ pages: ReturnType<typeof import('./company/pages.js').createPages>, folder?: string, before?: string,
+ * @param {{ pages: ReturnType<typeof import('./pages.js').createPages>, folder?: string, before?: string,
  *   locate?: (op: object | undefined, point: object) => Promise<object | undefined>, names?: (window: object, name: string) => Promise<string[]>,
  *   colors?: (window: object, at: number[]) => Promise<{ ground?: string, ink?: string } | undefined>, picture?: (file: string) => object | undefined,
  *   libraries?: (name: string) => string | undefined, assets?: ReturnType<typeof import('./canvas/assets.js').createAssets>,

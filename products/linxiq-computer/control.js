@@ -439,7 +439,7 @@ export class OwnerControl {
     // The service workbench (services.js): services | servicePublish { name, url } | serviceRemove { key }; calling the
     // account's services from here (service-access.js): serviceToken | serviceConnect | serviceDisconnect | serviceConnections; the tray's
     // 服务 page and `linxiq service`.
-    if (['services', 'servicePublish', 'serviceRemove', 'servicePause', 'serviceProtocol', 'serviceToken', 'serviceConnect', 'serviceDisconnect', 'serviceConnections'].includes(method)) {
+    if (['services', 'servicePublish', 'serviceRemove', 'servicePause', 'serviceToken', 'serviceConnect', 'serviceDisconnect', 'serviceConnections'].includes(method)) {
       if (!this.services) throw new Error('Services are not available')
       return this.services[method](params ?? {})
     }
@@ -450,11 +450,6 @@ export class OwnerControl {
     if (['browsers', 'browserInstall', 'browserAdopt', 'browsersWindow', 'agentBrowsers', 'agentBrowserCreate', 'agentBrowserOpen', 'agentBrowserRemove'].includes(method)) {
       if (!this.browsers) throw new Error('Browsers are not available')
       return this.browsers[method](params)
-    }
-    // The account's AI companies (company/backup.js): company { op: status | backup | keepOn | restore | move | cancel | confirm, which?, … }.
-    if (method === 'company') {
-      if (!this.company) throw new Error('Companies are not available')
-      return this.company(params ?? {})
     }
     // The goal loop's calibration records (jev-stats.js): jevStats { days?, enabled? } — `linxiq jev stats`.
     if (method === 'jevStats') {

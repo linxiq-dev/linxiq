@@ -1,9 +1,9 @@
 /**
- * The local gateway of the service workbench (services.js): the only thing this computer's Cloudflare Tunnel reaches
- * (127.0.0.1, its port in the tunnel's ingress). It forwards a request to a published service's target only when the
- * request carries a Linxiq-Assertion the linxiq-edge Worker signed (Ed25519, 30 seconds) for that service, its hostname
- * and a version not older than the service's (a visitor removed or the service paused ends older sessions at once,
- * long connections included). The targets come from this computer (the person set them here), never from a request.
+ * The local gateway of the service workbench (services.js): listens on 127.0.0.1 and is reached by the domestic
+ * workbench publisher channel (`service-workbench-channel.js`) or desktop peer transport (`storage/service-peer.js`).
+ * It forwards a request to a published service's target only when the request carries a valid Ed25519
+ * `Linxiq-Assertion` signed for that service, its host (including `:20444` when present) and a version not older
+ * than the service's. The targets come from this computer (set locally), never from a request.
  *
  *   route(serviceId) → { target: URL, host, version, active, authorization? } | { handle(req, res), host, version, active } | undefined
  */
@@ -78,7 +78,7 @@ function forwardHeaders(req, service, upgrade) {
   if (service.authorization) headers.authorization = service.authorization
   headers['x-forwarded-proto'] = 'https'
   headers['x-forwarded-host'] = service.host
-  const client = req.headers['cf-connecting-ip']
+  const client = req.headers['x-forwarded-for']
   if (typeof client === 'string') headers['x-forwarded-for'] = client
   return headers
 }
@@ -93,10 +93,10 @@ function replyHeaders(headers, service) {
 }
 
 /** onCall(service, claims): each request let in (the account's activity counts them: activity-upload.js). */
-export function createGateway({ edgeKey, companyKey = () => undefined, route, log = () => {}, ports = GATEWAY_PORTS, onCall = () => {} }) {
+export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_PORTS, onCall = () => {} }) {
   /** Open connections per service, with the version that let them in. */
   const open = new Map()
-  let server, port, key, keyRaw, directKey, directRaw
+  let server, port, key, keyRaw
   const currentKey = () => {
     const raw = edgeKey()
     if (raw !== keyRaw) { key = raw ? edgePublicKey(raw) : undefined; keyRaw = raw }
@@ -123,15 +123,7 @@ export function createGateway({ edgeKey, companyKey = () => undefined, route, lo
     }
     const publicKey = currentKey()
     if (!publicKey) return { refused: 'no edge key' }
-    const proof = req.headers['linxiq-assertion']
-    const allowed = checkAssertion(proof, publicKey, route)
-    if (allowed.refused !== 'bad signature') return allowed
-    const raw = companyKey()
-    if (raw !== directRaw) { directKey = raw ? edgePublicKey(raw) : undefined; directRaw = raw }
-    return directKey ? checkAssertion(proof, directKey, id => {
-      const service = route(id)
-      return service?.companyOffice ? service : undefined
-    }) : allowed
+    return checkAssertion(req.headers['linxiq-assertion'], publicKey, route)
   }
 
   function handle(req, res) {

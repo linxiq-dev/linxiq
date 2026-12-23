@@ -26,7 +26,7 @@ export function setupPrompt(command) {
 
 /**
  * @param {{ agents: (args: object) => Promise<object>, jev: (args: object) => Promise<object>, command: () => string,
- *   listPrograms?: () => Promise<object>,  verified company launch capabilities on this computer
+ *   listPrograms?: () => Promise<object>,  verified local Agent launch capabilities on this computer
  *   allowed?: { list(): object[], revoke(agent: string): void },   the Agents that work here without asking (agent-runtime/allowed.js)
  *   log?: (line: string) => void }} options
  */
@@ -127,8 +127,8 @@ export function createAgentsPage({ agents, jev, command, allowed, listPrograms, 
       if (m?.type === 'sharing' && m.policy) {
         return run('正在保存设置…', () => savePolicy(data.sharing, m.policy), () => '这台电脑上的 Agent 设置已生效。')
       }
-      if (m?.type === 'companyRoot' && selectRoot) return run('请选择文件夹…', selectRoot,
-        changed => changed ? '新员工将使用所选目录，原有员工的工作文件保留在原位置。' : '没有选择新的目录。')
+      if (m?.type === 'agentRoot' && selectRoot) return run('请选择文件夹…', selectRoot,
+        changed => changed ? '新会话将使用所选工作目录，原有文件保留在原位置。' : '没有选择新的目录。')
       if (m?.type === 'setup') {
         return run(m.id ? `正在接入 ${nameOf(m.id)}…` : '正在接入这台电脑上的 Agent…', async () => {
           const sharing = data.sharing

@@ -30,9 +30,9 @@ export function ownPage(page) {
       .map(section => ({ ...section, items: Array.isArray(section.items) ? section.items.filter(keep) : [] })) : [] }
 }
 
-/** The Agents, controllers and AI companies events can go to, as options. */
+/** The Agents and controllers events can go to, as options. */
 const receivers = context => [...context.peers.map(peer => ({ value: `peer:${peer.id}`, label: peer.name })),
-  ...context.targets.map(target => ({ value: target.id, label: target.type === 'company' ? `AI 公司「${target.name}」` : `${target.id}（${target.type}）` }))]
+  ...context.targets.map(target => ({ value: target.id, label: `${target.id}（${target.type}）` }))]
 
 const autoRules = (policy, key, accountId, resourceId) => policy.rules.filter(rule =>
   rule.pluginId === key && rule.accountId === accountId && rule.chatId === resourceId && rule.id.startsWith(AUTO))

@@ -3,13 +3,13 @@ import { lstat, mkdir, readdir, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { createControllerTarget } from './controllers.js'
-import { createEventRouter, isCompany, isWake, normalizeRule } from './event-router.js'
+import { createEventRouter, isWake, normalizeRule } from './event-router.js'
 import { createMcpEvents } from './mcp-events.js'
 
 const TYPES = new Set(['codex', 'workspace-agent', 'webhook', 'dsh', 'mcp-events'])
 const HASH_DIRECTORY = /^[a-f0-9]{64}$/
 /** Those that fetch what is for them, and events nobody is to have: nothing is set up for them here. */
-const bare = targetId => targetId.startsWith('peer:') || isCompany(targetId) || isWake(targetId) || targetId === 'drop'
+const bare = targetId => targetId.startsWith('peer:') || isWake(targetId) || targetId === 'drop'
 const TARGET_ID = /^[^\s\p{C}]+$/u
 const BEARER = /^[A-Za-z0-9._~+/-]+=*$/
 
@@ -197,7 +197,7 @@ export async function createDestinations({
     }
     router = createEventRouter({
       maxAttempts: 12, ...routerOptions, directory: base, rules: routerRules, enabled: permitted,
-      isTargetAuthorized: id => id.startsWith('peer:') || isCompany(id) || isWake(id) || controllers.has(id),
+      isTargetAuthorized: id => id.startsWith('peer:') || isWake(id) || controllers.has(id),
       async deliver(id, event, deliveryId, { signal }) {
         signal.throwIfAborted()
         const controller = controllers.get(id)

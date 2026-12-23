@@ -5,7 +5,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { COMPANY_PLUGIN_VERSION } from '../products/linxiq-computer/plugins/company-version.js'
 import { pluginBridge, userPluginSession } from '../products/linxiq-computer/plugins/bridge.js'
 import { createDistribution } from '../products/linxiq-computer/plugins/catalog.js'
 import { memoryOf, tasklistBytes, treeBytes } from '../products/linxiq-computer/plugins/memory.js'
@@ -306,41 +305,4 @@ test('memory is that of a program and what it started', async () => {
   assert.equal(tasklistBytes('"node.exe","1234","Services","0","45.678 K"', 1234), 45_678 * 1024)
   assert.equal(tasklistBytes('INFO: No tasks are running which match the specified criteria.', 1234), undefined)
   assert.ok(await memoryOf(process.pid) > 10 * 1024 * 1024)
-})
-
-test('同一发布者的公司插件只在已启用、空闲和准确配套版本时自动升级，保留回滚选择', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'linxiq-company-update-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  const id = 'company', version = '0.1.12', file = 'company-0.1.12.lxp'
-  const fixture = { id, source: program.replaceAll('office', 'company'), list: tools.map(t => ({ ...t, name: t.name.replace('office', 'company') })) }
-  packPlugin(pack(root, { ...fixture, version }), join(root, file))
-  const catalog = [{ id, title: 'Company', description: 'A company', version, keyId: 'linxiq-test', publicKey: ours.pem, platform, file, sha256: createHash('sha256').update(readFileSync(join(root, file))).digest('hex') }]
-  const f = setup(t, { catalog, folder: root })
-  const attempt = (v = version, idle = true) => f.residents().updateCompany(v, () => idle)
-  const installed = async () => (await f.owner('status')).plugins.find(p => p.id === id)
-  await f.owner('install', { sourceDir: pack(root, { ...fixture, version: '0.1.11' }) })
-  await attempt()
-  assert.equal((await installed()).enabled, false)
-  await f.owner('enable', { id })
-  await until(() => f.residents().running(id))
-  await attempt(version, false)
-  await attempt('0.1.13')
-  assert.equal((await installed()).version, '0.1.11')
-  await attempt()
-  assert.equal((await installed()).version, version)
-  assert.equal(f.residents().running(id), true)
-  await f.owner('rollback', { id })
-  await attempt()
-  assert.equal((await installed()).version, '0.1.11')
-})
-
-test('联合验收核对客户端指定的公司插件版本与待发布包', () => {
-  assert.match(COMPANY_PLUGIN_VERSION, /^\d+\.\d+\.\d+$/)
-  const company = process.env.LINXIQ_COMPANY_CHECKOUT
-  if (company) {
-    for (const file of ['package.json','plugin.json']) {
-      const { version } = JSON.parse(readFileSync(join(company,file),'utf8'))
-      assert.equal(version, COMPANY_PLUGIN_VERSION, '公司插件版本已变，请同步客户端配套版本')
-    }
-  }
 })

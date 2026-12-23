@@ -9,8 +9,7 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Runtime | `main.mjs` → `.artifacts/linxiq/linxiq.mjs` (one file, `node build.mjs`) | every linxiq computer, signed in as a device host and, from that sign-in, as a controller of the account's other computers |
 | Connectors | `connectors.js`, `mcp.js` | inside the runtime: one MCP server per connector, reached over `link.mcp` |
 | Owner control and record | `control.js` | inside the runtime: control pipe for the tray, `audit.jsonl` |
-| Company window, canvas | `company/pages.js`, `canvas.js`, `canvas/`, `pages/` (Rust, tao + wry: `linxiq-pages`, the system's own web control, no port) | `link_canvas`: what Agents draw on the person's screen (cards, strokes, free drawings, lessons); the company's window |
-| AI companies | `company/` (`index.js` puts it together), `lines.js` | those that live on this computer, each in a program of its own (`service.js`, `program.mjs`); the way to all of the account's (`where.js`), changes kept while one is away (`outbox.js`), backup, recovery and moving (`backup.js`), the person's signature (`sign.js`) and keys (`keys.js`), notes where the person is (`reminders.js`), Agents here for hosted ones (`hosted.js`), what happens on this computer and may begin work (`events.js`). For people: [docs/ai-team.md](../../docs/ai-team.md). The contract: docs/ai-team/design.md in linxiq-remote |
+| Web windows, canvas | `pages.js`, `canvas.js`, `canvas/`, `pages/` (Rust, tao + wry: `linxiq-pages`, the system's own web control, no port) | `link_canvas`: what Agents draw on the person's screen (cards, strokes, free drawings, lessons) and desktop web windows |
 | Desktop pet | `pet.js`, `pet/` (Rust: `linxiq-pet`; Windows a native layered window, `pet/src/native.rs` + `behavior.rs`; macOS a WKWebView with the page in `pet/page`) | 小糯米 on this screen, off until switched on in the tray; her character frames download on request (`pet/publish.sh`), not in the installers |
 | Remote desktop | `viewer.js`, `view/` (Rust: `linxiq-view`) | a remote computer's screen in a native window (hardware decoding, keyboard and mouse); the computers are listed in the tray |
 | Tray | `tray/` (Rust, Windows and macOS) | open the device window, reconnect to a recent device, pause incoming access, show activity; what shows on the screen while somebody works here (`hud.rs`, `hud_mac.rs`), the canvas's key and its dot |
@@ -18,7 +17,6 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Installer | `windows/build.ps1` (NSIS, built natively on Windows, no Docker) | Windows, per user, no administrator rights |
 | Agent 接入 | `agent-setup.js`, `agent-registry.js`, `agent-skill/`, `agent-jev.js`, `local-mcp.js`, `agent-cli/` | any MCP or skills Agent: `linxiq agent setup` writes its MCP server (`linxiq mcp --as <agent>`) and the linxiq skill; each Agent its own controller identity |
 | Agent sessions | `mcp-hub.js`, `mcp/` (Rust: `linxiq-mcp`) | what an Agent runs for each of its windows: a program of a few MB that passes lines on to one `linxiq mcp-hub` process for all windows of that Agent; started by the first, ended a few minutes after the last |
-| AI company: members | `company/employees.js` (Agents linxiq starts on a computer), `company/online.js` (those that wait by themselves), at the company's computer; `online.js`, `company-tool.js`, `company/agent.js` beside an Agent | `link_company`, `link_online`, `linxiq online`: a small program for each Agent's sign-in (`linxiq online --desk`) holds one request open to each company while somebody waits or works, about 110 MB, and ends a minute after. The contract is in linxiq-remote, `docs/ai-team/design.md` |
 
 DSH controls linxiq computers through the device-tools plugin (`device_desktop`, `device_exec`, `device_files` forward to `link.mcp`). Intents, `find` and goals are decided in DSH, which observes and acts through the same computer connector.
 
@@ -36,9 +34,7 @@ linxiq control [status | pause | resume | disconnect | switches <json>]
 linxiq view <device> [--view-only]   that computer's screen in a window (linxiq-view)
 linxiq connect / devices / tools / call / screen / mcp          the controller side
 linxiq files send <file> <device> <path there> | get <device> <file there> <path>   copy a file, checked by SHA-256
-linxiq online [--as <agent>]         an Agent waits for work from its AI company; ends when a task arrives
-linxiq company '<json>'              what the tool link_company does, from a terminal
-linxiq service publish <name> --url http://127.0.0.1:<port>
+linxiq service publish <name> --url http://127.0.0.1:<port> [--slug <slug>]
 linxiq service publish <name> --command "<command>" [--cwd <dir>]   an MCP server that speaks only stdio
 linxiq service update <name> --url http://127.0.0.1:<port> [--key <service-key>]
 linxiq service list | pause <name> | resume <name> | remove <name>
@@ -120,20 +116,6 @@ Agent 专用浏览器（`agent-browsers.js`）：灵栖在每台电脑上为 Age
 - **返回内容**：桌面读取结果里与文字重复的界面树（`tree_markdown`）和旧格式窗口列表在这里去掉，设备端保留给 DSH 的决策服务用。
 - **报错**：设备名写错时列出账号里的设备；重名时列出设备 ID。
 
-## 放在这台电脑上的 AI 公司（`company/`）
-
-公司的内容、备份怎么做、怎么恢复和搬家都在共享代码里（linxiq-remote `core/sdk/company`、`core/sdk/company-backup`，约定见那边 docs/ai-team/design.md 第 8 节）。这里给它灵栖的手段：
-
-- `here.js`：这台电脑上的几家。每家一个 `home.js`，在不在这里、开不开、用哪把钥匙都听它的，公司的文件也只有它开；开着时由 `service.js` 的一个程序干活。这里管进出的：请求、信、谁是谁。
-- `backup.js`：备份、恢复、搬家给人用的那一面，页面、命令行、本人的别的电脑用同一套函数；替别的电脑存密文备份（设备方法 `link.company`，只给本人的电脑，Agent 一律拒绝）。
-- `keys.js`：公司钥匙，本机封存一份，保险箱里一份（条目 `company.<编号>`）。Agent 看不到：`link_secrets` 不列也不给。装了保险箱小帮手的 Mac 上，要取出来得本人输账号密码。
-- `sign.js`：本人在这台电脑上的签名钥匙，恢复时登记它。
-- `events.js`：外面的事开活。插件的事件走它自己的队列（`plugins/event-router.js` 的接收方 `company:<公司>`），公司收下了才算送到；服务掉线、恢复由 `services.js` 连着看两次后报，只报给本人自己的公司，够不着就随下一次检查再报；听说过掉线的那几家，才会听到恢复。插件的事件在公司不在时封成信存进 `outbox.js`。
-
-`linxiq company status | backup | restore | move | cancel | confirm` 给排查和测试用。恢复、搬家、删旧的那份、改备份去处，要本人在网页「权限」里同意，因为同一台电脑上的 Agent 也能执行命令。
-
-数据库用 Node 自带的 `node:sqlite`，打包时改成用到才加载，没有公司的电脑不受影响。
-
 ## 同账号互信与人工接管
 
 同一个账号下的设备互相信任：账号里的电脑、人和 Agent 可以直接操作本账号的电脑，没有账号级的 AI 开关（2026-12-03 负责人定，取消了此前的“允许 AI 操作我账号下的设备”）。各设备的系统权限、文件和终端开关，以及登录界面和 UAC 提示上的本机开关继续生效；本机托盘随时可以暂停接入或终止远控。Remote 仍区分 Agent 控制端：Agent 不能登记或批准新设备，任务交互（`link.taskUi`）只给人的查看器。
@@ -155,7 +137,7 @@ Agent 使用 `link_computer {device, action:"handoff", args:{reason}}` 发出一
 | `live` | 卡片里每秒两张另一台电脑的小图（`link.canvas {op:"frame"}`），点开是查看窗口。能不能看由那台电脑按这个 Agent 的权限决定，也记进那台的操作记录 |
 | `say` | `discussion`：讨论，屏幕右边的一小条，有话说时展开；内容在 `canvas/discussion.js` |
 
-- **谁管什么**：`canvas.js` 管归谁、排队、存盘、等回答；`company/pages.js` 启动窗口程序并传话；`pages/` 只管窗口。两边走标准输入输出，一行一个 JSON，写在 `pages/src/main.rs` 开头。
+- **谁管什么**：`canvas.js` 管归谁、排队、存盘、等回答；`pages.js` 启动窗口程序并传话；`pages/` 只管窗口。两边走标准输入输出，一行一个 JSON，写在 `pages/src/main.rs` 开头。
 - **沙箱**（`pages/src/free.html`、`inside.html`）：`<iframe sandbox="allow-scripts">`，碰不到文件、别的窗口和存储。网络靠三道：内容规矩（CSP）；Mac 的内容拦截规则加关掉视频通话接口，Windows 的启动参数（`win.rs` `walls`）；图片和视频由灵栖先取好（`canvas/assets.js`，只取公网 https；本机文件和 `link_files` 一样读：要开着“允许远程读写文件”，Agent 有文件权限，用本人的身份）。CSP 拦不住视频通话接口和预连接，所以后两道不能少。
 - **卡片里的 HTML**：`canvas/markdown.js` 只产出几种固定的标签，页面放进去时再按名单一个个挑（`pages/src/clean.js`）。卡片和灵栖自己的按钮在同一个页面里，所以这道名单是 Agent 的字进去的唯一入口。
 - **冒充不了**：窗口的每条消息带一把随机钥匙，里层读不到；`linxiq.answer` 只在本人刚在画里能点的地方按过、或在里面敲过键时才算，按一次只算一个回答（`app.rs` 的 `hover`、`meant`）；鼠标经过不算，Agent 动鼠标键盘时的也不算。
@@ -235,7 +217,6 @@ DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪
 - `settings.json`: server, name, switches (`connectors.computer.exec` / `files`, off by default), `paused`
 - `remote/`: device identity and Server credentials (never copy them elsewhere)
 - `device-drivers/`: the pinned Cua desktop driver (`current.json`) and dsh-screen (`screen/`), both installed by the installer
-- `companies/<account>/`: the AI companies on this computer, encrypted, and how each stands (`place.json`); `company-copies/<account>/`: sealed copies kept for the person's other computers
 - `audit.jsonl`: one line per tool call (when, who, tool, action, outcome, duration; never arguments or results)
 - `agent-work.jsonl`: what the Agents linxiq runs here did for a task (`ref`: the task, then each turn, command, files and answer). It stays on this computer. Both files keep the 5 MB before in `*.1.jsonl`
 - `logs/runtime.log` is written by the Windows supervisor. Linux services use the systemd journal.

@@ -196,28 +196,6 @@ test('a newer version of the same publisher keeps what the person decided and as
   assert.deepEqual([fresh.rules, fresh.writers], [[], []])
 })
 
-test('a plugin\'s event for an AI company: brought there with what it is, again until it is taken, and shown among what can begin work', async t => {
-  const f = setup(), company = '0a1b2c3d-0000-4000-8000-000000000001', taken = []
-  let away = true
-  const create = given => createPluginHost({ ...given, makeDestinations: plan => createDestinations({ ...plan, routerOptions: { peerLeaseMs: 50 } }) })
-  const bridge = pluginBridge({ session: userPluginSession({ home: f.root, create }), identity: () => ['test', 'owner', 'host'], allowed: () => true, freshAllows: async () => true, isEnabled: () => true,
-    companies: { list: async () => [{ id: company, name: '示例公司' }], async take(given) { taken.push(given); if (away) { away = false; throw new Error('not now') } } } })
-  t.after(() => bridge.close())
-  const local = (action, params) => bridge.owner({ action, params })
-  await local('configure', { file: f.file }); await local('install', { sourceDir: f.sourceDir }); await local('enable', { id: 'demo' })
-  assert.deepEqual(await bridge.companyOffers(company), { events: [], others: ['demo'] })
-  await local('route', { ...rule, targetId: `company:${company}` })
-  for (let i = 0; i < 500 && taken.length < 2; i++) await delay(20)
-  assert.equal(taken.length, 2, 'asked again after it could not be brought'); assert.equal(taken[0].deliveryId, taken[1].deliveryId)
-  assert.deepEqual([taken[1].company, taken[1].title, taken[1].event.name, taken[1].event.text], [company, 'demo', 'message.received', 'from fixture'])
-  const { events: [offer], others } = await bridge.companyOffers(company)
-  assert.deepEqual([offer.plugin, offer.name, offer.of, offer.text, others], ['demo', 'message.received', taken[1].of, true, []])
-  // A conversation in whichever account: no event carries the mark of that, so none is asked for.
-  await local('route', { ...rule, id: 'any', accountId: '*', targetId: `company:${company}` }); assert.deepEqual((await bridge.companyOffers(company)).events.map(one => one.of), [offer.of, undefined])
-  for (let i = 0; i < 100 && (await local('status')).diagnostics.events.delivered !== 1; i++) await delay(20)
-  const { pending, delivered } = (await local('status')).diagnostics.events; assert.deepEqual([pending, delivered], [0, 1])
-})
-
 test('what a plugin writes to stderr and how it ended is in its log on this computer', async t => {
   const f = setup(), host = createPluginHost({ directory: join(f.root, 'private') })
   t.after(() => host.close())

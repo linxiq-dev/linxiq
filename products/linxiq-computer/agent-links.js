@@ -16,8 +16,8 @@ import { askPlugin, callDevice, reach } from './link-lost.js'
 import { keepSubscriptions, TOOLS_CHANGED } from './resource-watch.js'
 
 const NAME = /^[A-Za-z0-9_.-]{1,64}$/
-/** The device RPCs an Agent's process may send through (link.conventions: read and propose in the account notebook; link.flows: the same for the 做法库; link.ssh: a computer's SSH public key; link.agents: the Agents linxiq runs there; link.company: an AI company on that computer; link.alive: whether it still answers; link.canvas: whether the person is there, what they said to it there; link.assist: asking the person at a computer it helps for more). */
-const RPCS = new Set(['link.conventions', 'link.flows', 'link.secrets', 'link.proxies', 'link.ssh', 'link.events', 'link.agents', 'link.company', 'link.alive', 'link.canvas', 'link.assist'])
+/** The device RPCs an Agent's process may send through (link.conventions: read and propose in the account notebook; link.flows: the same for the 做法库; link.ssh: a computer's SSH public key; link.agents: the Agents linxiq runs there; link.alive: whether it still answers; link.canvas: whether the person is there, what they said to it there; link.assist: asking the person at a computer it helps for more). */
+const RPCS = new Set(['link.conventions', 'link.flows', 'link.secrets', 'link.proxies', 'link.ssh', 'link.events', 'link.agents', 'link.alive', 'link.canvas', 'link.assist'])
 
 /** linxiq here does not pass this on: it is older than the Agent's process that asks. */
 const notPassedOn = message => Object.assign(new Error(message), { code: 'NOT_PASSED_ON' })
@@ -36,7 +36,7 @@ export const SIGNED_OUT = 'linxiq/signed-out'
  * it neither opens a link nor keeps one open.
  * @param {{ baseHome: string, readSettings(file: string): any, createLink(options: { home: string, server: string, name: string, agent: string }): Promise<any>, serverRequest(link: any, method: string, path: string, body?: any): Promise<any>, idleMs?: number, retryMs?: number[] }} options
  */
-export function createAgentLinks({ baseHome, readSettings, createLink, serverRequest, serviceCall = async () => { throw Object.assign(new Error('共享连接不支持公司服务调用'), { code: 'NOT_PASSED_ON' }) }, idleMs = 10 * 60_000, retryMs }) {
+export function createAgentLinks({ baseHome, readSettings, createLink, serverRequest, serviceCall = async () => { throw Object.assign(new Error('共享连接不支持服务直调'), { code: 'NOT_PASSED_ON' }) }, idleMs = 10 * 60_000, retryMs }) {
   const links = new Map() // agent → { link: Promise<LinkController>, used, calls }
   const watched = new Map() // agent → its subscriptions (resource-watch.js), also while its link is replaced
   const sessions = new Map() // sessionId → { agent, emit, stream }

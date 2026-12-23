@@ -67,7 +67,7 @@ const result = await build({
   banner: { js: "// linxiq runtime (linxiq). Built file; source: products/linxiq-computer/main.mjs.\nimport{createRequire as __createRequire}from'node:module';const require=__createRequire(import.meta.url);const __dirname=import.meta.dirname,__filename=import.meta.filename;" },
   plugins: [playwrightMetadata, { name: 'linxiq-sources', setup(builder) {
     builder.onResolve({ filter: /^linxiq-remote$/ }, () => ({ path: 'linxiq-remote', namespace: 'linxiq' }))
-    // Only a computer with an AI company opens a database: every other command, and an older Node, does without.
+    // Lazy-load node:sqlite on demand so commands that do not open a database do without it.
     builder.onResolve({ filter: /^node:sqlite$/ }, () => ({ path: 'sqlite', namespace: 'linxiq-lazy' }))
     builder.onLoad({ filter: /.*/, namespace: 'linxiq-lazy' }, () => ({ loader: 'js',
       contents: `export const DatabaseSync = new Proxy(class {}, { construct: (_, args) => new (process.getBuiltinModule('node:sqlite').DatabaseSync)(...args) })` }))

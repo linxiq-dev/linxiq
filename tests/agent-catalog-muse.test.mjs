@@ -6,7 +6,7 @@ import test from 'node:test'
 import { AGENTS, installedAgents } from '../products/linxiq-computer/agent-runtime/catalog.js'
 import { createAgentRuntime } from '../products/linxiq-computer/agent-runtime/client.js'
 
-test('catalog registers Muse ACP with full company mode and discovers muse-acp on PATH', t => {
+test('catalog registers Muse ACP with full mode and discovers muse-acp on PATH', t => {
   const muse = AGENTS.find(entry => entry.id === 'muse')
   assert.ok(muse, 'AGENTS should include muse')
   assert.equal(muse.name, 'Muse')
@@ -25,7 +25,7 @@ test('catalog registers Muse ACP with full company mode and discovers muse-acp o
   assert.equal(found[0].command, exe)
 })
 
-test('agent runtime client advertises full company access for Muse', async () => {
+test('agent runtime client advertises full access for Muse', async () => {
   const seen = []
   const runtime = createAgentRuntime({
     home: () => tmpdir(),
@@ -38,20 +38,18 @@ test('agent runtime client advertises full company access for Muse', async () =>
       return { session: { id: 's1', state: 'running', asks: [] } }
     },
   })
-  const listed = await runtime.company({ action: 'agents' })
+  const listed = await runtime.handle({ action: 'agents' })
   assert.equal(listed.limit, 'full')
-  assert.deepEqual(listed.agents, [{ id: 'muse', name: 'Muse', full: true }])
+  assert.deepEqual(listed.agents, [{ id: 'muse', name: 'Muse' }])
 
-  await runtime.company({
+  await runtime.handle({
     action: 'start',
     agent: 'muse',
     cwd: tmpdir(),
     task: 'deliver report',
     access: 'full',
-    requestId: 'company-run:' + 'a'.repeat(64),
   })
   runtime.close()
   const startCall = seen.find(item => item.action === 'start')
-  assert.equal(startCall.params.companyGrant, true)
   assert.equal(startCall.params.access, 'full')
 })

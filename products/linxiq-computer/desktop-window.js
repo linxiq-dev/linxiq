@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { desktopSpawn } from '../../core/sdk/desktop/spawn.js'
-import { createWebOrigin } from './company/web-origin.js'
+import { createWebOrigin } from './web-origin.js'
 import { eachLine } from './lines.js'
 import { viewBinary, viewEnvironment } from './viewer.js'
 

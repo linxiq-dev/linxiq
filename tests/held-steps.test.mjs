@@ -81,8 +81,8 @@ test('本人确认：推到账号上，在网页的「权限」里同意或拒�
     kinds.push(kind)
     return kind === 'agent.new' ? Response.json({ id: '00000000-0000-4000-8000-000000000002', expiresAt: Date.now() + 1000 }) : Response.json({ error: { code: 'INVALID_MESSAGE' } }, { status: 400 })
   } })
-  assert.equal((await older({ kind: 'company.takeOver', before: 'agent.new', title: 'x' })).allowed, true)
-  assert.deepEqual(kinds, ['company.takeOver', 'agent.new'])
+  assert.equal((await older({ kind: 'plugin.write', before: 'agent.new', title: 'x' })).allowed, true)
+  assert.deepEqual(kinds, ['plugin.write', 'agent.new'])
   // One asked before a restart is waited for again, not asked twice; gone from the Server, the caller is told (GONE).
   const seen = []
   const again = createConfirm({ server: () => 'https://remote.example', token: async () => 'host', here: step => seen.push(step), waitMs: 300,
