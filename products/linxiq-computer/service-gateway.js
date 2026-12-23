@@ -13,6 +13,7 @@ import { createServer, request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { connect as netConnect } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
+import { directRequest, directResponse, isLoopback } from './service-direct-resource.js'
 
 export const GATEWAY_PORTS = [47831, 47832, 47833]
 const HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade'])
@@ -204,7 +205,40 @@ export function createGateway({ edgeKey, companyKey = () => undefined, route, lo
   const internal = createServer(handle)
   internal.on('upgrade',upgrade)
   internal.on('clientError',(_error,socket)=>socket.destroy())
+  const directRoute = ({ service: id, host, version, user }) => {
+    const service = route(id)
+    return service?.active && service.directPaths?.length && service.host === host && service.version === version &&
+      (!service.userIds || service.userIds.includes(user)) && isLoopback(service.target?.hostname) ? service : undefined
+  }
   return {
+    directRoute,
+    directRead(binding, spec, signal) {
+      const service = directRoute(binding)
+      if (!service || !directRequest(service.directPaths, spec)) return Promise.reject(Object.assign(new Error('Direct request declined'), { code: 'POLICY' }))
+      const { target } = service
+      const send = target.protocol === 'https:' ? httpsRequest : httpRequest
+      const claims = { v: binding.version, u: binding.user, k: 'browser', s: service.id, h: service.host }
+      return new Promise((resolve, reject) => {
+        const hostname = target.hostname.replace(/^\[|\]$/g, '')
+        const upstream = send({ hostname: hostname === 'localhost' ? '127.0.0.1' : hostname, port: target.port,
+          method: spec.method, path: spec.path, signal,
+          headers: forwardHeaders({ headers: { ...spec.headers, 'accept-encoding': 'identity' } }, service, false),
+          ...(target.protocol === 'https:' && { rejectUnauthorized: false }) }, response => {
+          const head = directResponse(response, spec)
+          if (!head) {
+            upstream.destroy()
+            reject(Object.assign(new Error('Direct response declined'), { code: 'POLICY' }))
+            return
+          }
+          try { onCall(service, claims) } catch { /* activity recording is optional */ }
+          resolve({ ...head, body: response })
+        })
+        const untrack = track(service.id, claims, () => upstream.destroy(new Error('Direct access was revoked')))
+        upstream.on('error', reject)
+        upstream.on('close', untrack)
+        upstream.end()
+      })
+    },
     peer({id,host,version,user},device) {
       const service=route(id)
       if (!service?.active || service.host!==host || service.version!==version ||

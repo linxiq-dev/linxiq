@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
-  werift@0.26.0: 740cb6fc6600a72179f0de9f45e4dc46be20bb86ebb7961a17afff3a2db300fb
+  werift@0.26.0: 97710d5d464518d9b7b222411e5d6a3533b713db132233e7bdf9a7cd893cfbe8
 
 importers:
 
@@ -29,7 +29,7 @@ importers:
         version: 5.9.3
       werift:
         specifier: 0.26.0
-        version: 0.26.0(patch_hash=740cb6fc6600a72179f0de9f45e4dc46be20bb86ebb7961a17afff3a2db300fb)
+        version: 0.26.0(patch_hash=97710d5d464518d9b7b222411e5d6a3533b713db132233e7bdf9a7cd893cfbe8)
 
   core/runtime:
     dependencies:
@@ -53,7 +53,7 @@ importers:
         version: 1.5.4
       werift:
         specifier: 0.26.0
-        version: 0.26.0(patch_hash=740cb6fc6600a72179f0de9f45e4dc46be20bb86ebb7961a17afff3a2db300fb)
+        version: 0.26.0(patch_hash=97710d5d464518d9b7b222411e5d6a3533b713db132233e7bdf9a7cd893cfbe8)
       ws:
         specifier: 8.21.3
         version: 8.21.3
@@ -2233,7 +2233,7 @@ snapshots:
   webidl-conversions@7.0.0:
     optional: true
 
-  werift@0.26.0(patch_hash=740cb6fc6600a72179f0de9f45e4dc46be20bb86ebb7961a17afff3a2db300fb):
+  werift@0.26.0(patch_hash=97710d5d464518d9b7b222411e5d6a3533b713db132233e7bdf9a7cd893cfbe8):
     dependencies:
       buffer: 6.0.3
       mediabunny: 1.66.5

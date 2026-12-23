@@ -1,5 +1,5 @@
 diff --git a/lib/ice/src/ice.js b/lib/ice/src/ice.js
-index 814782e3f4a6cc1e733549b5d5c36d4e58ec7198..138f9478c69547984293934fadfa7f2072c4da25 100644
+index 814782e3f4a6cc1e733549b5d5c36d4e58ec7198..4a6dc199863d446c2658b47a252d97b7defa1544 100644
 --- a/lib/ice/src/ice.js
 +++ b/lib/ice/src/ice.js
 @@ -371,6 +371,13 @@ class Connection {
@@ -33,7 +33,32 @@ index 814782e3f4a6cc1e733549b5d5c36d4e58ec7198..138f9478c69547984293934fadfa7f20
          if (!gatherRelayOnly) {
              candidatePromises.push(...localStunPromises.map((localPromise) => localPromise.then((protocol) => protocol?.localCandidate)));
          }
-@@ -1717,9 +1727,24 @@ class Connection {
+@@ -1549,12 +1559,13 @@ class Connection {
+             });
+             candidatePromises.push(...tcpCandidatePromises);
+         }
+-        if (!gatherIceLite && !gatherRelayOnly && stunServer) {
++        // Opt-in for the passive browser resource peer. DNS uses each socket family.
++        if ((!gatherIceLite || this.options.stunWithIceLite) && !gatherRelayOnly && stunServer) {
+             // Sockets kept across an ICE restart query STUN again. The mapping they
+             // already advertised is in the new generation from the start; a
+             // different fresh mapping (the NAT rebound) is added to it.
+             const reusedReflexivePromises = reusedStunProtocols
+-                .filter((protocol) => (0, net_1.isIPv4)(protocol.localCandidate.host))
++                .filter((protocol) => this.options.stunWithIceLite || (0, net_1.isIPv4)(protocol.localCandidate.host))
+                 .map(async (protocol) => {
+                 let timer;
+                 const fresh = await Promise.race([
+@@ -1582,7 +1593,7 @@ class Connection {
+                 const stunCandidatePromise = new Promise(async (r, f) => {
+                     const timer = setTimeout(f, timeout * 1000);
+                     if (protocol.localCandidate?.host &&
+-                        (0, net_1.isIPv4)(protocol.localCandidate?.host)) {
++                        (this.options.stunWithIceLite || (0, net_1.isIPv4)(protocol.localCandidate.host))) {
+                         const candidate = await (0, iceBase_1.serverReflexiveCandidate)(protocol, stunServer).catch((error) => {
+                             log("error", error);
+                         });
+@@ -1717,9 +1728,24 @@ class Connection {
          for (;;) {
              if (this.state === "closed")
                  break;
@@ -59,7 +84,7 @@ index 814782e3f4a6cc1e733549b5d5c36d4e58ec7198..138f9478c69547984293934fadfa7f20
          }
          // # wait for completion
          let res = iceBase_1.ICE_FAILED;
-@@ -2048,6 +2073,7 @@ class Connection {
+@@ -2048,6 +2074,7 @@ class Connection {
                      log("ICE completed");
                      this.checkListState.put(new Promise((r) => r(iceBase_1.ICE_COMPLETED)));
                      this.checkListDone = true;
@@ -67,7 +92,7 @@ index 814782e3f4a6cc1e733549b5d5c36d4e58ec7198..138f9478c69547984293934fadfa7f20
                  }
                  return;
              }
-@@ -2192,6 +2218,8 @@ class Connection {
+@@ -2192,6 +2219,8 @@ class Connection {
      addPair(pair) {
          this.checkList.push(pair);
          this.sortCheckList();
@@ -76,8 +101,20 @@ index 814782e3f4a6cc1e733549b5d5c36d4e58ec7198..138f9478c69547984293934fadfa7f20
      }
      // 7.2.  STUN Server Procedures
      // 7.2.1.3、7.2.1.4、および7.2.1.5
+diff --git a/lib/ice/src/iceBase.d.ts b/lib/ice/src/iceBase.d.ts
+index 242e884563dee0a504eb6dfd0cc68b517ae4df1f..5157ec024fdce13aecf06a5ee8be03809e7e5384 100644
+--- a/lib/ice/src/iceBase.d.ts
++++ b/lib/ice/src/iceBase.d.ts
+@@ -184,6 +184,7 @@ export interface IceOptions {
+      * networks can lower it.
+      */
+     stunGatherTimeout?: number;
++    stunWithIceLite?: boolean;
+     /**
+      * Seconds to wait for a TURN TCP/TLS connection to be established.
+      * Defaults to 8.
 diff --git a/lib/index.mjs b/lib/index.mjs
-index 22fe4751597f6f99016108a540cf0c86e4b806ea..8ddf121cb25e38c71e7536f717c2ae7e84bd9cf7 100644
+index 22fe4751597f6f99016108a540cf0c86e4b806ea..2211d87b5f2e7558b76624426e9e9d8a992b910c 100644
 --- a/lib/index.mjs
 +++ b/lib/index.mjs
 @@ -12875,6 +12875,8 @@ var Connection = class {
@@ -106,7 +143,28 @@ index 22fe4751597f6f99016108a540cf0c86e4b806ea..8ddf121cb25e38c71e7536f717c2ae7e
      if (!gatherRelayOnly) {
        candidatePromises.push(
          ...localStunPromises.map(
-@@ -13855,8 +13860,21 @@ var Connection = class {
+@@ -13687,8 +13692,9 @@ var Connection = class {
+       });
+       candidatePromises.push(...tcpCandidatePromises);
+     }
+-    if (!gatherIceLite && !gatherRelayOnly && stunServer) {
+-      const reusedReflexivePromises = reusedStunProtocols.filter((protocol) => isIPv44(protocol.localCandidate.host)).map(async (protocol) => {
++    // Opt-in for the passive browser resource peer. DNS uses each socket family.
++    if ((!gatherIceLite || this.options.stunWithIceLite) && !gatherRelayOnly && stunServer) {
++      const reusedReflexivePromises = reusedStunProtocols.filter((protocol) => this.options.stunWithIceLite || isIPv44(protocol.localCandidate.host)).map(async (protocol) => {
+         let timer2;
+         const fresh = await Promise.race([
+           serverReflexiveCandidate(protocol, stunServer).catch(
+@@ -13715,7 +13721,7 @@ var Connection = class {
+           const stunCandidatePromise = new Promise(
+             async (r, f) => {
+               const timer2 = setTimeout(f, timeout * 1e3);
+-              if (protocol.localCandidate?.host && isIPv44(protocol.localCandidate?.host)) {
++              if (protocol.localCandidate?.host && (this.options.stunWithIceLite || isIPv44(protocol.localCandidate.host))) {
+                 const candidate = await serverReflexiveCandidate(
+                   protocol,
+                   stunServer
+@@ -13855,8 +13861,21 @@ var Connection = class {
      }
      for (; ; ) {
        if (this.state === "closed") break;
@@ -129,7 +187,7 @@ index 22fe4751597f6f99016108a540cf0c86e4b806ea..8ddf121cb25e38c71e7536f717c2ae7e
      }
      let res = ICE_FAILED;
      while (this.checkList.length > 0 && res === ICE_FAILED) {
-@@ -14290,6 +14308,7 @@ var Connection = class {
+@@ -14290,6 +14309,7 @@ var Connection = class {
            log24("ICE completed");
            this.checkListState.put(new Promise((r) => r(ICE_COMPLETED)));
            this.checkListDone = true;
@@ -137,7 +195,7 @@ index 22fe4751597f6f99016108a540cf0c86e4b806ea..8ddf121cb25e38c71e7536f717c2ae7e
          }
          return;
        }
-@@ -14559,6 +14578,7 @@ var Connection = class {
+@@ -14559,6 +14579,7 @@ var Connection = class {
    addPair(pair) {
      this.checkList.push(pair);
      this.sortCheckList();
@@ -145,7 +203,7 @@ index 22fe4751597f6f99016108a540cf0c86e4b806ea..8ddf121cb25e38c71e7536f717c2ae7e
    }
    // 7.2.  STUN Server Procedures
    // 7.2.1.3、7.2.1.4、および7.2.1.5
-@@ -15324,8 +15344,8 @@ var SCTP_MAX_ASSOCIATION_RETRANS = 10;
+@@ -15324,8 +15345,8 @@ var SCTP_MAX_ASSOCIATION_RETRANS = 10;
  var SCTP_MAX_INIT_RETRANS = 8;
  var SCTP_RTO_ALPHA = 1 / 8;
  var SCTP_RTO_BETA = 1 / 4;
@@ -156,7 +214,7 @@ index 22fe4751597f6f99016108a540cf0c86e4b806ea..8ddf121cb25e38c71e7536f717c2ae7e
  var SCTP_RTO_MAX = 60;
  var SCTP_TSN_MODULO = 2 ** 32;
  var SCTP_SACK_DELAY_MS = 200;
-@@ -17849,7 +17869,7 @@ var RTCDtlsTransport = class _RTCDtlsTransport {
+@@ -17849,7 +17870,7 @@ var RTCDtlsTransport = class _RTCDtlsTransport {
          f(error);
        });
        if (this.dtls instanceof DtlsClient) {
@@ -165,7 +223,7 @@ index 22fe4751597f6f99016108a540cf0c86e4b806ea..8ddf121cb25e38c71e7536f717c2ae7e
          this.dtls.connect().catch((error) => {
            this.setState("failed");
            log27("dtls connect failed", error);
-@@ -18196,6 +18216,13 @@ var IceTransport = class {
+@@ -18196,6 +18217,13 @@ var IceTransport = class {
          }
        }
      });
@@ -179,7 +237,15 @@ index 22fe4751597f6f99016108a540cf0c86e4b806ea..8ddf121cb25e38c71e7536f717c2ae7e
    }
    ice;
    closed = false;
-@@ -28031,9 +28058,17 @@ var RTCPeerConnection = class extends EventTarget {
+@@ -26664,6 +26692,7 @@ var SecureTransportManager = class {
+       useTcp: this.config.iceUseTcp,
+       tcpPassive: this.config.iceTcpPassive,
+       stunGatherTimeout: this.config.iceStunGatherTimeout,
++      stunWithIceLite: this.config.iceStunWithIceLite,
+       turnConnectTimeout: this.config.iceTurnConnectTimeout,
+       turnTlsOptions: this.config.turnTlsOptions,
+       turnUdpFamily: this.config.turnUdpFamily,
+@@ -28031,9 +28060,17 @@ var RTCPeerConnection = class extends EventTarget {
          this.completeEndedCurrentGenerations();
        }
        this.markDescriptionApplied();
@@ -243,6 +309,26 @@ index 37fb9f9838efa25fa844f1ae3bffe951be5a59dd..a6bb3e8dbfcc4f33cf46b52489497bbe
  const SCTP_RTO_MAX = 60;
  const SCTP_TSN_MODULO = 2 ** 32;
  // RFC 9260 delayed ACK guidance: send SACK within 200ms at the latest.
+diff --git a/lib/webrtc/src/api/peerConfig.d.ts b/lib/webrtc/src/api/peerConfig.d.ts
+index bf5a848d788aff62a64971929c26a29621da691c..f7ce3ef51ed61059771ff9c95a5c2e7a9ff896b1 100644
+--- a/lib/webrtc/src/api/peerConfig.d.ts
++++ b/lib/webrtc/src/api/peerConfig.d.ts
+@@ -62,6 +62,7 @@ export interface PeerConfig {
+      * Defaults to 5 when undefined.
+      */
+     iceStunGatherTimeout: number | undefined;
++    iceStunWithIceLite?: boolean;
+     /**
+      * Seconds to wait for a TURN TCP/TLS connection to be established.
+      * Defaults to 8 when undefined.
+@@ -206,6 +207,7 @@ export declare function clonePeerConfiguration(config: PeerConfig): {
+      * Defaults to 5 when undefined.
+      */
+     iceStunGatherTimeout: number | undefined;
++    iceStunWithIceLite?: boolean;
+     /**
+      * Seconds to wait for a TURN TCP/TLS connection to be established.
+      * Defaults to 8 when undefined.
 diff --git a/lib/webrtc/src/peerConnection.js b/lib/webrtc/src/peerConnection.js
 index 6dc9cfa3e5c671d2a9a9604d6ac742539cdb4006..8a0ce19773597570b2bd003f30a305215602c1f4 100644
 --- a/lib/webrtc/src/peerConnection.js
@@ -268,6 +354,18 @@ index 6dc9cfa3e5c671d2a9a9604d6ac742539cdb4006..8a0ce19773597570b2bd003f30a30521
              this.assertOpenAfterYield();
              // connect transports
              if (description.type === "answer" || description.type === "pranswer") {
+diff --git a/lib/webrtc/src/secureTransportManager.js b/lib/webrtc/src/secureTransportManager.js
+index 42549127c1d5f31c14e2c72f99cbf58ac1f9b379..865f94829b66a0299f5497e153d45dd1a933c862 100644
+--- a/lib/webrtc/src/secureTransportManager.js
++++ b/lib/webrtc/src/secureTransportManager.js
+@@ -187,6 +187,7 @@ class SecureTransportManager {
+             useTcp: this.config.iceUseTcp,
+             tcpPassive: this.config.iceTcpPassive,
+             stunGatherTimeout: this.config.iceStunGatherTimeout,
++            stunWithIceLite: this.config.iceStunWithIceLite,
+             turnConnectTimeout: this.config.iceTurnConnectTimeout,
+             turnTlsOptions: this.config.turnTlsOptions,
+             turnUdpFamily: this.config.turnUdpFamily,
 diff --git a/lib/webrtc/src/transport/dtls.js b/lib/webrtc/src/transport/dtls.js
 index 25f3da5cc35a5988855d316996fea34279b0c666..cc0ba083ccecc75e2e28c3f926d3e2698903d8e1 100644
 --- a/lib/webrtc/src/transport/dtls.js

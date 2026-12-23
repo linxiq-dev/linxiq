@@ -5099,9 +5099,11 @@ else if (command === 'service' || command === 'services') {
   // The app's own Authorization, which the gateway adds (a cloud connector's carries linxiq's token): --authorization -
   // reads it from stdin (not in the shell's history); --no-authorization takes it away.
   let authorization = process.argv.includes('--no-authorization') ? '' : option('--authorization')
+  const directPaths = process.argv.includes('--no-browser-direct') ? [] : option('--direct-paths')?.split(',')
   if (authorization === '-') authorization = (await new Promise(resolve => { let text = ''; process.stdin.on('data', chunk => { text += chunk }); process.stdin.on('end', () => resolve(text)) })).trim()
   const request = what === 'list' ? ['services', {}, 10_000]
     : ['publish', 'update'].includes(what) && first && (url || run) ? ['servicePublish', { name: first, ...(run ? { command: run, ...(cwd ? { cwd: resolve(cwd) } : {}) } : { url }), key: option('--key'),
+      ...(directPaths !== undefined && { directPaths }),
       ...(authorization !== undefined ? { authorization } : {}) }, 10 * 60_000]
     : what === 'remove' && first ? ['serviceRemove', { key: first }, 60_000]
     : ['pause', 'resume'].includes(what) && first ? ['servicePause', { key: first, paused: what === 'pause' }, 60_000]
@@ -5110,6 +5112,7 @@ else if (command === 'service' || command === 'services') {
     : what === 'disconnect' && first ? ['serviceDisconnect', { target: first }, 30_000]
     : what === 'connections' ? ['serviceConnections', {}, 10_000] : null
   if (!request) fail('用法：linxiq service [list | publish|update <名称> --url http://127.0.0.1:<端口> | publish|update <名称> --command "<命令>" [--cwd <目录>]\n'
+    + '  网页服务可选 --direct-paths /media/,/poster.jpg，或 --no-browser-direct\n'
     + '  | pause|resume|remove <名称> | protocol <http2|quic|auto>'
     + '  | connect <服务名或 https 地址> [--port N] | disconnect <服务> | connections | mcp <服务> [--path /mcp]]')
   try {

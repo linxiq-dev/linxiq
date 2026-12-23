@@ -27,6 +27,8 @@ import { cloudflaredBinary, createTunnel, DEFAULT_TUNNEL_PROTOCOL, TUNNEL_PROTOC
 import { createChannel } from './service-channel.js'
 import { startCompanyWebChannel } from './company-web-channel.js'
 import { createStdioService, stdioCommand } from './service-stdio.js'
+import { startBrowserDirectHost } from './service-browser-direct.js'
+import { isLoopback, normalizeDirectPaths } from './service-direct-resource.js'
 
 const BEAT_MS = 30_000
 const POLL_MS = 25_000
@@ -105,6 +107,7 @@ export function createServices({ home, direct, server, account, token, log = () 
   notReady = () => '这台电脑还没有登录灵栖账号' }) {
   let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting, publishing = false
   let membershipUntil = 0, membershipTimer, directCompanyKey, stopCompanyWeb
+  let browserDirect
   /** The account's service hostnames (agentOpenLink): { at, hosts }. */
   let accountHosts
   const health = new Map()
@@ -141,6 +144,8 @@ export function createServices({ home, direct, server, account, token, log = () 
             return resident.request(entry.pluginId, entry.scope, params, signal, current, proof)
           } }) } : item.command ? { handle: bridgeFor(item).handle } : { target: new URL(item.target) }
         return { id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), ...destination, host: found.host, version: found.version, companyOffice: entry?.pluginId === 'company' && entry.slot === 'office',
+          ...(Array.isArray(item.directPaths) && Array.isArray(found.directPaths) &&
+            { directPaths: item.directPaths.filter(path => found.directPaths.includes(path)) }),
           userIds: found.userIds && (Date.now() < membershipUntil ? found.userIds : []),
           active: !found.paused && !found.disabled && (found.target === undefined || found.target === item.target) }
       }
@@ -159,6 +164,7 @@ export function createServices({ home, direct, server, account, token, log = () 
   function load() {
     const { list } = files()
     if (loadedFrom === list) return
+    browserDirect?.close(); browserDirect = undefined
     closeBridges([])
     residentSlots.clear()
     loadedFrom = list; remote = new Map(); remoteVersion = -1
@@ -308,6 +314,7 @@ export function createServices({ home, direct, server, account, token, log = () 
       const after = next.get(key)
       // Access taken away there (a visitor removed, paused, stopped): connections let in before end now.
       if (!after || after.version > before.version || after.paused || after.disabled) if (before.id) gateway.revoke(before.id, after && !after.paused && !after.disabled ? after.version : Infinity)
+      if (before.directPaths && JSON.stringify(before.directPaths) !== JSON.stringify(after?.directPaths)) browserDirect?.revoke(before.id)
       if (after?.userIds) gateway.keepUsers(after.id, after.userIds)
     }
     remote = next; remoteVersion = view.version ?? remoteVersion
@@ -317,6 +324,17 @@ export function createServices({ home, direct, server, account, token, log = () 
       for (const item of items) if (!kept.includes(item)) log(`services: ${item.name} was removed in the workbench`)
       items = kept; save(); closeBridges()
     }
+    refreshBrowserDirect()
+  }
+
+  function refreshBrowserDirect() {
+    const enabled = !closed && items.some(item => {
+      const found = remote.get(item.key)
+      return found?.directPaths?.length && !found.paused && !found.disabled && Array.isArray(item.directPaths) && item.directPaths.length
+    })
+    if (!enabled) { browserDirect?.close(); browserDirect = undefined; return }
+    browserDirect ??= startBrowserDirectHost({ call, gateway })
+    browserDirect.check()
   }
 
   async function poll() {
@@ -391,6 +409,7 @@ export function createServices({ home, direct, server, account, token, log = () 
   }
   function stopAll() {
     starts++
+    browserDirect?.close(); browserDirect = undefined
     stopCompanyWeb?.(); stopCompanyWeb = undefined; directCompanyKey = undefined
     clearTimeout(membershipTimer); membershipUntil = 0
     clearInterval(watch); watch = undefined; closeChannel()
@@ -403,7 +422,7 @@ export function createServices({ home, direct, server, account, token, log = () 
    * that speaks stdio. `by`: an Agent here ({ kind: 'agent', name }) or the command line ({ kind: 'cli' }); none for
    * the person at the tray.
    */
-  async function publish({ name, url, command, cwd, key, authorization } = {}, { localOnly, submit = call, by, probeMs = 60_000, internalResident } = {}) {
+  async function publish({ name, url, command, cwd, key, authorization, directPaths } = {}, { localOnly, submit = call, by, probeMs = 60_000, internalResident } = {}) {
     if (publishing) throw fail('正在发布另一项服务，请稍后再试', 'SERVICE_PUBLISH_BUSY')
     load()
     const label = String(name ?? '').trim()
@@ -416,6 +435,9 @@ export function createServices({ home, direct, server, account, token, log = () 
     if (run && url) throw fail('地址和命令只能给一个：网页应用给地址，只支持 stdio 的 MCP 服务给命令', 'INVALID_ARGUMENT')
     const { target, entry } = internalResident ? { target: internalResident.target } : run ? { target: stdioTarget(run) } : serviceAddress(url, { localOnly })
     let item = items.find(other => (key && other.key === key) || (!internalResident && other.name === label))
+    const paths = normalizeDirectPaths(directPaths ?? (item?.target === target ? item.directPaths ?? [] : []))
+    if (paths.length && (run || internalResident || !isLoopback(new URL(target).hostname)))
+      throw fail('浏览器直连只适用于发布自本机回环地址的网页资源', 'SERVICE_LOCAL_TARGET_REQUIRED')
     if (item?.resident && !internalResident || item && internalResident && (!item.resident || item.target !== target)) throw fail('发布的目标和插件不匹配', 'SERVICE_TARGET_NOT_ALLOWED')
     if (!item) {
       if (items.length >= MAX_SERVICES) throw fail(MESSAGES.SERVICE_DEVICE_LIMIT_REACHED, 'SERVICE_DEVICE_LIMIT_REACHED')
@@ -436,12 +458,17 @@ export function createServices({ home, direct, server, account, token, log = () 
       }
       await ensure()
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
-      const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target, ...(entry ? { entry } : {}), ...(item.by ? { by: item.by } : {}), ...(internalResident ? { resident: { plugin: internalResident.pluginId, slot: internalResident.slot } } : {}) })
+      const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target, ...(entry ? { entry } : {}), ...(item.by ? { by: item.by } : {}), ...(internalResident ? { resident: { plugin: internalResident.pluginId, slot: internalResident.slot } } : {}),
+        ...(paths.length && { directPaths: paths }) })
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
       if (item.id && item.target !== target) gateway.revoke(item.id)
+      if (item.id && (item.target !== target || authorization !== undefined || JSON.stringify(item.directPaths ?? []) !== JSON.stringify(paths)))
+        browserDirect?.revoke(item.id)
       Object.assign(item, { name: label, target, id: published.id, host: published.host, url: published.url, at: Date.now() })
       if (entry) item.entry = entry
       else delete item.entry
+      if (paths.length) item.directPaths = paths
+      else delete item.directPaths
       if (run) { item.command = run.command; if (run.cwd) item.cwd = run.cwd; else delete item.cwd }
       else { delete item.command; delete item.cwd }
       if (typeof authorization === 'string' && authorization) item.authorization = authorization
@@ -452,6 +479,7 @@ export function createServices({ home, direct, server, account, token, log = () 
       save()
       closeBridges()
       startLoops()
+      refreshBrowserDirect()
       void heartbeat()
       return { ...view(item), ...(note ? { note } : {}) }
     } catch (error) {
@@ -470,6 +498,7 @@ export function createServices({ home, direct, server, account, token, log = () 
     items = items.filter(entry => entry !== item); remote.delete(item.key); health.delete(item.key); residentSlots.delete(item.key)
     save(); closeBridges()
     if (!items.length) stopAll()
+    else refreshBrowserDirect()
     return { removed: item.name }
   }
 
@@ -481,6 +510,7 @@ export function createServices({ home, direct, server, account, token, log = () 
     remote.set(item.key, saved)
     // Paused: visitors' connections end, and the commands of a stdio service with them.
     if (paused) { gateway.revoke(saved.id); bridges.get(item.key)?.service.close(); bridges.delete(item.key) }
+    refreshBrowserDirect()
     return view(item)
   }
 
