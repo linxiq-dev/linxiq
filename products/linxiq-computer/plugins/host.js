@@ -183,11 +183,10 @@ function toLocalUri(uri, key, hostDeviceId) {
 
 /**
  * Only the owner's local control surface can change this policy. Nothing a peer or a plugin says about permission is trusted.
- * `resident` ({ runner }): this host keeps the programs of linxiq itself (residents.js), and only those; it trusts
- * `builtinKeys` alone, whatever its policy says. `runner` goes to each runner: how to spawn, and what they may ask.
+ * `builtinKeys` are trusted whatever the policy says.
  */
 export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification, onToolsChanged,
-  makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, makeLog = createPluginLog, builtinKeys = {}, resident }) {
+  makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, makeLog = createPluginLog, builtinKeys = {} }) {
   const file = join(directory, 'policy.json')
   const sameSource = (rule, other, targets = policy.targets) => exactAgentSource(rule, targets) && rule.pluginId === other.pluginId &&
     rule.name === other.name && rule.accountId === other.accountId && rule.chatId === other.chatId
@@ -202,7 +201,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     for (const rules of groups.values()) {
       for (const rule of rules) states.set(rule.id, rules.length > 1 ? 'conflict' : 'active')
     }
-    return { states, blocked: [] }
+    return { states }
   }
 
   const auditFile = join(directory, 'activity.ndjson')
@@ -729,7 +728,6 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (!enabled() || stopped) return
     const epoch = generation
     destinations = await makeDestinations({ directory: join(directory,'routes'), ...plan,
-      routerOptions: { reservedWechat: () => wechatAssignments().blocked, agentTargets: plan.targets },
       enabled: () => !stopped && generation === epoch && enabled() })
   }
 
@@ -740,13 +738,12 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     try {
       await stopRuntime()
       const epoch = generation
-      store = makeStore({ directory: join(directory, 'installed'), trustedKeys: { ...(resident ? {} : next.trustedKeys), ...builtinKeys } })
+      store = makeStore({ directory: join(directory, 'installed'), trustedKeys: { ...next.trustedKeys, ...builtinKeys } })
       unavailable = new Map()
       const manifests = store.list({ onUnavailable(key, { code } = {}) {
         if (!pluginId(key)) return
         unavailable.set(key, code === 'PLUGIN_UNTRUSTED_SIGNER' ? code : 'PLUGIN_INVALID_REVISION')
       } }).filter(manifest => !isRetiredPluginId(manifest.id))
-      for (const manifest of manifests) if (!unavailable.has(manifest.id) && !!manifest.resident !== !!resident) unavailable.set(manifest.id, 'PLUGIN_RESIDENT')
       policy = withoutAccess(next, unavailable)
       if (persisted && !isDeepStrictEqual(next, policy)) persist(policy)
       const active = new Set(enabled() ? policy.enabled : [])
@@ -768,7 +765,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           const { entry, publisher, usesLegacyPaths } = verified
           const explicitConfig = Object.hasOwn(policy.configs, key) ? policy.configs[key] : undefined
           const storage = pluginStorage(directory, key, verified, explicitConfig)
-          item.runner = makeRunner({ manifest, entry, ...storage, ...resident?.runner,
+          item.runner = makeRunner({ manifest, entry, ...storage,
             ...(hasResources(manifest) && { bindings: forPlugin(bindingsOf(policy, key)) }),
             verifyEntry: () => {
               if (stopped || generation !== epoch) return false
@@ -1086,7 +1083,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const plugins = [...instances.values()].map(({manifest,state,problem}) => ({
       id:manifest.id, ...(manifest.id === 'wechat' && { wakeAgent:true }), managed:isManaged(manifest), accessRevision:policyStamp(), version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id), settings:true,
       ...(isV2(manifest) && { manifestVersion:2, title:displayText(manifest.title, 160) || manifest.id, resources:hasResources(manifest) }),
-      ...(problem && { problem:pluginOwnerHint(problem) }), ...(manifest.resident && { resident:true }),
+      ...(problem && { problem:pluginOwnerHint(problem) }),
       tools:manifest.tools.map(({name,scope,effect,prepares,approval}) => ({name,scope,effect,...(prepares && {prepares}),...(approval && {approval})})), events:manifest.events,
     }))
     for (const [id, reason] of unavailable) plugins.push({ id, enabled:false, state:'unavailable', canRollback:canRollback(id), problem:pluginOwnerHint(reason) })
@@ -1264,7 +1261,6 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       key = inspected.manifest.id
       if (isRetiredPluginId(key)) throw pluginOwnerError('PLUGIN_RETIRED')
       expectedDigest = inspected.digest
-      if (!!inspected.manifest.resident !== !!resident) throw pluginOwnerError(resident ? 'PLUGIN_NOT_RESIDENT' : 'PLUGIN_RESIDENT')
       check(pluginId(key) && inspected.manifest.tools.every(t => t.name.startsWith(key + '_')), '插件名或工具前缀不合法')
       // The same publisher's other version keeps what the person decided. A write scope it adds is asked when first used.
       keeps = !unavailable.has(key) && store.samePublisher?.(key, params.sourceDir, expectedDigest) === true
@@ -1438,13 +1434,6 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   return { start, admin, admitWriter,
     has: key => instances.has(key) || unavailable.has(key),
     running: key => !!running(key),
-    /** linxiq's own requests and notifications to a resident program (linxiq/<name>). */
-    ask: async (key, name, params, options) => {
-      const runner = running(key)
-      if (!runner) throw pluginOwnerError('PLUGIN_STARTING')
-      return runner.ask(name, params, options)
-    },
-    tell: (key, name, params) => running(key)?.tell(name, params) === true,
     wakeDue: () => available() && destinations?.wakeDue?.() === true,
     wakeEvents,
     rpc, peerClosed, revokePeerSubscriptions, unsubscribe, adoptSubscriptions, tellNotices, description, status, policyStamp,

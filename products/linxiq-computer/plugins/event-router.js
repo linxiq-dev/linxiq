@@ -148,7 +148,6 @@ function recordOutcome(state, item, outcome, now) {
 /** A private, single-process queue. Peer identities must come from the authenticated transport. */
 export function createEventRouter({
   directory, rules, deliver, enabled = () => true, isTargetAuthorized = () => true,
-  reservedWechat, agentTargets = [],
   maxPending = 128, maxReceipts = 8192, maxEventAgeMs = HOUR, futureSkewMs = 60_000,
   peerLeaseMs = 30_000, deliveryTimeoutMs = 30_000, retryBaseMs = 1_000, maxAttempts = 5,
   maxConcurrentDeliveries = 4, recheckMs = 1_000,
@@ -213,21 +212,13 @@ export function createEventRouter({
       for (const value of configured) {
         if (id(value?.id)) counts.set(value.id, (counts.get(value.id) ?? 0) + 1)
       }
-      // The resident channel never enters the general queue. Its reservation
-      // still masks wildcard rules and deliveries already waiting in the queue.
-      if (reservedWechat) for (const rule of reservedWechat()) chats.set(sourceKey(rule), null)
       for (const value of configured) {
         const rule = normalizeRule(value)
-        if (reservedWechat && exactAgentSource(rule, agentTargets)) {
-          const key = sourceKey(rule)
-          chats.set(key, chats.has(key) ? null : hash(rule))
-        }
         if (!rule || counts.get(rule.id) !== 1 || (!isFetched(rule.targetId) && !isDrop(rule.targetId) && typeof deliver !== 'function')) continue
         try {
           if (isTargetAuthorized(rule.targetId, rule) === true) {
             const ruleKey = hash(rule)
             allowed.set(ruleKey, rule)
-            if (reservedWechat && agentRecipient(rule, agentTargets)) agents.add(ruleKey)
           }
         } catch { /* Skip any target whose authorization cannot be checked. */ }
       }

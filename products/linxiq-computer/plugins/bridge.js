@@ -125,10 +125,9 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
  * `freshAllows(id)` asks the Server: true, false, or undefined when it did not answer. Only false takes subscriptions
  * away, which `onSubscriptionsEnded([{ peer, connectionId, connector, uri }])` is for telling.
  * `confirm({ peer, ask, signal })` has the person allow one write on their account and resolves { by }, or throws
- * NOT_CONFIRMED with what to tell the Agent. `residents` (residents.js) are linxiq's own programs among the plugins: they
- * stay usable while the person has taken over the desktop (`enabled` says when).
+ * NOT_CONFIRMED with what to tell the Agent.
  */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, autoAdmitStandingWrites, directWatchReply, authorizeOwner, centralOwner = false, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, onWake }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, autoAdmitStandingWrites, directWatchReply, authorizeOwner, centralOwner = false, isEnabled, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, onWake }) {
   let ownerRevision = 0
   const scope = () => {
     const key = identity()
@@ -141,7 +140,7 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
     return session({ ...req, scope: key, enabled: isEnabled(), ...(currentDeviceId ? { deviceId: currentDeviceId } : {}) })
   }
   /** Whether plugins may be used now: `key` one of them, or without it any. */
-  const active = key => !!scope() && (isEnabled() || (key === undefined ? residents.any() : residents.has(key)) && residents.enabled())
+  const active = () => !!scope() && isEnabled()
   /**
    * What the Agents connected here subscribed to, by connection: kept here, where the connections are. The plugin host
    * comes and goes (paused, the person took the desktop, their session on a service install), and each new one adopts these.
@@ -155,21 +154,20 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
     return items.map(([, item]) => item)
   }
   const letGo = (peer, connector, uri) => void Promise.resolve(send({ kind: 'unsubscribe', peer: peer.deviceId, connectionId: peer.connectionId ?? '', connector, uri })).catch(() => {})
-  const hostOf = key => residents.has(key) ? 'resident' : 'instance'
-  const adopter = {}, adopting = new Set() // per host (pulse): the one that has them, and whether one is just given them
+  let adopter, adopting = false // the instance that has them (pulse), and whether it is just given them
   /** Updates held back while nothing may leave, or the Server did not say whether the Agent may still have them: peer and resource → event. */
   const owed = new Map()
   const owe = (event, target) => owed.set(JSON.stringify([target, event.uri]), { ...event, targets: [target] })
-  async function restore(host, id) {
-    if (id === adopter[host] || adopting.has(host)) return
-    adopting.add(host)
+  async function restore(id) {
+    if (id === adopter || adopting) return
+    adopting = true
     try {
-      const account = scope(), items = [...subscribed.values()].filter(item => item.account === account && hostOf(item.connector.slice(7)) === host)
+      const account = scope(), items = [...subscribed.values()].filter(item => item.account === account)
       // The new host reports every resource it adopts: what was held back is in that.
-      for (const [key, event] of owed) if (hostOf(event.pluginId) === host) owed.delete(key)
-      if (items.length) await send({ kind:'adoptSubscriptions', host, items })
-      adopter[host] = id
-    } finally { adopting.delete(host) }
+      owed.clear()
+      if (items.length) await send({ kind:'adoptSubscriptions', items })
+      adopter = id
+    } finally { adopting = false }
   }
   let last
   const pulse = async () => {
@@ -177,9 +175,9 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
     if (key) {
       last = key
       const state = await send({ kind:'pulse' })
-      for (const host of ['instance', 'resident']) if (state?.[host]) {
-        await restore(host, state[host]).catch(() => {}) // tried again with the next pulse
-        for (const [key, event] of [...owed]) if (hostOf(event.pluginId) === host) { owed.delete(key); void push(event).catch(() => {}) }
+      if (state?.instance) {
+        await restore(state.instance).catch(() => {}) // tried again with the next pulse
+        for (const [key, event] of [...owed]) { owed.delete(key); void push(event).catch(() => {}) }
       }
       if (state?.wakeDue && onWake && key === scope()) {
         const invoke = (act, params) => {

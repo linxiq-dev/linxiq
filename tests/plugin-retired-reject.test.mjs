@@ -1,8 +1,8 @@
 /**
  * Unified plugin admission hard-rejection tests:
  * Retired package IDs (`company`, `linxiq-company`) MUST be rejected across install, inspect,
- * update, rollback, on-disk scan/resolve, catalog listing/install, host start/RPC, resident
- * auto-start, and bridge access — EVEN WHEN CARRYING A VALID OFFICIAL ED25519 SIGNATURE.
+ * update, rollback, on-disk scan/resolve, catalog listing/install, host start/RPC, and bridge
+ * access — EVEN WHEN CARRYING A VALID OFFICIAL ED25519 SIGNATURE.
  * Meanwhile, officially signed `wechat`, `mail`, and `muse` `.lxp` packages MUST keep verifying,
  * installing, listing, resolving, and loading cleanly.
  */
@@ -16,7 +16,6 @@ import { lxpBlocks, RETIRED_PLUGIN_IDS, isRetiredPluginId } from '../products/li
 import { createPluginRunner, createPluginStore, packPlugin, signPlugin } from '../products/linxiq-computer/plugins/runner.js'
 import { createDistribution } from '../products/linxiq-computer/plugins/catalog.js'
 import { createPluginHost } from '../products/linxiq-computer/plugins/host.js'
-import { createResidents } from '../products/linxiq-computer/plugins/residents.js'
 import { pluginBridge, userPluginSession } from '../products/linxiq-computer/plugins/bridge.js'
 import { checkPluginPolicy, stripRetiredPolicy } from '../products/linxiq-computer/plugins/policy.js'
 
@@ -54,7 +53,7 @@ lines.on('line', line => {
  * for a retired plugin ID (bypassing `signPlugin`'s retired-ID guard so we truly test admission
  * against an authentic pre-retirement signed archive).
  */
-function buildOfficiallySignedRetiredPackage(root, { id, version = '0.9.9', resident = false, keyId, keys }) {
+function buildOfficiallySignedRetiredPackage(root, { id, version = '0.9.9', keyId, keys }) {
   const dir = join(root, `legacy-${id}-${version}`)
   mkdirSync(dir, { recursive: true })
   const manifest = {
@@ -65,7 +64,6 @@ function buildOfficiallySignedRetiredPackage(root, { id, version = '0.9.9', resi
     runtime: 'node',
     entry: 'main.mjs',
     platforms: [PLATFORM],
-    ...(resident ? { resident: { memoryMb: 200 } } : {}),
     tools: [{ name: `${id.replaceAll('-', '_')}_ping`, scope: 'read', effect: 'read' }],
     events: [],
   }
@@ -166,18 +164,17 @@ test('退役包 ID 硬拒绝：持合法官方签名的 company / linxiq-company
   assert.equal(listed.some(item => isRetiredPluginId(item.id)), false)
 })
 
-test('目录分发、宿主启动、升级清理、常驻自启与工具注册均硬拒绝退役包，同时微信/邮箱/Muse 正常验签装载', async t => {
+test('目录分发、宿主启动、升级清理与工具注册均硬拒绝退役包，同时微信/邮箱/Muse 正常验签装载', async t => {
   const root = mkdtempSync(join(tmpdir(), 'lx-retired-host-'))
-  let host, residents, bridge
+  let host, bridge
   t.after(async () => {
     await bridge?.close().catch(() => {})
-    await residents?.close().catch(() => {})
     await host?.close().catch(() => {})
     rmSync(root, { recursive: true, force: true, maxRetries: 5 })
   })
   const keys = makeKeyPair(), keyId = 'linxiq-official'
 
-  const retiredCompany = buildOfficiallySignedRetiredPackage(root, { id: 'company', resident: true, keyId, keys })
+  const retiredCompany = buildOfficiallySignedRetiredPackage(root, { id: 'company', keyId, keys })
   const retiredLong = buildOfficiallySignedRetiredPackage(root, { id: 'linxiq-company', keyId, keys })
   const wechat = buildSignedActivePlugin(root, { id: 'wechat', title: '微信', keyId, keys })
   const mail = buildSignedActivePlugin(root, { id: 'mail', title: '邮箱', keyId, keys })
@@ -257,29 +254,10 @@ test('目录分发、宿主启动、升级清理、常驻自启与工具注册�
   assert.deepEqual(described, ['plugin:mail', 'plugin:muse', 'plugin:wechat'])
   assert.equal(described.includes('plugin:company'), false)
 
-  // Residents manager must also hard-reject retired company resident packages & never auto-start them.
-  const resHome = join(root, 'res-home')
-  mkdirSync(resHome, { recursive: true })
   const identity = ['https://remote.example', 'me', 'pc']
-  const scope = createHash('sha256').update(JSON.stringify(identity)).digest('hex')
-  const preResDir = join(resHome, 'residents', scope.slice(0, 20), 'installed', 'company', 'revisions', 'rev-1')
-  mkdirSync(preResDir, { recursive: true })
-  for (const file of ['plugin.json', 'main.mjs', 'plugin.sig']) {
-    writeFileSync(join(preResDir, file), readFileSync(join(retiredCompany.dir, file)))
-  }
-  writeFileSync(join(resHome, 'residents', scope.slice(0, 20), 'installed', 'company', 'state.json'), JSON.stringify({ current: 'rev-1' }))
-  writeFileSync(join(resHome, 'residents', scope.slice(0, 20), 'policy.json'), JSON.stringify({ enabled: ['company'] }))
-
-  residents = createResidents({ home: resHome, every: 60_000, identity: () => identity, keys: [{ id: keyId, spki: keys.spki }], distribution: { entries: catalogEntries, folder: root, request: () => assert.fail() } })
-  await residents.sync()
-  assert.equal(residents.has('company'), false)
-  assert.equal(residents.running('company'), false)
-  await assert.rejects(residents.serviceRequest('company', { key: 'x', serviceId: 's', method: 'GET', path: '/', actor: { kind: 'person', user: 'u' } }), { code: 'PLUGIN_RETIRED' })
-
   const person = userPluginSession({ home: join(root, 'person-home'), distribution })
   bridge = pluginBridge({
-    session: req => residents.session(req, person),
-    residents: { has: residents.has, any: residents.any, enabled: () => true },
+    session: person,
     identity: () => identity,
     allowed: () => true,
     freshAllows: async () => true,

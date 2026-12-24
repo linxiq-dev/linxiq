@@ -72,7 +72,7 @@ import { pluginBridge, userPluginSession } from './plugins/bridge.js'
 import { createDistribution } from './plugins/catalog.js'
 import { createPluginAccessSync } from './plugin-access-sync.js'
 import { pluginPeers } from './plugins/peers.js'
-import { createResidents, privateFolder } from './plugins/residents.js'
+import { privateFolder } from './private-folder.js'
 import { servePluginWait } from './plugins/wait.js'
 import { runPluginCli } from './plugins/cli.js'
 import { createPluginsPage } from './plugins/console.js'
@@ -94,7 +94,6 @@ import { compactPicture, laidOver } from './images.js'
 import { createPages } from './pages.js'
 import { folderOperation, personalWorkspace } from './folders.js'
 import { directOwnerOperation, readPeerKind } from './peer-kind.js'
-import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
 import { serveLocalMcp } from './local-mcp.js'
 import { askOver, askPlugin, callDevice, sayingWhy } from './link-lost.js'
@@ -224,7 +223,7 @@ const DEFAULT_SERVER = typeof __LINXIQ_DEFAULT_SERVER__ === 'string' ? __LINXIQ_
 /** A Windows service install: this runtime is SYSTEM in session 0; the person's desktop is reached through the session host. */
 const SERVICE = process.platform === 'win32' && process.env.LINXIQ_MODE === 'service'
 const LAB = process.env.LINXIQ_MODE === 'lab'
-/** A Server on this very computer needs no HTTPS. By its name too: a browser takes passkeys at http://localhost, never at a bare address. */
+/** A Server on this very computer needs no HTTPS. By its name too: a browser treats http://localhost as a secure page, never a bare address. */
 const LOOPBACK = ['localhost', '127.0.0.1', '[::1]']
 const labServer = LAB ? new URL(process.env.LINXIQ_SERVER).origin : undefined
 const usualHome = join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local/share'), 'linxiq')
@@ -1562,7 +1561,6 @@ async function start() {
       ?? (typeof meta['linxiq.com/step']?.label === 'string' && meta['linxiq.com/step'].label ? meta['linxiq.com/step'].label : stepLabel(message.params?.arguments ?? {}))
     return coordinator.run(op, async () => {
       coordinator.begin(op, { label, target })
-      pet.notice(op)
       let ok = false
       try {
         const reply = await run(op)
@@ -2014,27 +2012,11 @@ async function start() {
         '由 ' + rule.wake.agentName + ' 拟稿，仅发送这一次。' + (rule.chatId.endsWith('@chatroom') ? '群内所有人都能看到。' : '')],content }),
     audit: result => control.audit({at:new Date().toISOString(),event:'wechat-wake-'+result}),
   })
-  const residents = createResidents({ home, service: SERVICE, log: line => console.log(line),
-    identity: async () => {
-      const status = runtime?.hostStatus(), account = settings.account ?? status?.account
-      if (!settings.server || !account || stopping || status?.accountRequired) return null
-      return [settings.server, account, hostId ?? (await identities(settings).loadOrCreate(settings.name)).deviceId]
-    },
-    onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}),
-    methods: {
-      sharedStorage: async () => ({ available: true }),
-      about: async () => {
-        const connected = !!runtime?.hostStatus().online
-        return { version: VERSION, platform: platform(), service: SERVICE, device: settings.name, deviceId: hostId,
-          online: connected, paused: control.paused }
-      },
-    } })
   plugins = pluginBridge({
     // The person in this client's own windows changes their computer's plugins directly; Agents stay checked by the
     // normal plugin/Agent permissions.
-    session: request => residents.session(request, theirs => asPerson('plugins', theirs, localPlugins)),
+    session: request => asPerson('plugins', request, localPlugins),
     onWake: wechatWake.pulse,
-    residents: { has: residents.has, any: residents.any, enabled: () => !!runtime?.hostStatus().online && !control.paused && !stopping },
     peers: async () => pluginPeers({server:remoteServer(),hostId,token:await runtime.hostAccessToken()}),
     deviceId: () => hostId,
     onResourceNotification: async event => {
@@ -2327,17 +2309,6 @@ async function start() {
     },
   })
   control.updates = autoUpdate
-  // The desktop pet 小糯米 (pet.js): off until the person switches it on in the tray; its frames download on demand.
-  // They are read openly or with this computer's device sign-in (a credential of its own, like the sign-in check).
-  const petAuthorization = async () => {
-    if (!settings.server) throw new Error('This computer is not signed in to Remote, and the server does not publish the character frames openly: sign in first')
-    const store = identities(settings)
-    const api = new HostServerApi(settings.server, new ServerCredentialStore(store.directory))
-    api.connectionSource = 'linxiq'
-    try { return (await api.authenticate(await store.loadOrCreate(settings.name))).accessToken } finally { api.close() }
-  }
-  const pet = createPet({ home, settings, writeSettings, server: () => defaultServer(settings), authorization: petAuthorization, log: line => console.log(line) })
-  control.pet = pet
   control.canvas = canvas
   // For the tray: what went lately, the pinned tools; for the settings: who may not draw here.
   control.canvasLook = () => ({ recent: canvas?.recent().slice(0, 8) ?? [], gadgets: canvas?.gadgets.names() ?? [],
@@ -2356,13 +2327,12 @@ async function start() {
     const span = Math.min(Math.max(Math.trunc(Number(days)) || 30, 1), 30)
     return { enabled: settings.jevStats !== false, ...summarizeJevStats(jevStats.read(span), { days: span }) }
   }
-  pet.start()
   // Notes of before a restart come back; in a service install once the person's session host is there.
   void canvasForThePerson()
   if (!SERVICE) canvas?.ready()
   // In a service install the person's session host connects a few seconds after the runtime starts (and again after
   // they sign in): only then can she be started there.
-  sessions?.onChange(host => { if (host?.role === 'person') { void canvasForThePerson(); pet.desktopReady(); canvas?.ready() } })
+  sessions?.onChange(host => { if (host?.role === 'person') { void canvasForThePerson(); canvas?.ready() } })
   const closeDesktopController = async () => {
     viewer.closeAll()
     const pending = desktopLink
@@ -2425,7 +2395,6 @@ async function start() {
     runtime = undefined
     await storage.close()
     await plugins.disconnect().catch(() => {})
-    void residents.sync()
     resetToolPermissions()
     assistHost.stop()
     talks?.stop()
@@ -3405,10 +3374,9 @@ async function start() {
     agentBrowsers.closeRelays()
     void proxyGateway.stop().catch(() => {})
     browsers.close()
-    pet.close()
     await storage.stop()
     services?.close()
-    try { await Promise.all([disconnectRemote(), residents.close()]) } finally { clearTimeout(deadline); process.exit(exitCode) }
+    try { await disconnectRemote() } finally { clearTimeout(deadline); process.exit(exitCode) }
   }
   try { await control.start() } catch (e) {
     if (e.code === 'EADDRINUSE') { console.error('This linxiq home is already running.'); process.exit(73) }
@@ -3778,7 +3746,6 @@ async function start() {
     }
     setInterval(() => void recover(), 5000).unref()
   }
-  void residents.sync()
   if (settings.server || settings.pendingLogout) {
     await changeAccount(settings.server ? async () => { await ensureController(); await connectRemote() } : () => finishLogout(settings))
       .catch(() => console.warn('Remote account state needs attention: run linxiq login.'))

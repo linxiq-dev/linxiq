@@ -42,18 +42,12 @@ test('the 保险箱 page: what an open vault shows, and what each new button ask
   assert.deepEqual(f.calls.filter(call => call[0] === 'approveHandoff').at(-1), ['approveHandoff', 'tower', { password: 'pw' }])
   assert.deepEqual(f.calls.filter(call => call[0] === 'confirm').at(-1), ['confirm', 'tower'])
   assert.match(last().notice, /已交给 TOWER-PC/)
-  await page.handle({ type: 'handoffApprove', id: 'tower', passkey: true }); await settle()
-  assert.equal(f.calls.filter(call => call[0] === 'approveHandoff').length, 1)
-  assert.match(last().error, /账号密码/)
   await page.handle({ type: 'handoffRefuse', id: 'tower' }); await settle()
   assert.deepEqual(f.calls.at(-1), ['refuseHandoff', 'tower'])
   // A device confirmed.
   await page.handle({ type: 'deviceConfirm', id: 'evil' }); await settle()
   assert.deepEqual(f.calls.at(-1), ['confirm', 'evil']); assert.match(last().notice, /已确认 LAB-PC/)
   // What takes things away asks for the account password.
-  const previous = f.calls.length
-  await page.handle({ type: 'passkeyAdd', password: 'pw' })
-  assert.equal(f.calls.length, previous)
   await page.handle({ type: 'export', password: 'a file password 1' }); assert.match(last().error, /账号密码/)
   await page.handle({ type: 'export', password: 'short', account: 'pw' }); assert.match(last().error, /12/)
   await page.handle({ type: 'export', password: 'a file password 1', account: 'pw' }); await settle()
@@ -71,7 +65,7 @@ test('the 保险箱 page: what an open vault shows, and what each new button ask
 })
 
 test('the 保险箱 page: a computer that asked shows its digits; a vault the Server says closed without the statement; the guard cancelled', async () => {
-  let status = { enabled: true, open: false, passwordLock: true, items: 1, passkeys: [], handoffs: [], asked: { code: '771 024', at: Date.now() } }
+  let status = { enabled: true, open: false, passwordLock: true, items: 1, handoffs: [], asked: { code: '771 024', at: Date.now() } }
   const f = fakes({ status: () => status })
   const states = []
   const guard = { installed: () => false, install: async () => { throw Object.assign(new Error('x'), { code: 'GUARD_CANCELLED' }) }, remove: async () => {} }

@@ -1419,7 +1419,6 @@ impl Desktop {
                     self.appearance_row(ui);
                     self.hud_settings(ui, status);
                     native_general(ui, &state);
-                    self.pet_settings(ui, &state);
                 }
                 "about" => self.about(ui, status),
                 "connections" => self.connections(ui, status),
@@ -1496,43 +1495,6 @@ impl Desktop {
                         );
                     } else {
                         crate::native_settings::allow_agents_on_secure_desktop();
-                    }
-                }
-            });
-        }
-    }
-
-    fn pet_settings(&mut self, ui: &mut Ui, state: &Value) {
-        let status = &state["status"];
-        if state["lab"] != true && status["pet"].is_object() {
-            let enabled = status["pet"]["enabled"] == true;
-            setting_row(ui, "小糯米桌宠", |ui| {
-                if panel::toggle(ui, enabled, self.pending.is_none(), "显示小糯米").clicked() {
-                    self.action("pet", json!({ "key": "enabled", "enabled": !enabled }));
-                }
-            });
-            let assets = &status["pet"]["assets"];
-            setting_row(ui, "桌宠资源", |ui| match assets["state"].as_str() {
-                Some("ready") => {
-                    if panel::action(ui, "删除角色帧", false, self.pending.is_none()).clicked()
-                    {
-                        self.action("pet", json!({ "key": "remove" }));
-                    }
-                }
-                Some("downloading") => {
-                    ui.label(
-                        RichText::new(format!(
-                            "正在下载… {}",
-                            crate::human(assets["received"].as_f64().unwrap_or(0.0))
-                        ))
-                        .weak(),
-                    );
-                }
-                _ => {
-                    if panel::action(ui, "下载（约 61 MB）", false, self.pending.is_none())
-                        .clicked()
-                    {
-                        self.action("pet", json!({ "key": "download" }));
                     }
                 }
             });
@@ -2533,7 +2495,6 @@ mod ui_preview {
                     "shared": [{ "id": "x1", "name": "团队看板", "url": "https://board.app.linxiq.cn:20444/", "device": "LAB-PC", "status": "online", "owner": "se***@example.test",
                         "organizations": [{ "id": "org", "name": "示例团队" }] }] } }),
             "vault" => json!({ "type": "state", "state": "open", "items": 2, "passwordLock": false, "rescueCode": "7KQ2M-X9PDR-4TNWB-HC3ZV-8EYGF-J",
-                "passkeys": [{ "id": "Xk3pQ9zL", "label": "通行密钥 Xk3pQ9" }],
                 "secrets": [{ "id": "s1", "name": "openai", "kind": "api-key", "hosts": ["api.openai.com"], "command": false },
                     { "id": "s2", "name": "数据库", "kind": "database", "hosts": [], "command": true }],
                 "grants": [{ "secret": "s1", "name": "openai", "agent": "MacBook · Claude Code", "at": 0 }],
@@ -2818,10 +2779,9 @@ mod ui_preview {
             render_with("vault-locked", "vault", dark, egui::vec2(820.0, 520.0), |desktop| { desktop.vault.line(json!({ "type": "state", "state": "locked", "error": "打不开：密码或救援码不对" })); desktop.vault.preview_rescue() });
             render_with("vault-open", "vault", dark, egui::vec2(820.0, 2500.0), |_| {});
             render_with("vault-rotate", "vault", dark, egui::vec2(820.0, 900.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "open", "items": 2, "passwordLock": true,
-                "rotation": { "removed": 1, "recipients": ["DESK-PC", "TOWER-PC"], "refused": [{ "name": "MacBook", "why": "removed" }, { "name": "未知电脑 7f3a90c2", "why": "unverified" }] }, "passkeys": [] })));
+                "rotation": { "removed": 1, "recipients": ["DESK-PC", "TOWER-PC"], "refused": [{ "name": "MacBook", "why": "removed" }, { "name": "未知电脑 7f3a90c2", "why": "unverified" }] } })));
             render_with("vault-off-closed", "vault", dark, egui::vec2(820.0, 420.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "off", "canEnable": false, "closedUnverified": true })));
             render_with("vault-locked-asked", "vault", dark, egui::vec2(820.0, 640.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "locked", "asked": { "code": "482 913", "at": 0 }, "myCode": "771 024" })));
-            render_with("vault-locked-passkey", "vault", dark, egui::vec2(820.0, 560.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "locked", "passkeys": [{ "id": "Xk3pQ9zL" }] })));
             render_with("conventions-edit", "conventions", dark, egui::vec2(820.0, 900.0), |desktop| desktop.conventions.preview_edit("a2", "小红书依依号 → TOWER-PC/Agent·小红书，发布前先给我看一眼"));
             render_with("workbench-mcp", "workbench", dark, egui::vec2(1000.0, 1100.0), |desktop| desktop.services.preview_command());
             render_with("agents-nokey", "agents", dark, egui::vec2(760.0, 1300.0), |desktop| {

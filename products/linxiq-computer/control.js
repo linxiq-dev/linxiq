@@ -8,7 +8,6 @@
  *                  interrupt · handback · terminate                       (the HUD's buttons)
  *                  inputLock { version, waitMs } · inputLockAck { version }   (input-lock.js)
  *                  peers · view { deviceId, control? } · views   other computers (viewer.js)
- *                  pet { enabled?, download?, remove? }      the desktop pet 小糯米 (pet.js)
  *   control.json   in the home: the pipe's path and this process, for the tray to find it
  *   audit.jsonl    one line per tool call: when, who, which tool and action, outcome, duration;
  *                  never arguments or results (no typed text, no page content)
@@ -178,7 +177,6 @@ export class OwnerControl {
     return {
       version: this.version, name: this.settings.name, machineId: this.settings.machineId, server: this.settings.server, account: host?.account,
       ...(this.updates ? { update: this.updates.status() } : {}),
-      ...(this.pet ? { pet: this.pet.status() } : {}),
       ...(this.canvas ? { canvas: { count: this.canvas.count(), drawn: this.canvas.drawn(), ...this.canvasLook?.() } } : {}),
       ...(this.deviceContinuity?.() ? { deviceContinuity: this.deviceContinuity() } : {}),
       // Going out through a proxy (from the environment, or handed over), and whether one can be handed to it.
@@ -455,11 +453,6 @@ export class OwnerControl {
     if (method === 'jevStats') {
       if (!this.jevStats) throw new Error('Jev stats are not available')
       return this.jevStats(params ?? {})
-    }
-    // The desktop pet 小糯米 (pet.js): pet { enabled?, download?, remove? } — the tray's 小糯米 menu.
-    if (method === 'pet') {
-      if (!this.pet) throw new Error('The desktop pet is not available')
-      return this.pet.control(params ?? {})
     }
     // The tray's canvas menu (canvas.js): take everything down, as if the person closed each, so no answer comes from here;
     // Esc: strokes and drawings only; what went lately or a pinned tool comes up again; an Agent may draw here again.

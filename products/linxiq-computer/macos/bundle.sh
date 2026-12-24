@@ -36,22 +36,20 @@ node "$root/products/linxiq-computer/build.mjs" --out "$runtime" >/dev/null
 # The browser extension linxiq installs into the browsers here (browser-install.js), next to the runtime.
 extension="$out/browser-extension"
 node "$root/products/linxiq-browser/build.mjs" --out "$extension" >/dev/null
-for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/mcp products/linxiq-computer/pet products/linxiq-computer/pages products/dsh-screen; do
+for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/mcp products/linxiq-computer/pages products/dsh-screen; do
   cargo build --locked --release --manifest-path "$root/$crate/Cargo.toml" --target-dir "$root/$crate/target"
 done
 tray="$root/products/linxiq-computer/tray/target/release"
 view="$root/products/linxiq-computer/view/target/release/linxiq-view"
 # What Agents run as their linxiq MCP server (mcp-hub.js).
 mcp="$root/products/linxiq-computer/mcp/target/release/linxiq-mcp"
-# The desktop pet's window (pet.js); its character frames are not bundled, they download when switched on.
-pet="$root/products/linxiq-computer/pet/target/release/linxiq-pet"
 # Desktop web windows and the canvas Agents draw on (pages.js).
 pages="$root/products/linxiq-computer/pages/target/release/linxiq-pages"
 screen="$root/products/dsh-screen/target/release/dsh-screen"
 if [ "$mode" = --update ]; then
   dest="${LINXIQ_HOME:-$HOME/.local/share/linxiq}/app"
   mkdir -p "$dest"
-  cp "$runtime" "$tray/linxiq-tray" "$view" "$pet" "$pages" "$mcp" "$screen" "$dest/"
+  cp "$runtime" "$tray/linxiq-tray" "$view" "$pages" "$mcp" "$screen" "$dest/"
   rm -rf "$dest/browser-extension" && cp -R "$extension" "$dest/browser-extension"
   for part in preview skills canvas terminal; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
   echo "$dest (restart linxiq to load the update)"
@@ -115,26 +113,6 @@ cat > "$viewer_app/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>com.linxiq.desktop.viewer</string>
   <key>CFBundleExecutable</key><string>linxiq-view</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>$version</string>
-  <key>CFBundleVersion</key><string>$version</string>
-  <key>LSUIElement</key><true/>
-</dict></plist>
-PLIST
-# 小糯米 is an app of her own inside linxiq.app (as browsers' helpers are): in Contents/MacOS her process counted as
-# linxiq itself, and while she ran (the runtime keeps her when the app quits, e.g. for a permission change) opening
-# linxiq only brought her forward instead of starting it.
-helper="$app/Contents/Helpers/linxiq-pet.app"
-mkdir -p "$helper/Contents/MacOS"
-cp "$pet" "$helper/Contents/MacOS/"
-cat > "$helper/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleName</key><string>小糯米</string>
-  <key>CFBundleDisplayName</key><string>小糯米</string>
-  <key>CFBundleIdentifier</key><string>com.linxiq.desktop.pet</string>
-  <key>CFBundleExecutable</key><string>linxiq-pet</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>

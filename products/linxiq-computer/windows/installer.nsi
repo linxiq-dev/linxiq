@@ -69,7 +69,6 @@ Section "linxiq"
   File "${STAGE}\linxiq-view.exe"
   Delete "$INSTDIR\linxiq-card.exe"
   !insertmacro NewAgentProgram
-  File "${STAGE}\linxiq-pet.exe"
   File "${STAGE}\linxiq-pages.exe"
   File "${STAGE}\linxiq-storage.exe"
   File "${STAGE}\linxiq-storage-user.mjs"

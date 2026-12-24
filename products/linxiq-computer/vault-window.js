@@ -113,7 +113,6 @@ export function createVaultPage({ vault, secrets, secretsAt = () => secrets, use
       }
       if (m?.type === 'handoffRefuse' && typeof m.id === 'string') return run('正在拒绝…', () => vault().refuseHandoff(m.id), () => '已拒绝')
       if (m?.type === 'deviceConfirm' && typeof m.id === 'string') return run('正在确认…', () => devices.confirm(m.id), item => `已确认 ${item.name}：它可以连你开着保险箱的电脑了`)
-      if (m?.type === 'passkeyRemove' && typeof m.id === 'string') return run('正在移除…', () => vault().removePasskey(m.id), () => '已移除，这个通行密钥不能再开保险箱')
       const hostsFrom = raw => String(raw ?? '').split(/[\s,，、]+/).filter(Boolean)
       if (['importPreview', 'importFile', 'secretSaveBatch', 'importDecide', 'secretApproval'].includes(m?.type) && data.state !== 'open') return refresh()
       if (m?.type === 'importPreview' || m?.type === 'importFile') {

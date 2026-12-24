@@ -10,7 +10,6 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Connectors | `connectors.js`, `mcp.js` | inside the runtime: one MCP server per connector, reached over `link.mcp` |
 | Owner control and record | `control.js` | inside the runtime: control pipe for the tray, `audit.jsonl` |
 | Web windows, canvas | `pages.js`, `canvas.js`, `canvas/`, `pages/` (Rust, tao + wry: `linxiq-pages`, the system's own web control, no port) | `link_canvas`: what Agents draw on the person's screen (cards, strokes, free drawings, lessons) and desktop web windows |
-| Desktop pet | `pet.js`, `pet/` (Rust: `linxiq-pet`; Windows a native layered window, `pet/src/native.rs` + `behavior.rs`; macOS a WKWebView with the page in `pet/page`) | 小糯米 on this screen, off until switched on in the tray; her character frames download on request (`pet/publish.sh`), not in the installers |
 | Remote desktop | `viewer.js`, `view/` (Rust: `linxiq-view`) | a remote computer's screen in a native window (hardware decoding, keyboard and mouse); the computers are listed in the tray |
 | Tray | `tray/` (Rust, Windows and macOS) | open the device window, reconnect to a recent device, pause incoming access, show activity; what shows on the screen while somebody works here (`hud.rs`, `hud_mac.rs`), the canvas's key and its dot |
 | Mac app | `macos/bundle.sh` | `linxiq.app`: tray, windows, dsh-screen and the runtime (no Docker) |
@@ -191,20 +190,6 @@ DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪
 在托盘点「登录 Remote…」打开账号窗口（`account-window.js` + `linxiq-view signin`）：登录、注册（服务器开放注册时用邮箱验证码，否则用邀请码）、忘记密码（邮箱验证码重设）；已登录时显示账号和「退出登录」。窗口只收集输入，请求 Remote 服务器和登录都在后台运行时里完成，注册或重设密码后直接用新密码登录。控制管道方法 `signin { page?: "signup" | "reset" }`。旧版后台没有这个方法时，托盘退回控制台窗口里的 `linxiq login`。命令行 `linxiq login` / `logout` 照旧可用：后台在运行时经本机控制管道交给后台，立即生效；后台没在运行时在本进程里完成。
 
 退出会关闭电脑控制连接、清除设备凭据，并请求 Remote 移除此设备。本机设备名称与开关设置会保留；重新登录后，这台电脑以新设备身份上线。设备离线时仍可完成本机退出。
-
-## 小糯米桌宠（`pet.js`、`pet/`）
-
-主助理小糯米可以站在这台电脑的屏幕底边上：发呆、东张西望、走来走去、坐下、睡觉，单击摸头或戳她、双击打招呼、按住拖起来松手会掉下去，右键是她自己的菜单（说说话、跳舞、散步、坐下、睡觉、喝水和活动提醒、大小、再见）。Agent 开始操作这台电脑时，她冒个气泡说是谁在做什么（每个操作者一分钟一次）。
-
-- **默认关闭**。托盘「小糯米桌宠」子菜单里打开「显示小糯米」；关掉或在她的菜单里点「再见」就收起，下次启动保持关闭。开关和她的大小、提醒、站的位置记在 `settings.json` 的 `pet` 里。
-- 打开着的时候，linxiq 重启、更新或本人重新登录后她自己回来（服务版要等本人会话里的 session host 连上才启动得了）；窗口意外退出会自动再拉起，10 分钟内最多 3 次。单击、拖拽她不会抢走本人正在用的窗口的焦点（Windows），右键菜单除外。
-- 气泡：Agent 操作时说「谁 正在 任务」（助手名 + 它的任务，不报步骤），最多三行。角色帧只把最近用过的 12 个动作留在内存里。
-- **角色帧按需下载**，不在安装包里（约 61 MB）。第一次打开时运行时从 Remote 服务器的资源托管下载：`linxiq-pet/current/release.json`（`{ version, file, sha256, size }`）指向 `linxiq-pet/<version>/nuomi-<version>.tar`（只含 `clips.json` 和 `clips/<动作>/<帧>.webp`），核对 SHA-256、检查文件名后解到 `<home>/pet/<version>/`，旧版本删掉。服务器把 `linxiq-pet` 列进 `DSH_SERVER_PUBLIC_RESOURCES` 时公开下载，否则用这台电脑的设备登录下载。托盘里能看到下载进度，也能「删除角色帧」。
-- **发布角色帧**：`pet/publish.sh <帧目录> <版本>`（帧目录是 nuomi-pet 仓库的 `pet/assets`），和 Windows 安装包一样在服务器上用 SSH 上传，发布令牌不离开服务器；`--pack` 只打包不上传。
-- **窗口**（`linxiq-pet`）：透明、置顶、不进任务栏，只有点到角色身上才接收鼠标，其余点击穿透到桌面；拖拽、下落和走路由窗口按工作区（不含菜单栏、程序坞 / 任务栏）移动自己。
-  - 两端都是原生绘制，不用 WebView：动作状态机 `pet/src/behavior.rs`，帧与气泡外形 `pet/src/art.rs`（帧按她的大小解码缩放、预乘透明度，缓存时去掉透明像素再 LZ4 压缩，按字节预算保留几个动作，当前姿势的待机动作常驻）。
-  - **Windows**（`native.rs`）：每像素透明的分层窗口，透明像素系统自己穿透点击；帧用 image-webp 解码、面积平均缩放；气泡是另一个完全穿透的分层窗口（GDI 抗锯齿文字）。example-pc 实测约 28 MB、待机约一核 0.4%（WebView2 版私有 227 MB / 7 个进程）。
-  - **macOS**（`mac.rs`）：tao 窗口 + Core Animation 图层；帧由 ImageIO 解码、Core Graphics 缩放（比 image-webp 快约 2.6 倍），写进两块轮换的 IOSurface 直接显示（无拷贝、无颜色转换：窗口设为 sRGB）；朝左用图层翻转；光标在她附近时按当前帧透明度决定窗口收不收鼠标；点她后把前台还给原来的程序；气泡外形同 Windows，文字用系统标签（最多三行）。本机 Retina 实测独占约 46–51 MB，坐着不动约一核 2.3%，切新动作时解码会短暂升高。
 
 ## 托盘
 

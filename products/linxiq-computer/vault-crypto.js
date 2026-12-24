@@ -126,7 +126,7 @@ export async function newPasswordProof(origin, email, password, request, { expec
 /**
  * Sealing to a computer's own key (P-256; a Mac's in its Secure Enclave, linxiq-device-key): an ephemeral key, ECDH,
  * HKDF-SHA256 with the ephemeral public key as salt, AES-256-GCM — what CryptoKit's seal and open in device-key.swift
- * do, and what the web's vault-passkey page does to answer. A box { iv, ct }: ct is the ephemeral key (65 bytes)
+ * do. A box { iv, ct }: ct is the ephemeral key (65 bytes)
  * and the ciphertext with its tag.
  */
 const LOCAL_INFO = 'linxiq vault local v1'
@@ -157,14 +157,6 @@ export function openWithDeviceKey(privateKey, box) {
 }
 /** The same box as linxiq-device-key open takes it (hex: ephemeral key, nonce, ciphertext and tag). */
 export const deviceBoxHex = box => { const all = fromB64u(box.ct); return Buffer.concat([all.subarray(0, 65), fromB64u(box.iv), all.subarray(65)]).toString('hex') }
-/** The vault-passkey page's answer ({ epk, iv, ct }), opened with the one-time key whose public half was in its address. */
-export function openRelayAnswer(privateKey, answer) {
-  const epk = fromB64u(answer?.epk)
-  return JSON.parse(openAgreed(agree(privateKey, epk), epk, fromB64u(answer?.iv), fromB64u(answer?.ct)).toString('utf8'))
-}
-/** The key a passkey's PRF output (for `salt`) locks the vault key with. */
-export const passkeyKey = (prf, salt) => Buffer.from(hkdfSync('sha256', prf, fromB64u(salt), 'linxiq vault v1 passkey', 32))
-
 /**
  * What the vault key vouches for, so a Server cannot slip in a key of its own (account-vault 六, rotation): a
  * computer's key it registers (the name it had then, for that key version), and each new vault key (its hash, MACed

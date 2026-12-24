@@ -219,14 +219,14 @@ foreach ($key in $deps.Keys) {
 }
 
 # The tray, the remote desktop window, what Agents run as their linxiq MCP server, the
-# web/canvas windows (linxiq-pages, WebView2), the desktop pet's window (its frames download on demand), the service and dsh-screen (MSVC).
+# web/canvas windows (linxiq-pages, WebView2), the service and dsh-screen (MSVC).
 $env:CARGO_TARGET_DIR = Join-Path $out 'cargo-target-msvc'
-foreach ($crate in (Join-Path $link 'tray'), (Join-Path $link 'view'), (Join-Path $link 'mcp'), (Join-Path $link 'pet'), (Join-Path $link 'pages'), (Join-Path $link 'service'), (Join-Path $root 'products\dsh-screen')) {
+foreach ($crate in (Join-Path $link 'tray'), (Join-Path $link 'view'), (Join-Path $link 'mcp'), (Join-Path $link 'pages'), (Join-Path $link 'service'), (Join-Path $root 'products\dsh-screen')) {
   Step "cargo build ($(Split-Path -Leaf $crate))"
   Push-Location $crate
   try { cmd /c 'cargo build --release --locked 2>&1'; if ($LASTEXITCODE -ne 0) { throw "cargo build failed in $crate" } } finally { Pop-Location }
 }
-Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-tray.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-view.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-mcp.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-pet.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-pages.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-service.exe') $stage
+Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-tray.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-view.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-mcp.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-pages.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-service.exe') $stage
 Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\dsh-screen.exe') (Join-Path $screen 'dsh-screen.exe') -Force
 
 # The installer.

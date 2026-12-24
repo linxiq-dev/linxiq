@@ -901,7 +901,6 @@ fn start_background(p: &Paths) {
         if let (Some(screen), None) = (pick("dsh-screen"), std::env::var_os("DSH_SCREEN_BIN")) { command.env("DSH_SCREEN_BIN", screen); }
         let pages = install.join("../Helpers/linxiq-pages.app/Contents/MacOS/linxiq-pages");
         if let (Some(pages), None) = (pages.is_file().then_some(pages).or_else(|| pick("linxiq-pages")), std::env::var_os("LINXIQ_PAGES_BIN")) { command.env("LINXIQ_PAGES_BIN", pages); }
-        if let (Some(pet), None) = (pick("linxiq-pet"), std::env::var_os("LINXIQ_PET_BIN")) { command.env("LINXIQ_PET_BIN", pet); }
     }
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);

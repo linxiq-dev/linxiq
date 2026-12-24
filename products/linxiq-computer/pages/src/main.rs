@@ -110,7 +110,7 @@ mod wire {
 
     /// linxiq's small windows are not what the person is looking at.
     fn looked_at(w: &Win) -> bool {
-        w.rect.w >= 160.0 && w.rect.h >= 100.0 && !["linxiq-tray", "linxiq-card", "linxiq-pet", "小糯米"].iter().any(|own| w.app.eq_ignore_ascii_case(own))
+        w.rect.w >= 160.0 && w.rect.h >= 100.0 && !["linxiq-tray", "linxiq-card"].iter().any(|own| w.app.eq_ignore_ascii_case(own))
     }
     /// The window `near` means among `windows` (front first): the one it names, if that is there; the one in front when it names none.
     pub fn named<'a>(near: &Value, windows: &'a [Win]) -> Option<&'a Win> {

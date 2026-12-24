@@ -9,17 +9,12 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
-import { memoryOf } from './memory.js'
 import { pluginOwnerError } from './hints.js'
 import { LXP_MAX_BYTES, MAX_PACKAGE_ENTRIES, METADATA_BYTES, PACKAGE_BYTES, SIGNATURE_FILE, decodeLxp, isRetiredPluginId, lxpBlocks, packagePath } from './lxp.js'
 
 const LEGACY_PACKAGE_BYTES = 32 * 1024 * 1024
 const MAX_TOOLS = 256
 const MAX_PENDING = 64
-/** A resident plugin's, whose calls may each wait for minutes. */
-const MAX_PENDING_RESIDENT = 256
-/** The longest a tool of a resident plugin may take: what a controller waits for a call (eleven minutes) less a margin. */
-const MAX_TOOL_MS = 600_000
 const PLUGIN_ID = /^[a-z][a-z0-9-]{0,63}$/
 const KEY_ID = /^[A-Za-z0-9_-]{1,128}$/
 const SHA256 = /^[a-f0-9]{64}$/
@@ -108,7 +103,7 @@ function validateManifest(manifest) {
     throw new Error('Invalid plugin runtime or entry')
   }
   if (modern) {
-    const { platforms, title, resources, settings, resident } = manifest
+    const { platforms, title, resources, settings } = manifest
     if (!Array.isArray(platforms) || !platforms.length || platforms.some(platform => !PLATFORMS.has(platform)) ||
         new Set(platforms).size !== platforms.length || (!script && !platforms.every(platform => platform.startsWith('win32-') === (extension === '.exe')))) {
       throw new Error('Invalid plugin platform declarations')
@@ -116,11 +111,6 @@ function validateManifest(manifest) {
     if ((title !== undefined && (typeof title !== 'string' || !title.trim() || title.length > 128 || /[\u0000-\u001f]/.test(title))) ||
         (resources !== undefined && typeof resources !== 'boolean') ||
         (settings !== undefined && typeof settings !== 'boolean')) throw new Error('Invalid plugin title, resources or settings declaration')
-    // Kept running by linxiq itself (residents.js). Its events go through linxiq/<name> requests, not through routes.
-    if (resident !== undefined && (!object(resident) || Object.keys(resident).some(field => field !== 'memoryMb') ||
-        !Number.isSafeInteger(resident.memoryMb) || resident.memoryMb < 32 || resident.memoryMb > 4096 || manifest.events?.length !== 0)) {
-      throw new Error('Invalid resident plugin declaration')
-    }
   }
   if (!Array.isArray(manifest.tools) || manifest.tools.length > MAX_TOOLS ||
       !manifest.tools.every(tool => object(tool) && matches(tool.name, NAME) && matches(tool.scope, NAME) &&
@@ -133,10 +123,7 @@ function validateManifest(manifest) {
       (tool.approval !== undefined && (tool.effect !== 'write' || !['draft', 'each'].includes(tool.approval))))) {
       throw new Error('Invalid plugin preparation or approval metadata')
     }
-    if (manifest.tools.some(({ timeoutMs }) => timeoutMs !== undefined &&
-      (!manifest.resident || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > MAX_TOOL_MS))) {
-      throw new Error('Invalid plugin tool time limit')
-    }
+    if (manifest.tools.some(({ timeoutMs }) => timeoutMs !== undefined)) throw new Error('Invalid plugin tool time limit')
   }
   if (!Array.isArray(manifest.events) || manifest.events.length > MAX_TOOLS ||
       !manifest.events.every(event => matches(event, NAME)) || new Set(manifest.events).size !== manifest.events.length) {
@@ -572,8 +559,6 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
   }
 }
 
-/** The methods linxiq and a resident plugin ask each other by. */
-const OURS = 'linxiq/'
 const rpcId = value => (typeof value === 'string' && value.length <= 256) || Number.isSafeInteger(value)
 const field = (value, limit) => typeof value === 'string' && value.length > 0 &&
   value.length <= limit && !/[\u0000-\u001f]/.test(value)
@@ -624,16 +609,11 @@ function awaitSignal(promise, signal) {
 /**
  * Start a trusted plugin's MCP server. Each child gets its own bounded RPC session.
  *
- * A resident plugin (manifest.resident) is a program of linxiq itself and differs in this: `spawn` starts it as linxiq
- * runs, not in the person's session; its tools may take minutes, and one that takes too long or is cancelled does not
- * end it (a ping every so often tells whether it still answers); it is started again when it holds more memory than
- * its manifest allows; it asks linxiq things with linxiq/<name> requests (`methods`), and linxiq it (ask, tell); and it
- * is told to end, by the end of its stdin, before it is killed.
  */
 export function createPluginRunner({
   entry, manifest, home, configFile, verifyEntry, onEvent, onResourceNotification, onStatus, onStderr = () => {}, onExit = () => {}, bindings = [], requestTimeoutMs = 5_000, callTimeoutMs = 30_000,
   resourceTimeoutMs = 15_000, eventTimeoutMs = 15_000, restartBaseMs = 250, restartMaxMs = 30_000, maxLineBytes = 1024 * 1024,
-  spawn = desktopSpawn, methods = {}, measure = memoryOf, memoryEveryMs = 30_000, pingEveryMs = 30_000, stopMs = 4_000,
+  spawn = desktopSpawn,
 }) {
   validateManifest(manifest)
   checkPlatform(manifest)
@@ -642,8 +622,7 @@ export function createPluginRunner({
     throw fail('PLUGIN_INTEGRITY', 'Version 2 plugins require a verified absolute entry')
   }
   const pluginId = manifest.id
-  const resident = modern ? manifest.resident : undefined
-  const maxPending = resident ? MAX_PENDING_RESIDENT : MAX_PENDING
+  const maxPending = MAX_PENDING
   const usesResources = modern && manifest.resources === true
   const allowed = new Map(manifest.tools.map(({ name, scope, effect, prepares, approval, timeoutMs }) => [name, { name, scope, effect,
     ...(modern && timeoutMs !== undefined && { timeoutMs }), ...(modern && prepares !== undefined && { prepares }), ...(modern && approval !== undefined && { approval }),
@@ -658,7 +637,7 @@ export function createPluginRunner({
     LINXIQ_PLUGIN_HOME: workingDirectory,
     LINXIQ_PLUGIN_CONFIG: configFile ? resolve(configFile) : join(workingDirectory, 'config.json'),
   }
-  const limits = [requestTimeoutMs, callTimeoutMs, resourceTimeoutMs, eventTimeoutMs, restartBaseMs, restartMaxMs, memoryEveryMs, pingEveryMs, stopMs]
+  const limits = [requestTimeoutMs, callTimeoutMs, resourceTimeoutMs, eventTimeoutMs, restartBaseMs, restartMaxMs]
   if (limits.some(value => !Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) ||
       restartMaxMs < restartBaseMs || !Number.isSafeInteger(maxLineBytes) || maxLineBytes < 256 || maxLineBytes > 4 * 1024 * 1024) {
     throw new Error('Invalid plugin runner limits')
@@ -687,9 +666,6 @@ export function createPluginRunner({
     if (session !== current) return
     session = undefined
     clearTimeout(current.lateTimer)
-    clearInterval(current.memoryTimer)
-    clearInterval(current.pingTimer)
-    for (const asking of current.asked.values()) asking.abort(error)
     for (const request of current.requests.values()) request.reject(error)
     for (const timer of current.events.values()) clearTimeout(timer)
     current.events.clear()
@@ -754,13 +730,12 @@ export function createPluginRunner({
         const error = writes ? fail('PLUGIN_WRITE_UNKNOWN', 'Plugin write was interrupted; its result is unknown') : cancelled()
         finish(reject, error)
         cancel('Cancelled by the caller')
-        if (writes && !resident) stop(current, error)
+        if (writes) stop(current, error)
       }
       const timer = setTimeout(() => {
         const error = fail('PLUGIN_TIMEOUT', `Plugin ${method} timed out`)
         finish(reject, error)
-        if (resident && current.tools && method !== 'ping') cancel('No answer in time')
-        else retire(current, error, id)
+        retire(current, error, id)
       }, timeoutMs)
       current.requests.set(id, {
         writes,
@@ -772,46 +747,12 @@ export function createPluginRunner({
     })
   }
 
-  /** A linxiq/<name> request of a resident plugin. It may take as long as it needs, and ends with the process or a notifications/cancelled. */
-  function handleAsked(current, { id, method, params }) {
-    const name = method.slice(OURS.length), run = Object.hasOwn(methods, name) ? methods[name] : undefined
-    const asking = new AbortController()
-    if (id !== undefined) {
-      if (!run) { reply(current, id, { error: { code: -32601, message: 'Method not found' } }); return }
-      if (current.asked.has(id)) throw fail('PLUGIN_PROTOCOL', 'Plugin reused a pending request id')
-      if (current.asked.size >= maxPending) { reply(current, id, { error: { code: -32000, message: 'Too many pending requests' } }); return }
-      current.asked.set(id, asking)
-    } else if (!run) return
-    const done = value => {
-      if (id === undefined || current.asked.get(id) !== asking) return
-      current.asked.delete(id)
-      if (session !== current) return
-      try { send(current, { id, ...value }) } catch (error) {
-        // Too long, or nothing that can be written: no reason to end the program.
-        reply(current, id, { error: { code: -32000, message: error.code === 'PLUGIN_MESSAGE_LIMIT' ? 'The answer is too long for one message' : 'The answer cannot be sent' } })
-      }
-    }
-    // Its own words go back: this program is linxiq's.
-    Promise.resolve().then(() => run(params ?? {}, { pluginId, signal: asking.signal })).then(
-      result => done({ result: object(result) ? result : { value: result ?? null } }),
-      error => done({ error: { code: -32000, message: String(error?.message ?? error).slice(0, 1000), ...(typeof error?.code === 'string' && { data: { code: error.code } }) } }))
-  }
-
   function reply(current, id, value) {
     if (session !== current) return
     try { send(current, { id, ...value }) } catch (error) { stop(current, error) }
   }
 
   function handlePluginRequest(current, { id, method, params }) {
-    if (resident && current.initialized) {
-      if (method.startsWith(OURS)) { handleAsked(current, { id, method, params }); return }
-      if (method === 'notifications/cancelled' && object(params)) {
-        const asking = current.asked.get(params.requestId)
-        current.asked.delete(params.requestId)
-        asking?.abort(cancelled())
-        return
-      }
-    }
     if (id === undefined) {
       if (!current.initialized || !onResourceNotification) return
       if (method === 'notifications/resources/updated' && object(params) && field(params.uri, 1024)) {
@@ -938,8 +879,7 @@ export function createPluginRunner({
   async function discover(current) {
     const initialized = await request(current, 'initialize', {
       protocolVersion: PROTOCOL,
-      // How a resident program knows that it runs as one, and what it may ask (an older linxiq runs it like any plugin).
-      capabilities: resident ? { experimental: { 'linxiq.com/resident': { memoryMb: resident.memoryMb, methods: Object.keys(methods) } } } : {},
+      capabilities: {},
       clientInfo: { name: 'linxiq-plugin-runner', version: '1' },
     }, requestTimeoutMs)
     if (!object(initialized) || !PROTOCOL_VERSIONS.has(initialized.protocolVersion) || !object(initialized.capabilities) ||
@@ -969,24 +909,6 @@ export function createPluginRunner({
     return shaped(current, object(result), result, 'Invalid plugin resource response')
   }
 
-  /** Looks after a resident program while it runs: whether it still answers, and the memory it holds. */
-  function watch(current) {
-    current.pingTimer = setInterval(() => {
-      request(current, 'ping', {}, resourceTimeoutMs).catch(() => { /* No answer retires it; any answer is a sign of life. */ })
-    }, pingEveryMs).unref()
-    let measuring = false
-    current.memoryTimer = setInterval(async () => {
-      if (measuring || !current.child.pid) return
-      measuring = true
-      const bytes = await Promise.resolve(measure(current.child.pid)).catch(() => undefined)
-      measuring = false
-      if (bytes > resident.memoryMb * 1024 * 1024) {
-        clearInterval(current.memoryTimer)
-        retire(current, fail('PLUGIN_MEMORY', `Plugin holds ${Math.round(bytes / 1024 / 1024)} MB, more than its limit of ${resident.memoryMb} MB`))
-      }
-    }, memoryEveryMs).unref()
-  }
-
   async function bindResources(current, resources) {
     function accepted(result) { return object(result) && result.ok !== false && result.accepted !== false }
     const result = await resourceRequest(current, 'plugins/bind', { resources }, {
@@ -1014,12 +936,11 @@ export function createPluginRunner({
       if (lifetime.signal.aborted) throw lifetime.signal.reason
       const spawnCwd = native ? dirname(executable) : workingDirectory
       checkWindowsExecutablePaths(executable, spawnCwd)
-      const heap = resident ? [`--max-old-space-size=${resident.memoryMb}`] : []
-      const child = spawn(native ? executable : process.execPath, native ? [] : [...heap, executable], {
+      const child = spawn(native ? executable : process.execPath, native ? [] : [executable], {
         cwd: spawnCwd, env, exactEnv: true, shell: false,
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, person: true,
       })
-      current = { child, requests: new Map(), events: new Map(), asked: new Map(), late: new Map(), nextId: 0 }
+      current = { child, requests: new Map(), events: new Map(), late: new Map(), nextId: 0 }
       session = current
       const done = new Promise(resolve => child.once('close', resolve))
       children.add(done)
@@ -1030,7 +951,6 @@ export function createPluginRunner({
       if (session !== current) throw fail('PLUGIN_UNAVAILABLE', 'Plugin session is unavailable')
       current.tools = tools
       current.readyAt = Date.now()
-      if (resident) watch(current)
       status('ready', { tools: structuredClone([...current.tools.values()]), resources: current.resourceCapabilities ? structuredClone(current.resourceCapabilities) : null })
       return current
     } catch (error) {
@@ -1124,18 +1044,6 @@ export function createPluginRunner({
       return shaped(current, object(result) && (Array.isArray(result.content) || result.content === undefined && object(result.structuredContent)) &&
         (result.isError === undefined || typeof result.isError === 'boolean'), result, 'Invalid plugin tool result')
     },
-    /** A linxiq/<name> request of linxiq's own to a resident plugin. */
-    async ask(name, params = {}, { signal, timeoutMs = callTimeoutMs } = {}) {
-      if (!resident) throw fail('PLUGIN_NOT_RESIDENT', 'Only a resident plugin takes requests of linxiq')
-      if (!matches(name, NAME) || !object(params)) throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid request to a plugin')
-      if (signal?.aborted) throw cancelled()
-      return request(await awaitSignal(startSession(), signal), OURS + name, params, timeoutMs, { signal })
-    },
-    /** A linxiq/<name> notification to a resident plugin; false while it does not run. */
-    tell(name, params = {}) {
-      if (!resident || !session?.tools || !matches(name, NAME) || !object(params)) return false
-      try { send(session, { method: OURS + name, params }); return true } catch { return false }
-    },
     resourceCapabilities() {
       return session?.resourceCapabilities ? structuredClone(session.resourceCapabilities) : null
     },
@@ -1185,13 +1093,13 @@ export function createPluginRunner({
         await booting?.catch(() => {})
         let timer
         try {
-          await Promise.race([Promise.all(children), new Promise(resolve => { timer = setTimeout(resolve, 1_000 + (resident ? stopMs : 0)).unref() })])
+          await Promise.race([Promise.all(children), new Promise(resolve => { timer = setTimeout(resolve, 1_000).unref() })])
         } finally { clearTimeout(timer) }
       })
       const error = fail('PLUGIN_CLOSED', 'Plugin runner is closed')
       lifetime.abort(error)
       clearTimeout(restartTimer)
-      if (session) stop(session, error, resident ? stopMs : 0)
+      if (session) stop(session, error)
       status('closed')
       return closing
     },

@@ -30,7 +30,7 @@ createInterface({input:process.stdin}).on('line', line=>{
 
 for (const shared of [true, false]) test('两台真实客户端：'+(shared?'守护进程':'独立 MCP')+' 复用原连接等待，唤醒后前台继续使用', {skip, timeout:120000}, async t => {
   process.env.LINXIQ_CHECKOUT = process.cwd()
-  const {world} = await import(pathToFileURL(join(root,'tests/company-client-fixture.mjs')).href)
+  const {world} = await import(pathToFileURL(join(root,'tests/client-fixture.mjs')).href)
   const w = await world(t,{vault:false})
   const source = w.computer('Source'), reader = w.computer('Reader')
   await source.pair()

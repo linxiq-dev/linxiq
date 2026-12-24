@@ -399,7 +399,6 @@ test('taking the key or secrets away requires the password against the local key
     const server = fakeServer('a long enough password')
     const desk = computer(dir, 'desk', server)
     await desk.enable('a long enough password')
-    assert.equal(typeof desk.unlockWithPasskey, 'undefined')
     await assert.rejects(desk.confirmPerson({}), { code: 'PASSWORD_REQUIRED' })
     assert.ok(await desk.confirmPerson({ password: 'a long enough password' }))
     // A password lock the Server swapped for one of a key it chose: not this vault's key.

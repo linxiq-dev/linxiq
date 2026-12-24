@@ -60,7 +60,7 @@ function httpOrigin(value) {
   } catch { /* not an absolute web address */ }
 }
 
-/** The account's own web console, discovered the same way as for passkeys. The browser gets no local credentials. */
+/** The account's own web console, discovered from the Server. The browser gets no local credentials. */
 export function createAccessCenter({ account, read, open }) {
   let active
   function scope() {
@@ -151,7 +151,7 @@ export function createDesktopWindow({ storage, home, viewer, control, service, l
         status: {
           name: status.name, version: status.version, server: status.server, account: status.account, configured: status.configured,
           accountRequired: status.accountRequired, online: status.online, reconnecting: status.reconnecting, paused: status.paused,
-          desktop:status.desktop, switches: status.switches, hud: status.hud, pet: status.pet, update: status.update, controllers: status.controllers, blocked: status.blocked,
+          desktop:status.desktop, switches: status.switches, hud: status.hud, update: status.update, controllers: status.controllers, blocked: status.blocked,
           // General settings needs the per-Agent block list. Do not send recent drawings or their contents.
           canvas: { refused: (status.canvas?.refused ?? []).map(({ owner, name }) => ({ owner, name })) },
           deviceContinuity: status.deviceContinuity, guest: status.guest === true,
@@ -311,13 +311,6 @@ export function createDesktopWindow({ storage, home, viewer, control, service, l
           }
           case 'assist-end-remote': await run('assistEndRemote', { grantId: String(request.grantId ?? '') }); break
           case 'assist-decide': await run('assistDecide', { requestId: String(request.requestId ?? ''), allow: request.allow === true }); break
-          case 'pet': {
-            const action = request.key
-            if (lab || !['enabled', 'download', 'remove'].includes(action) ||
-              (action === 'enabled' && typeof request.enabled !== 'boolean')) throw new Error('桌宠操作不可用')
-            await run('pet', { [action]: action === 'enabled' ? request.enabled : true })
-            break
-          }
           case 'activity': result = await recentActivity(home); break
           case 'logs': result = join(home, 'logs'); break
           default: throw new Error('未知的窗口操作')

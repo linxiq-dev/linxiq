@@ -1,9 +1,8 @@
 /**
- * Where the web console is, as the browsers have it: https://linxiq.example. What a passkey signs names that address, and
- * a computer may well be signed in at another one of the same Server (its IP address, an older name). So the Server is
- * asked, and what it says is kept for a while; while it does not answer, what it said last, or where this computer is
- * signed in. It is believed in this: whoever runs the Server serves the pages there too, and a passkey made for another
- * address has another key, which nobody here agreed to.
+ * Where the web console is, as the browsers have it: https://linxiq.example. A computer may well be signed in at
+ * another address of the same Server (its IP address, an older name). So the Server is asked, and what it says is kept
+ * for a while; while it does not answer, what it said last, or where this computer is signed in. It is believed in
+ * this: whoever runs the Server serves the pages there too.
  */
 const KEEP_MS = 10 * 60_000
 
