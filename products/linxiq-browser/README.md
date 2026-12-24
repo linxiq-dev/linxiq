@@ -1,6 +1,6 @@
 # linxiq browser extension (灵栖)
 
-Part of its computer's linxiq (docs/device-connectors.md 5.3, 2026-11-27): no sign-in or Remote identity of its own.
+Part of its computer's linxiq (2026-11-27): no sign-in or Remote identity of its own.
 linxiq installs it into each browser profile on the computer (its tray's 浏览器 window) and the browser becomes a
 connector of that computer, `browser:<id>`; controllers reach it through the computer (named "<computer>/<browser>",
 example-pc/Edge), under the computer's owner switches, pause, record and screen arbitration.
@@ -25,7 +25,7 @@ example-pc/Edge), under the computer's owner switches, pause, record and screen 
   for capitals and shifted symbols, Chinese through an input method's composition (key 229); scrolling turns the wheel.
   A fill takes a few seconds at most: a text that cannot be typed within about three (some 25 characters, or a dozen
   Chinese ones) is pasted in one piece, and typing that a page holds up goes in at once after five; only `perKey` types on
-  however long it takes. Pace `fast` is the old instant input. Why: linxiq-remote docs/browser-bot-detection-2026-12-13.md.
+  however long it takes. Pace `fast` is the old instant input.
   A page that takes one event slower than 600 ms gets the rest at once, and a human-pace fill that changed nothing is
   filled as fast does.
 - What covers a target (a dialog just answered, fading out) gets 2.5 s to go before an action is refused; nothing is ever
