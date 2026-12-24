@@ -12,7 +12,6 @@ function walk(directory) {
   for (const item of readdirSync(directory, { withFileTypes: true })) {
     if (skipped.has(item.name) || item.name === '.env' || item.name.startsWith('.env.') && item.name !== '.env.example') continue
     const file = join(directory, item.name)
-    if (relative(repositoryRoot, file) === 'products/linxiq-android/.gradle' || relative(repositoryRoot, file) === 'products/linxiq-android/app/build') continue
     if (item.isDirectory()) walk(file)
     else if (item.isFile()) files.push(file)
   }
