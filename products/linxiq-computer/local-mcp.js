@@ -281,7 +281,7 @@ const PLUGIN_EVENTS_TOOL = {
     additionalProperties: false,
   },
 }
-const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'show_card', 'devices', 'assist', 'browser_profiles', 'proxies', 'conventions', 'preview', 'feedback', 'plugin_events', 'wechat_watch', 'company', 'online'])
+const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'show_card', 'devices', 'assist', 'browser_profiles', 'proxies', 'conventions', 'preview', 'feedback', 'plugin_events', 'wechat_watch', 'online'])
 const ASSIST_TOOL = {
   name: ASSIST,
   description: [

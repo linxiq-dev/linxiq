@@ -51,7 +51,6 @@
 接收方可以是：
 
 - 账号里的某个 Agent（`peer:<设备 ID>`），需要后台唤醒时用 [`linxiq plugin wait`](plugin-listen.md) 等一条，写入标准输出后签收。用 `link_plugin_events` 批量领取时，下一次灵栖调用才算签收。未签收的投递可重试。
-- 账号里的某家 AI 公司（`company:<公司编号>`）。灵栖把事件送过去，公司按自己的“例行工作”决定开不开活；公司收下，或者它不在、封好存下了，才算签收。见 [AI 公司](../ai-team.md#自己开活)；
 - 本机配置的其他接收方（[主控适配器](plugin-controllers.md)、[MCP 事件](plugin-mcp-events.md)）。
 
 开始接收之前发生的事件不会补发。取消选中某项内容时，还没交出去的事件一起作废。

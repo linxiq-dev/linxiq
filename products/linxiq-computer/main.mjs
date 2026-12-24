@@ -1953,7 +1953,7 @@ async function start() {
   }
   // Personal workspace root for local ACP Agents (executionPrograms, WeChat wake and native Agent page).
   const agentFolders = personalWorkspace(() => SERVICE ? desktopSession()?.localAppData : homedir(),
-    () => settings.agentWorkspaces?.[deviceSession().scope] ?? settings.companyWorkspaces?.[deviceSession().scope])
+    () => settings.agentWorkspaces?.[deviceSession().scope])
   const deviceAgentPolicy = async (message = {}) => {
     const session = deviceSession()
     if (!session.current()) throw new Error('请先登录灵栖并保持设备在线。')
