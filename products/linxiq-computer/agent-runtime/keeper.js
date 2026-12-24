@@ -55,10 +55,6 @@ const checkedRef = value => {
   if (typeof value !== 'string' || !value.trim() || value.trim().length > MAX_REF || /[\u0000-\u001f\u007f]/.test(value)) throw failure(`ref: 1–${MAX_REF} characters on one line`, 'INVALID')
   return value.trim()
 }
-/** Retired legacy session records must never re-enter normal personal recovery. */
-const isRetiredSession = record => Boolean(record?.companyGrant || record?.work ||
-  (typeof record?.ref === 'string' && record.ref.startsWith('company-run:')) ||
-  (Array.isArray(record?.requests) && record.requests.some(one => typeof one?.id === 'string' && /^(?:company-run:|company\/)/.test(one.id))))
 function checkedLimits(given) {
   const limits = Object.fromEntries(Object.keys(LIMITS).filter(name => given[name] !== undefined).map(name => [name, given[name]]))
   for (const [name, value] of Object.entries(limits)) if (!Number.isInteger(value) || value < 1 || value > LIMITS[name]) throw failure(`${name}: a whole number from 1 to ${LIMITS[name]}`, 'INVALID')
@@ -160,7 +156,7 @@ export function createKeeper({ home, version, builtinKeys = {}, environment, ada
       const file = join(root, id, 'session.json')
       let record
       try { record = JSON.parse(readFileSync(file, 'utf8')) } catch { continue }
-      if (record.updatedAt < now() - KEEP_MS || isRetiredSession(record)) { rmSync(join(root, id), { recursive: true, force: true }); continue }
+      if (record.updatedAt < now() - KEEP_MS) { rmSync(join(root, id), { recursive: true, force: true }); continue }
       const cut = ['starting', 'running', 'waiting'].includes(record.state)
       const session = keep(record, list.find(item => item.id === record.agent) ?? { id: record.agent, name: record.agent })
       if (cut) {

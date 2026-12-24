@@ -517,10 +517,6 @@ test('the Mac\'s vault guard keeps the key and the secrets: what reaches linxiq 
     assert.deepEqual(await secrets.values([await secrets.find('db')]), ['db-password-123'], 'only one the person allowed in commands')
     await secrets.saveBatch([{ name: 'mimo-imported', kind: 'api-key', value: 'mimo-secret-123', hosts: ['token-plan-cn.xiaomimimo.com'], command: true }], { imported: true })
     assert.deepEqual(await secrets.values([await secrets.find('mimo-imported')]), ['mimo-secret-123'], 'imported secret explicitly allowed in commands')
-    // Legacy company.* items remain strictly withheld from direct read/write access in the guard.
-    const legacyItem = 'company.5f16a03b-04bf-479a-8a76-ff9835a562f0'
-    await assert.rejects(mac.read(legacyItem), { code: 'SECRET_WITHHELD' })
-    await assert.rejects(mac.call('write', { id: legacyItem, baseVersion: 0, value: {} }), { code: 'SECRET_WITHHELD' })
     // The KeePass file: only with the account password, made in the guard.
     await assert.rejects(mac.exportKeePass('a file password 123', 'not the password', [], []), { code: 'PASSWORD_INVALID' })
     const made = await mac.exportKeePass('a file password 123', 'a long enough password', [], [])

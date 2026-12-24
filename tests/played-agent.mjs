@@ -10,7 +10,7 @@ import { createKeeper } from '../products/linxiq-computer/agent-runtime/keeper.j
 
 const PROGRAM = fileURLToPath(new URL('./played-acp-agent.mjs', import.meta.url))
 
-/** → { dir, cwd, keeper, agent(play), forget(), again(), close() }; play as in company/tests/host-contract.mjs. */
+/** → { dir, cwd, keeper, agent(play), forget(), again(), close() }. */
 export async function playedAgent({ agents = agent => [agent], ...options } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'lxp-'))), cwd = join(dir, 'work'), socket = join(dir, 'play.sock'), known = new Set()
   mkdirSync(cwd)

@@ -23,10 +23,9 @@ import { createDestinations } from './destinations.js'
 import { exactAgentSource, isWake, sourceKey, validWake } from './event-router.js'
 import { pluginOwnerError, pluginOwnerHint, pluginResourceDiagnostics } from './hints.js'
 import { createPluginLog } from './log.js'
-import { isRetiredPluginId } from './lxp.js'
 import { createWrites, writeName } from './writes.js'
 import { bindingFor, bindingsOf, check, checkBindings, checkPluginPolicy, digest, displayText, emptyPolicy, isId as id, isObject as obj,
-  isPluginId as pluginId, resourceKey, ruleScope, stripRetiredPolicy, withoutAccess } from './policy.js'
+  isPluginId as pluginId, resourceKey, ruleScope, withoutAccess } from './policy.js'
 import { applyHostChange, isHostChange, managedPage, ownPage, plainPage, sharedSections } from './settings-page.js'
 import { lookupPluginDirectory } from '../plugin-access-sync.js'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
@@ -743,7 +742,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       const manifests = store.list({ onUnavailable(key, { code } = {}) {
         if (!pluginId(key)) return
         unavailable.set(key, code === 'PLUGIN_UNTRUSTED_SIGNER' ? code : 'PLUGIN_INVALID_REVISION')
-      } }).filter(manifest => !isRetiredPluginId(manifest.id))
+      } })
       policy = withoutAccess(next, unavailable)
       if (persisted && !isDeepStrictEqual(next, policy)) persist(policy)
       const active = new Set(enabled() ? policy.enabled : [])
@@ -921,15 +920,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   const start = () => serial(async () => {
     if (existsSync(file)) {
       const raw = JSON.parse(readFileSync(file, 'utf8'))
-      const cleaned = stripRetiredPolicy(raw)
-      const checked = checkPluginPolicy(cleaned)
-      await load(checked, { persisted: true })
-      if (!isDeepStrictEqual(raw, cleaned)) persist(policy)
+      await load(checkPluginPolicy(raw), { persisted: true })
     } else await load(emptyPolicy())
   })
   /** The person allowed an Agent's writes with a plugin (bridge.js, after they confirmed on their account). Nothing running stops for it. */
   const admitWriter = ({ pluginId: key, peerId, scopes, by }) => serial(async () => {
-    if (isRetiredPluginId(key)) throw pluginOwnerError('PLUGIN_RETIRED')
     const item = instances.get(key)
     check(item && id(peerId) && Array.isArray(scopes), denied)
     // Only what they were asked about, and only as far as the plugin still declares it.
@@ -963,7 +958,6 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const { method, params = {}, id: rpcId } = message
     if (rpcId === undefined) return null
     const key = connector.slice(7)
-    if (isRetiredPluginId(key)) throw pluginOwnerError('PLUGIN_RETIRED')
     if (key === 'events') {
       const routes = destinations
       if (method === 'events/cancel') {
@@ -1259,13 +1253,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       check(typeof params.sourceDir === 'string' && isAbsolute(params.sourceDir))
       const inspected = store.inspect(params.sourceDir, { receipt:true })
       key = inspected.manifest.id
-      if (isRetiredPluginId(key)) throw pluginOwnerError('PLUGIN_RETIRED')
-      expectedDigest = inspected.digest
+        expectedDigest = inspected.digest
       check(pluginId(key) && inspected.manifest.tools.every(t => t.name.startsWith(key + '_')), '插件名或工具前缀不合法')
       // The same publisher's other version keeps what the person decided. A write scope it adds is asked when first used.
       keeps = !unavailable.has(key) && store.samePublisher?.(key, params.sourceDir, expectedDigest) === true
     } else {
-      if (action === 'rollback' && isRetiredPluginId(key)) throw pluginOwnerError('PLUGIN_RETIRED')
       check(pluginId(key))
     }
     if (action === 'rollback' && !canRollback(key)) throw pluginOwnerError('PLUGIN_NO_ROLLBACK')
@@ -1329,7 +1321,6 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   async function admin(action, params = {}) {
     check(!stopped && obj(params))
-    if (isRetiredPluginId(params.id) || isRetiredPluginId(params.pluginId)) throw pluginOwnerError('PLUGIN_RETIRED')
     if (action === 'status') return status()
     if (action === 'resources' && params.directory === true) {
       return lookupPluginDirectory(params.id, await discover(params.id, false, true))

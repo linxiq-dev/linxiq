@@ -35,7 +35,7 @@ export function wakeFingerprint(rule) {
 }
 const isFetched = targetId => isPeer(targetId) || isWake(targetId)
 const isDrop = targetId => targetId === 'drop'
-const validTarget = value => isDrop(value) || (id(value) && (!isPeer(value) || id(value.slice(5))) && !value.startsWith('company:'))
+const validTarget = value => isDrop(value) || (id(value) && (!isPeer(value) || id(value.slice(5))))
 const validTime = value => Number.isSafeInteger(value) && value >= 0
 // A conversation is scoped to its plugin, event, account and exact resource.
 // Group senders share a conversation; notifications to unrelated sinks do not.

@@ -4,8 +4,6 @@ export const SIGNATURE_FILE = 'plugin.signature.json'
 export const PACKAGE_BYTES = 128 * 1024 * 1024
 export const METADATA_BYTES = 256 * 1024
 export const MAX_PACKAGE_ENTRIES = 1024
-export const RETIRED_PLUGIN_IDS = Object.freeze(new Set(['company', 'linxiq-company']))
-export const isRetiredPluginId = id => typeof id === 'string' && RETIRED_PLUGIN_IDS.has(id.toLowerCase())
 
 export function packagePath(path) {
   return typeof path === 'string' && path.length <= 240 && path.split('/').every(part =>

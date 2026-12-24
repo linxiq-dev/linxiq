@@ -336,14 +336,3 @@ test('默认路由（fallback）与按会话自定义路由、屏蔽（drop）�
   assert.equal(await router.poll('agent-vip'), null)
 })
 
-test('已退役的 company: 路由目标一律拒绝且不入队', async t => {
-  const { make } = await workspace(t)
-  const router = make({
-    rules: [
-      rule('c1', 'company:0a1b2c3d-0000-4000-8000-000000000001'),
-      rule('c2', 'company:nonsense'),
-    ],
-    deliver: async () => assert.fail('retired company target must never deliver'),
-  })
-  assert.equal((await router.publish(event())).reason, 'unmatched')
-})

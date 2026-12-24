@@ -17,7 +17,6 @@
 import { createHash } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { isWake, normalizeRule } from './event-router.js'
-import { isRetiredPluginId } from './lxp.js'
 
 const RESERVED = ['events', 'computer', 'browser', 'command', 'files', 'services', 'devices', 'assist', 'conventions', 'preview', 'feedback', 'show']
 const TARGET_TYPES = ['codex', 'workspace-agent', 'webhook', 'dsh', 'mcp-events']
@@ -25,7 +24,7 @@ const RULE_FIELDS = ['id', 'pluginId', 'name', 'accountId', 'chatId', 'targetId'
 const LIMIT = 512
 
 export const isId = value => typeof value === 'string' && /^[^\s\p{C}]{1,256}$/u.test(value)
-export const isPluginId = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(value) && !RESERVED.includes(value) && !isRetiredPluginId(value)
+export const isPluginId = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(value) && !RESERVED.includes(value)
 export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 export const check = (ok, reason = '插件配置或请求无效') => { if (!ok) throw new Error(reason) }
 export const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex')
@@ -56,30 +55,6 @@ function current(input) {
   if (isObject(policy.bindings)) {
     policy.bindings = Object.fromEntries(Object.entries(policy.bindings).map(([key, bindings]) =>
       [key, Array.isArray(bindings) ? bindings.filter(binding => binding?.kind === undefined) : bindings]))
-  }
-  return policy
-}
-
-/** Strip legacy retired plugins and retired routes from an existing on-disk policy during upgrade. */
-export function stripRetiredPolicy(input) {
-  if (!isObject(input)) return input
-  const policy = { ...input }
-  if (isObject(policy.configs)) {
-    policy.configs = Object.fromEntries(Object.entries(policy.configs).filter(([key]) => !isRetiredPluginId(key)))
-  }
-  if (isObject(policy.bindings)) {
-    policy.bindings = Object.fromEntries(Object.entries(policy.bindings).filter(([key]) => !isRetiredPluginId(key)))
-  }
-  if (Array.isArray(policy.enabled)) {
-    policy.enabled = policy.enabled.filter(key => !isRetiredPluginId(key))
-  }
-  if (Array.isArray(policy.writers)) {
-    policy.writers = policy.writers.filter(writer => !isRetiredPluginId(writer?.pluginId))
-  }
-  if (Array.isArray(policy.rules)) {
-    policy.rules = policy.rules.filter(rule => !isRetiredPluginId(rule?.pluginId) &&
-      !(typeof rule?.targetId === 'string' && rule.targetId.startsWith('company:')) &&
-      !(typeof rule?.id === 'string' && rule.id.startsWith('resident-wx-')))
   }
   return policy
 }

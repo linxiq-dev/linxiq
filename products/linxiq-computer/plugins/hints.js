@@ -14,7 +14,6 @@ const ownerHints = Object.freeze({
   PLUGIN_TIMEOUT: '插件应答超时。请确认目标应用可见，稍后重试。',
   PLUGIN_PLATFORM_UNSUPPORTED: '此插件不支持当前系统。请在支持的设备上安装。',
   PLUGIN_PATH_TOO_LONG: '插件安装路径超过 Windows 最大长度限制（260 字符），请将灵栖数据目录移至较短路径后重试。',
-  PLUGIN_RETIRED: '该插件已下线，不再支持安装、更新、恢复或运行。',
   PLUGIN_PROTOCOL: '插件返回的格式不受支持，请更新插件后重试。',
   PLUGIN_INTEGRITY: '插件文件未通过完整性校验，请从插件中心重新安装。',
   PLUGIN_UNTRUSTED_SIGNER: '旧版插件签名不再受信。请从插件中心重新安装，然后重新设置。',

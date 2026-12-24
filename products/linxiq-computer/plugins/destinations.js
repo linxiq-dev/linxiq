@@ -38,7 +38,7 @@ function configuredDestinations(targets, rules, env) {
   const byId = new Map()
   for (const target of targets) {
     if (typeof target?.id !== 'string' || target.id.length > 256 || !TARGET_ID.test(target.id) ||
-        /^(?:peer|company|wake):/.test(target.id) || !TYPES.has(target.type) || byId.has(target.id)) {
+        /^(?:peer|wake):/.test(target.id) || !TYPES.has(target.type) || byId.has(target.id)) {
       throw new TypeError('Invalid or duplicate plugin destination')
     }
     byId.set(target.id, structuredClone(target))

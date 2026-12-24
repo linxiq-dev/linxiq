@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url'
 import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 import { pluginOwnerError } from './hints.js'
-import { LXP_MAX_BYTES, MAX_PACKAGE_ENTRIES, METADATA_BYTES, PACKAGE_BYTES, SIGNATURE_FILE, decodeLxp, isRetiredPluginId, lxpBlocks, packagePath } from './lxp.js'
+import { LXP_MAX_BYTES, MAX_PACKAGE_ENTRIES, METADATA_BYTES, PACKAGE_BYTES, SIGNATURE_FILE, decodeLxp, lxpBlocks, packagePath } from './lxp.js'
 
 const LEGACY_PACKAGE_BYTES = 32 * 1024 * 1024
 const MAX_TOOLS = 256
@@ -78,10 +78,6 @@ const matches = (value, pattern) => typeof value === 'string' && pattern.test(va
 const hash = value => createHash('sha256').update(value).digest('hex')
 const fail = (code, message) => Object.assign(new Error(message), { code })
 
-function rejectRetired(id) {
-  if (isRetiredPluginId(id)) throw pluginOwnerError('PLUGIN_RETIRED')
-}
-
 function checkId(id) {
   if (!matches(id, PLUGIN_ID) || !packagePath(id)) throw new Error('Invalid plugin id')
   return id
@@ -91,7 +87,6 @@ function validateManifest(manifest) {
   if (!object(manifest) || ![1, 2].includes(manifest.manifestVersion)) throw new Error('Invalid plugin manifest version')
   const modern = manifest.manifestVersion === 2
   checkId(manifest.id)
-  rejectRetired(manifest.id)
   if (!matches(manifest.version, VERSION) || manifest.version.length > 100 || !packagePath(manifest.entry)) {
     throw new Error('Invalid plugin version or entry')
   }
@@ -454,7 +449,6 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
   }
 
   function resolvePlugin(id, { pinLegacy = false } = {}) {
-    rejectRetired(id)
     const state = readState(id)
     if (pinLegacy && state?.current && state.legacyPublisher === undefined) {
       return mutate(id, locked => resolvedVersion(id, locked, true))
@@ -463,7 +457,6 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
   }
 
   function rollbackRevision(id, state) {
-    rejectRetired(id)
     if (!state?.previous) throw new Error('No previous plugin revision')
     const pack = verifyRevision(id, state.previous)
     checkPlatform(pack.manifest)
@@ -480,7 +473,6 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
       return receipt ? { manifest, digest } : manifest
     },
     samePublisher(id, source, expectedDigest) {
-      if (isRetiredPluginId(id)) return false
       try {
         const state = readState(id)
         if (!state?.current) return false
@@ -491,10 +483,8 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
       } catch { return false }
     },
     install(source, { expectedId, expectedDigest } = {}) {
-      if (expectedId !== undefined) rejectRetired(expectedId)
       const pack = verifyPackage(resolve(source), keys)
       const { manifest, digest } = pack
-      rejectRetired(manifest.id)
       checkPlatform(manifest)
       if (expectedId !== undefined && manifest.id !== checkId(expectedId)) throw new Error('Plugin id does not match expected package')
       if (expectedDigest !== undefined && digest !== expectedDigest) throw fail('PLUGIN_SOURCE_CHANGED', 'Plugin source changed after inspection')
@@ -513,7 +503,7 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
       for (const file of readdirSync(states).sort()) {
         if (extname(file) !== '.json') continue
         const id = basename(file, '.json')
-        if (!matches(id, PLUGIN_ID) || !packagePath(id) || isRetiredPluginId(id)) continue
+        if (!matches(id, PLUGIN_ID) || !packagePath(id)) continue
         try {
           const plugin = resolvePlugin(id)
           if (plugin) installed.push(plugin.manifest)
@@ -525,7 +515,7 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
       return installed
     },
     matchesArchive(id, sha256) {
-      if (!matches(sha256, SHA256) || isRetiredPluginId(id)) return false
+      if (!matches(sha256, SHA256)) return false
       try {
         const state = readState(id)
         if (!state?.current) return false
@@ -535,7 +525,6 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
       } catch { return false }
     },
     canRollback(id) {
-      if (isRetiredPluginId(id)) return false
       try { rollbackRevision(id, readState(id)); return true } catch { return false }
     },
     remove(id) {
@@ -548,7 +537,6 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
       })
     },
     rollback(id) {
-      rejectRetired(id)
       return mutate(id, state => {
         const { manifest, legacyPublisher } = rollbackRevision(id, state)
         writeFileAtomic(stateFile(id), JSON.stringify({ current: state.previous, previous: state.current, legacyPublisher }))

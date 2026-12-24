@@ -30,13 +30,13 @@ export async function runOwnedAgent({ params, peer, signal, runtime, policy, pro
   }
   if (params.action === 'sessions' && !params.history) {
     const result = await run(request)
-    return { ...result, sessions: result.sessions.filter(session => allowed.has(session.agent) && !session.ref?.startsWith('company-run:')) }
+    return { ...result, sessions: result.sessions.filter(session => allowed.has(session.agent)) }
   }
   let agent = params.agent
   if (params.action !== 'start' && params.action !== 'sessions') {
     const { sessions } = await run({ action: 'sessions' })
     const found = sessions.find(row => row.id === params.session)
-    if (!found || found.ref?.startsWith('company-run:')) denied('此会话不能由当前设备操作。')
+    if (!found) denied('此会话不能由当前设备操作。')
     agent = found.agent
     const ceiling = allowed.get(agent)
     if (!ceiling || !Object.hasOwn(ACCESS, found.access) || !accessWithin(found.access, ceiling)) denied('权限已调整，请按当前权限新建会话。')

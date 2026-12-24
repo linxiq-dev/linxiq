@@ -4,7 +4,6 @@ import { join } from 'node:path'
 import { createPluginHost, UNKNOWN_END } from './host.js'
 import { pluginOwnerError, pluginOwnerHint } from './hints.js'
 import { createDistribution } from './catalog.js'
-import { isRetiredPluginId } from './lxp.js'
 import { resolveAccountFolder } from './paths.js'
 import { digest } from './policy.js'
 
@@ -361,7 +360,6 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
     },
     async applyAccess(operation, { reduction = false, expectedRevision } = {}) {
       const current = scope(), { action, pluginId, resources, peerId, rule, event, accountId, resourceId, targetId, includeText, replace } = operation ?? {}
-      if (isRetiredPluginId(pluginId)) throw pluginOwnerError('PLUGIN_RETIRED')
       if (!current || typeof pluginId !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(pluginId)) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
       if (replace !== undefined && (action !== 'route' || typeof event !== 'string' || !event ||
           accountId === '*' || resourceId === '*' || !Array.isArray(replace) || replace.length > 128 ||
@@ -373,7 +371,7 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
         action === 'bind' && Array.isArray(resources) ? { id: pluginId, resources, centralAccess: true, restrictAccess: reduction } :
         action === 'revoke' && typeof peerId === 'string' ? { pluginId, peerId, centralAccess: true } :
         action === 'unroute' && typeof rule === 'string' ? { id: rule, pluginId, centralAccess: true } :
-        action === 'route' && !reduction && [rule, event, accountId, resourceId, targetId].every(value => typeof value === 'string') && !targetId.startsWith('company:') ?
+        action === 'route' && !reduction && [rule, event, accountId, resourceId, targetId].every(value => typeof value === 'string') ?
           { id: rule, pluginId, name: event, accountId, chatId: resourceId, targetId,
             includeText: includeText === true, centralAccess: true, ...(operation.wake && { wake:operation.wake }), ...(replace !== undefined && { replace: [...replace] }) } : undefined
       if (!params) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
@@ -387,7 +385,6 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       // This flag is supplied only by the bridge, not the control pipe or the window payload.
       const { centralAccess: _internal, restrictAccess: _restrict, expectedRevision: _expected, ...given } = params
       params = given
-      if (isRetiredPluginId(params.id) || isRetiredPluginId(params.pluginId)) throw pluginOwnerError('PLUGIN_RETIRED')
       if (centralOwner && (['configure', 'enable', 'route'].includes(action) || (action === 'bind' && params.resources?.length))) {
         throw Object.assign(new Error('请到 Remote 的权限中心 → 插件授权，启用插件或开放具体账号与资源'), { code: 'PERMISSION_CENTER_REQUIRED' })
       }

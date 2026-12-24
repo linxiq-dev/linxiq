@@ -33,8 +33,8 @@ import { requestWithSecret, VaultSecrets } from './vault-secrets.js'
 
 const fail = (message, code) => Object.assign(new Error(message), { code })
 const SECRETS_ITEM = 'secrets'
-/** What may never leave the guard directly: personal secrets and any retired legacy namespace items. */
-const withheld = id => id === SECRETS_ITEM || (typeof id === 'string' && id.startsWith('company.'))
+/** What may never leave the guard directly: personal secrets. */
+const withheld = id => id === SECRETS_ITEM
 
 /**
  * @param {{ state: string, socket: string, uid?: number, version: string, log?: (line: string) => void, request?: typeof fetch }} options
