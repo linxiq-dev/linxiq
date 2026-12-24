@@ -31,11 +31,7 @@ export function sharedStorage({home,server,token,enabled,online=()=>true,files,c
     return result
   }
   const api=(op,data)=>request(op,data,lifetime?.signal??AbortSignal.timeout(30000))
-  const lookup=async host=>{
-    const result=await api('service',{host})
-    if (result.resident) throw Error('历史插件使用原有身份验证')
-    return result
-  }
+  const lookup=async host=>api('service',{host})
   const direct=directServices({connect,lookup,device,enabled})
   const trusted=new Map()
   async function authorize(peer,ability,{directOnly=true}={}) {

@@ -541,7 +541,7 @@ fn hud_state_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
         buttons
     };
     let attention = |badge, title: String, detail: String, buttons: Vec<hud::Button>| hud::Model { mode: hud::Mode::Attention, badge, title, detail, buttons, ..Default::default() };
-    // Who controls: the controllers' names and the assistant of the latest step ("测试主机 的 小糯米").
+    // Who controls: the controllers' names and the assistant of the latest step ("测试主机 的 助手").
     let names: Vec<&str> = d["by"].as_array().map(|list| list.iter().filter_map(|n| n.as_str()).collect()).unwrap_or_default();
     let agent = d["assistant"].as_str().unwrap_or("Agent");
     let who = if names.is_empty() { agent.to_string() } else { format!("{} 的 {agent}", names.join("、")) };

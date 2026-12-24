@@ -59,6 +59,25 @@ function current(input) {
   return policy
 }
 
+/**
+ * Drop stale on-disk routes whose target no longer exists (e.g. from removed
+ * destinations after an upgrade) while leaving genuine corruption to fail closed.
+ */
+export function migratePersistedPolicy(input) {
+  if (!isObject(input) || !Array.isArray(input.rules)) return input
+  const targets = new Set(
+    (Array.isArray(input.targets) ? input.targets : [])
+      .map(target => (isObject(target) && typeof target.id === 'string' ? target.id : undefined))
+      .filter(Boolean),
+  )
+  const rules = input.rules.filter(value => {
+    if (!isObject(value) || typeof value.targetId !== 'string') return true
+    const targetId = value.targetId
+    return targetId === 'drop' || targets.has(targetId) || targetId.startsWith('peer:') || isWake(targetId)
+  })
+  return rules.length === input.rules.length ? input : { ...input, rules }
+}
+
 export function checkPluginPolicy(input) {
   check(isObject(input))
   const policy = { ...emptyPolicy(), ...current(input) }

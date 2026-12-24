@@ -11,7 +11,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from '
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { pluginStorage, resolveAccountFolder } from '../plugins/paths.js'
-import { checkPluginPolicy } from '../plugins/policy.js'
+import { checkPluginPolicy, migratePersistedPolicy } from '../plugins/policy.js'
 import { createPluginStore } from '../plugins/runner.js'
 
 const SCOPE_RE = /^[0-9a-f]{64}$/
@@ -186,7 +186,7 @@ export function resolvePluginAgent(agent, {
 
   let policy
   try {
-    policy = checkPluginPolicy(JSON.parse(readFileSync(policyFile, 'utf8')))
+    policy = checkPluginPolicy(migratePersistedPolicy(JSON.parse(readFileSync(policyFile, 'utf8'))))
   } catch {
     return fallback('invalid_policy', {
       code: 'AGENT_PLUGIN_POLICY_INVALID',

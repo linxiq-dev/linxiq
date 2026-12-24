@@ -286,6 +286,23 @@ test('invalid and duplicate routes are refused, and the grants of an earlier ver
   assert.deepEqual(old.bindings.demo.map(binding => binding.resourceId), ['one'])
 })
 
+test('persisted policy drops stale routes pointing to removed targets on startup without blocking plugins', async t => {
+  const dir = tempFolder('lx-policy-migrate-')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const stale = { ...rule, id: 'stale-rule', targetId: 'legacy:gone' }
+  const kept = { ...rule, id: 'kept-rule', chatId: 'two', targetId: 'drop' }
+  writeFileSync(join(dir, 'policy.json'), JSON.stringify({
+    trustedKeys: {}, configs: {}, bindings: {}, targets: [], writers: [], enabled: [],
+    rules: [stale, kept],
+  }))
+  const host = createPluginHost({ directory: dir })
+  t.after(() => host.close())
+  await host.start()
+  assert.deepEqual((await host.status()).rules.map(item => item.id), ['kept-rule'])
+  const persisted = JSON.parse(readFileSync(join(dir, 'policy.json'), 'utf8'))
+  assert.deepEqual(persisted.rules.map(item => item.id), ['kept-rule'])
+})
+
 test('plugin:events returns idle and ack=false cleanly before any plugins are configured', async () => {
   const root = tempFolder('lx-plugin-empty-')
   let enabled = true

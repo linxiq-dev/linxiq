@@ -25,7 +25,7 @@ import { pluginOwnerError, pluginOwnerHint, pluginResourceDiagnostics } from './
 import { createPluginLog } from './log.js'
 import { createWrites, writeName } from './writes.js'
 import { bindingFor, bindingsOf, check, checkBindings, checkPluginPolicy, digest, displayText, emptyPolicy, isId as id, isObject as obj,
-  isPluginId as pluginId, resourceKey, ruleScope, withoutAccess } from './policy.js'
+  isPluginId as pluginId, migratePersistedPolicy, resourceKey, ruleScope, withoutAccess } from './policy.js'
 import { applyHostChange, isHostChange, managedPage, ownPage, plainPage, sharedSections } from './settings-page.js'
 import { lookupPluginDirectory } from '../plugin-access-sync.js'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
@@ -920,7 +920,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   const start = () => serial(async () => {
     if (existsSync(file)) {
       const raw = JSON.parse(readFileSync(file, 'utf8'))
-      await load(checkPluginPolicy(raw), { persisted: true })
+      const migrated = migratePersistedPolicy(raw)
+      await load(checkPluginPolicy(migrated), { persisted: true })
+      if (!isDeepStrictEqual(raw, migrated)) persist(policy)
     } else await load(emptyPolicy())
   })
   /** The person allowed an Agent's writes with a plugin (bridge.js, after they confirmed on their account). Nothing running stops for it. */
@@ -1253,7 +1255,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       check(typeof params.sourceDir === 'string' && isAbsolute(params.sourceDir))
       const inspected = store.inspect(params.sourceDir, { receipt:true })
       key = inspected.manifest.id
-        expectedDigest = inspected.digest
+      expectedDigest = inspected.digest
       check(pluginId(key) && inspected.manifest.tools.every(t => t.name.startsWith(key + '_')), '插件名或工具前缀不合法')
       // The same publisher's other version keeps what the person decided. A write scope it adds is asked when first used.
       keeps = !unavailable.has(key) && store.samePublisher?.(key, params.sourceDir, expectedDigest) === true
