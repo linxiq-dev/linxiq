@@ -239,6 +239,56 @@ test('临时监听 · 回执先到时，未发部分只随原发件人的最新�
   assert.equal((await next('alice','later'))[0].continuation,undefined)
   assert.equal(sent.length,1)
 })
+test('临时监听 · 机主退让确证未执行时不锁死发送且允许退避重发，部分发送按中断交接，结果不明仍锁死',async t=>{
+  const messages=[],sent=[]
+  const outcomes=[
+    {structuredContent:{status:'yielded_to_owner',no_resend:false,sent_segments:0,total_segments:3,retry_after_seconds:20,
+      receipt:{status:'not_executed',gateway_status:'failed_not_executed',no_resend:true}}},
+    {structuredContent:{status:'yielded_to_owner',no_resend:false,sent_segments:0,total_segments:3,retry_after_seconds:18}},
+    {structuredContent:{status:'verified',sent_segments:3,total_segments:3}},
+    {structuredContent:{status:'yielded_to_owner',no_resend:true,sent_segments:1,total_segments:2,retry_after_seconds:180,
+      receipt:{status:'partial',gateway_status:'partial'},unsent_text:'后半段未发'}},
+    {structuredContent:{status:'verified'}},
+  ]
+  const w=createWechatWatch({resolve:async()=>({deviceId:'home'}),busy:()=>false,
+    resource:async()=>({contents:[{text:JSON.stringify({account_id:accountId,chat_id:chatId,messages})}]}),
+    reply:async(_,p)=>{ sent.push(p.text); return outcomes.shift() }})
+  t.after(()=>w.close())
+  const {watch}=await w.call({action:'start',device:'home',account_id:accountId,chat_id:chatId,sender_username:'alice',reply_mode:'auto'})
+  const add=async id=>{messages.unshift({id,direction:'inbound',sender_username:'alice'});return (await w.call({action:'next',watch,wait_ms:0})).messages}
+  await add('one')
+  // 0 sent with receipt=not_executed and without receipt: watch stays writable and allows retrying exact same text.
+  const y1=await w.call({action:'reply',watch,message_id:'one',text:'汇报正文'})
+  assert.equal(y1.structuredContent.status,'yielded_to_owner')
+  const y2=await w.call({action:'reply',watch,message_id:'one',text:'汇报正文'})
+  assert.equal(y2.structuredContent.status,'yielded_to_owner')
+  const ok=await w.call({action:'reply',watch,message_id:'one',text:'汇报正文'})
+  assert.equal(ok.structuredContent.status,'verified')
+  // Mid-burst owner yield with sent_segments>0 unblocks next message with continuation and refuses resending full text.
+  await add('two')
+  await w.call({action:'reply',watch,message_id:'two',text:'前半段。后半段未发'})
+  await assert.rejects(w.call({action:'reply',watch,message_id:'two',text:'前半段。后半段未发'}))
+  const batch=await add('three')
+  assert.equal(batch[0].continuation.unsent_text,'后半段未发')
+  await w.call({action:'reply',watch,message_id:'three',text:'合并最新指令回复'})
+  assert.deepEqual(sent,['汇报正文','汇报正文','汇报正文','前半段。后半段未发','合并最新指令回复'])
+
+  // Ambiguous yielded_to_owner (uncertain receipt or contradictory no_resend:true with 0 sent) MUST remain fail-closed.
+  for(const bad of [
+    {structuredContent:{status:'yielded_to_owner',no_resend:false,sent_segments:0,total_segments:1,receipt:{status:'unknown'}}},
+    {structuredContent:{status:'yielded_to_owner',no_resend:true,sent_segments:0,total_segments:1,receipt:{status:'not_executed'}}},
+  ]){
+    const m=[],guard=createWechatWatch({resolve:async()=>({deviceId:'pc'}),busy:()=>false,
+      resource:async()=>({contents:[{text:JSON.stringify({account_id:accountId,chat_id:chatId,messages:m})}]}),
+      reply:async()=>bad})
+    const {watch:gw}=await guard.call({action:'start',device:'pc',account_id:accountId,chat_id:chatId,reply_mode:'auto'})
+    m.unshift({id:'a',direction:'inbound'});await guard.call({action:'next',watch:gw,wait_ms:0})
+    await guard.call({action:'reply',watch:gw,message_id:'a',text:'试发'})
+    m.unshift({id:'b',direction:'inbound'});await guard.call({action:'next',watch:gw,wait_ms:0})
+    await assert.rejects(guard.call({action:'reply',watch:gw,message_id:'b',text:'继续'}),/未核实/)
+    guard.close()
+  }
+})
 test('临时监听 · 被拒、限流及结果不明时暂停发送，仍能收消息',async()=>{
   for(const outcome of [undefined,{isError:true},{structuredContent:{status:'interrupted_by_inbound',no_resend:true,sent_segments:1,total_segments:2,receipt:{status:'unknown'}}},{content:[{type:'text',text:'{"status":"unknown"}'}]},{structuredContent:{status:'rate_limited'}},Error('连接中断')]){
     let n=0

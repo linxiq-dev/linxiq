@@ -29,9 +29,17 @@ function deliveryState(response) {
     const data = response?.structuredContent ?? JSON.parse(response.content[0].text)
     const result = data?.result ?? data
     if (result?.status === 'verified') return {state:'sent'}
-    // WeChat stops the remainder of a multi-bubble reply when new input
-    // arrives. Only a definitive partial receipt may unblock the next task.
-    if (result?.status === 'interrupted_by_inbound' && result.no_resend === true &&
+    // A confirmed non-execution (e.g. yielded_to_owner before bubble 0) never touched
+    // the chat: reopen sending and let the caller retry the same text after backoff.
+    if (result?.status === 'yielded_to_owner' && result.no_resend === false &&
+        result.sent_segments === 0 &&
+        (!result.receipt || result.receipt.status === 'not_executed')) {
+      return {state:'not_executed'}
+    }
+    // WeChat stops the remainder of a multi-bubble reply when new input arrives or the owner
+    // takes over mid-burst. Only a definitive partial receipt may unblock the next task.
+    if ((result?.status === 'interrupted_by_inbound' || result?.status === 'yielded_to_owner') &&
+        result.no_resend === true &&
         Number.isSafeInteger(result.sent_segments) && result.sent_segments > 0 &&
         Number.isSafeInteger(result.total_segments) && result.sent_segments < result.total_segments &&
         (!result.receipt || ['partial','verified'].includes(result.receipt.status))) {
@@ -122,13 +130,14 @@ export function createWechatWatch({ resolve, resource, reply, busy, now=Date.now
       if (w.sent.has(key)) fail('已经回复过这条内容，请不要重复发送。')
       w.sending=true
       w.sent.add(key)
-      // Only a verified receipt reopens sending. Never try a different
-      // transport following refusal, rate limits, a timeout or a lost reply.
+      // Only a verified, definitively partial, or confirmed not-executed receipt reopens sending.
+      // Never try a different transport following refusal, rate limits, a timeout or a lost reply.
       w.paused=true
       try {
         const result=await reply(w.device,{uri:w.uri,mode:w.mode,watch:w.id,until:w.until,text:p.text,sender:w.sender},signal)
         const receipt=deliveryState(result)
         if (receipt) w.paused=false
+        if (receipt?.state==='not_executed') w.sent.delete(key)
         if (receipt?.state==='interrupted' && current(w)) return interrupted(w,p.message_id,receipt.remainder,result)
         return result
       } finally { w.sending=false }
