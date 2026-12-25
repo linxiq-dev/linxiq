@@ -695,31 +695,56 @@ export class MihomoGateway {
         excludeIps: [...excludeIps, ...(entry.exit?.exitIp ? [entry.exit.exitIp] : [])],
         excludeNodeIds: nodeId ? [] : [entry.nodeId],
       })
+      const prevNodeId = entry.nodeId
+      const prevNode = entry.node
+      const prevClashName = entry.clashName
+      const prevBackups = [...entry.backups]
       const targetAlias = chosen.dynamicSession ? `${entry.leaseId}_${chosen.id}` : chosen.id
       const inGroup = [entry.node, ...entry.backups].some(n => n.id === chosen.id)
+
+      const rollback = async () => {
+        entry.nodeId = prevNodeId
+        entry.node = prevNode
+        entry.clashName = prevClashName
+        entry.backups = prevBackups
+        if (this.proc && this.proc.exitCode === null) {
+          const res = await this.fetchApi(`http://127.0.0.1:${this.ctrlPort}/proxies/${encodeURIComponent(entry.group)}`, {
+            method: 'PUT',
+            headers: { Authorization: `Bearer ${this.secret}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: prevClashName }),
+            signal: AbortSignal.timeout(4000),
+          }).catch(() => ({ ok: false }))
+          if (!res?.ok) await this.applyConfig().catch(() => {})
+        }
+      }
 
       entry.nodeId = chosen.id
       entry.node = chosen
       entry.clashName = targetAlias
 
-      if (inGroup && this.proc && this.proc.exitCode === null) {
-        const res = await this.fetchApi(`http://127.0.0.1:${this.ctrlPort}/proxies/${encodeURIComponent(entry.group)}`, {
-          method: 'PUT',
-          headers: { Authorization: `Bearer ${this.secret}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: targetAlias }),
-          signal: AbortSignal.timeout(4000),
-        })
-        if (!res.ok) await this.applyConfig()
-      } else {
-        if (!entry.backups.some(b => b.id === chosen.id)) entry.backups.unshift(chosen)
-        await this.applyConfig()
-      }
+      try {
+        if (inGroup && this.proc && this.proc.exitCode === null) {
+          const res = await this.fetchApi(`http://127.0.0.1:${this.ctrlPort}/proxies/${encodeURIComponent(entry.group)}`, {
+            method: 'PUT',
+            headers: { Authorization: `Bearer ${this.secret}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: targetAlias }),
+            signal: AbortSignal.timeout(4000),
+          })
+          if (!res.ok) await this.applyConfig()
+        } else {
+          if (!entry.backups.some(b => b.id === chosen.id)) entry.backups.unshift(chosen)
+          await this.applyConfig()
+        }
 
-      if (probe) {
-        const exit = await this.probe(entry.port)
-        if (!exit?.ok) throw Object.assign(new Error(`切换后的代理节点 ${chosen.name} 不可达`), { code: 'PROXY_UNREACHABLE' })
-        entry.exit = exit
-        await this.pool.recordProbe(chosen.id, exit).catch(() => {})
+        if (probe) {
+          const exit = await this.probe(entry.port)
+          if (!exit?.ok) throw Object.assign(new Error(`切换后的代理节点 ${chosen.name} 不可达`), { code: 'PROXY_UNREACHABLE' })
+          entry.exit = exit
+          await this.pool.recordProbe(chosen.id, exit).catch(() => {})
+        }
+      } catch (err) {
+        await rollback()
+        throw err
       }
       this.saveLeaseRecord(entry)
       return this.formatLease(entry)

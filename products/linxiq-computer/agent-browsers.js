@@ -657,12 +657,16 @@ export class AgentBrowsers {
     const network = checkBrowserNetwork(profile.network)
     if (network.mode === 'pool') {
       if (!this.proxyGateway) throw Object.assign(new Error('本机代理池网关未启用，请先配置代理池'), { code: 'PROXY_GATEWAY_UNAVAILABLE' })
+      const ownerId = `browser:${profile.id}`
+      const existingLease = typeof this.proxyGateway.status === 'function'
+        ? this.proxyGateway.status()?.leases?.find(l => l.ownerId === ownerId) ?? null
+        : null
       // Exclude nodes already pinned by OTHER profiles so every pinned profile gets its own dedicated fixed IP
       const excludeNodeIds = !network.nodeId
         ? this.read().filter(p => p.id !== profile.id && p.network?.mode === 'pool' && p.network?.nodeId).map(p => p.network.nodeId)
         : []
       const lease = await this.proxyGateway.lease({
-        ownerId: `browser:${profile.id}`,
+        ownerId,
         country: network.country,
         bucket: network.bucket,
         nodeId: network.nodeId,
@@ -671,26 +675,31 @@ export class AgentBrowsers {
         preferResidential: network.preferResidential,
         preferIpv4: network.preferIpv4,
       })
+      const releaseIfNew = async () => {
+        if (!existingLease || existingLease.leaseId !== lease.leaseId) {
+          await this.proxyGateway.release(lease.leaseId).catch(() => {})
+        }
+      }
       if (network.nodeId && network.pinNode && network.nodeId !== lease.nodeId) {
-        await this.proxyGateway.release(lease.leaseId).catch(() => {})
+        await releaseIfNew()
         throw Object.assign(Error('固定节点不匹配'), { code: 'PROXY_NODE_MISMATCH' })
       }
       if (network.expectedExitIp && (lease.exitIp !== network.expectedExitIp || lease.hasIpv6Drift !== false || !lease.timezone || !lease.country)) {
-        await this.proxyGateway.release(lease.leaseId).catch(() => {})
+        await releaseIfNew()
         throw Object.assign(Error('固定出口发生变化或缺少验证信息'), { code: 'PROXY_EXIT_MISMATCH' })
       }
       if (lease.hasIpv6Drift === true) {
-        await this.proxyGateway.release(lease.leaseId).catch(() => {})
+        await releaseIfNew()
         throw Object.assign(new Error('代理节点存在 IPv6 漂移，已阻止绑定'), { code: 'PROXY_IPV6_DRIFT' })
       }
       if (network.country && lease.country && lease.country.toUpperCase() !== network.country.toUpperCase()) {
-        await this.proxyGateway.release(lease.leaseId).catch(() => {})
+        await releaseIfNew()
         throw Object.assign(new Error(`代理出口地区（${lease.country}）与设定地区（${network.country}）不一致，已阻止启动`), { code: 'PROXY_GEO_MISMATCH' })
       }
       const countryCode = (lease.country || network.country || '').toUpperCase()
       const loc = countryCode ? localeForCountry(countryCode) : null
       if (profile.geo?.timezone && lease.timezone && profile.geo.timezone !== lease.timezone) {
-        await this.proxyGateway.release(lease.leaseId).catch(() => {})
+        await releaseIfNew()
         throw Object.assign(new Error('代理出口时区与国家不一致，已阻止绑定'), { code: 'PROXY_TIMEZONE_MISMATCH' })
       }
       // Timezone aligns with exit IP/country; language stays uniform English (`en-US`) unless explicitly overridden
@@ -836,19 +845,69 @@ export class AgentBrowsers {
     return { restored, failed }
   }
 
-  /** Hot-swap an active pool-backed Agent browser's exit IP WITHOUT restarting the browser. */
+  /**
+   * Hot-swap an active pool-backed Agent browser's exit IP WITHOUT restarting the browser,
+   * or rebind a stopped pool-backed profile's pinned node & expectedExitIp cleanly in place.
+   */
   async switchIp(which, { nodeId, sameCountry = true } = {}) {
     const profile = this.find(which)
     if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
     if (!this.proxyGateway) throw Object.assign(new Error('本机代理池网关未启用'), { code: 'PROXY_GATEWAY_UNAVAILABLE' })
-    const lease = await this.proxyGateway.rebind(`browser:${profile.id}`, { nodeId, sameCountry })
-    const exit = { ip: lease.exitIp, region: lease.country, city: lease.city, timezone: lease.timezone, lang: lease.lang, acceptLanguage: lease.acceptLanguage, port: lease.port, leaseId: lease.leaseId, nodeName: lease.nodeName, nodeId: lease.nodeId }
-    this.exits.set(profile.id, exit)
-    if (profile.network?.mode === 'pool' && (profile.network.pinNode === true || profile.network.nodeId)) {
+    const ownerId = `browser:${profile.id}`
+    const hasActiveLease = typeof this.proxyGateway.status === 'function'
+      ? Boolean(this.proxyGateway.status()?.leases?.some(l => l.ownerId === ownerId))
+      : true
+
+    let lease
+    let coldProbed = false
+    if (hasActiveLease) {
+      lease = await this.proxyGateway.rebind(ownerId, { nodeId, sameCountry })
+    } else if (!profile.running && profile.network?.mode === 'pool') {
+      const network = checkBrowserNetwork(profile.network)
+      if (nodeId && this.read().some(p => p.id !== profile.id && p.network?.mode === 'pool' && p.network?.pinNode && p.network?.nodeId === nodeId)) {
+        throw Object.assign(Error('代理节点已绑定其他浏览器'), { code: 'PROXY_NODE_IN_USE' })
+      }
+      const excludeNodeIds = !nodeId
+        ? this.read().filter(p => p.network?.mode === 'pool' && p.network?.nodeId).map(p => p.network.nodeId)
+        : []
+      const targetCountry = sameCountry ? (network.country || profile.geo?.country || undefined) : undefined
+      lease = await this.proxyGateway.lease({
+        ownerId,
+        nodeId,
+        country: targetCountry,
+        bucket: network.bucket,
+        pinNode: Boolean(network.pinNode),
+        excludeNodeIds,
+        preferResidential: network.preferResidential,
+        preferIpv4: network.preferIpv4,
+      })
+      coldProbed = true
+      try {
+        if (lease.hasIpv6Drift === true) {
+          throw Object.assign(new Error('代理节点存在 IPv6 漂移，已阻止绑定'), { code: 'PROXY_IPV6_DRIFT' })
+        }
+        if (targetCountry && lease.country && lease.country.toUpperCase() !== targetCountry.toUpperCase()) {
+          throw Object.assign(new Error(`代理出口地区（${lease.country}）与设定地区（${targetCountry}）不一致，已阻止绑定`), { code: 'PROXY_GEO_MISMATCH' })
+        }
+      } finally {
+        await this.proxyGateway.release(lease.leaseId).catch(() => {})
+      }
+    } else {
+      lease = await this.proxyGateway.rebind(ownerId, { nodeId, sameCountry })
+    }
+
+    const exit = { ip: lease.exitIp, region: lease.country, city: lease.city, timezone: lease.timezone, lang: lease.lang, acceptLanguage: lease.acceptLanguage, port: coldProbed ? undefined : lease.port, leaseId: coldProbed ? undefined : lease.leaseId, nodeName: lease.nodeName, nodeId: lease.nodeId }
+    if (!coldProbed) this.exits.set(profile.id, exit)
+    else this.exits.delete(profile.id)
+
+    if (profile.network?.mode === 'pool' && (profile.network.pinNode === true || profile.network.nodeId || profile.network.expectedExitIp)) {
       const nextNetwork = { ...profile.network, nodeId: lease.nodeId }
+      if (lease.exitIp) nextNetwork.expectedExitIp = lease.exitIp
+      else delete nextNetwork.expectedExitIp
+      if (lease.country && nextNetwork.country) nextNetwork.country = lease.country.toUpperCase()
       const nextGeo = normalizeGeo({
-        country: lease.country,
-        timezone: lease.timezone,
+        country: lease.country || profile.geo?.country,
+        timezone: lease.timezone || profile.geo?.timezone,
         lang: profile.geo?.lang || 'en-US',
         acceptLanguage: profile.geo?.acceptLanguage || 'en-US,en;q=0.9',
       })
@@ -856,7 +915,7 @@ export class AgentBrowsers {
         ? { ...item, network: nextNetwork, ...(nextGeo ? { geo: nextGeo } : {}) }
         : item))
     }
-    this.log(`browsers: Agent browser ${profile.name} hot-swapped IP to ${lease.exitIp} (${lease.country})`)
+    this.log(`browsers: Agent browser ${profile.name} ${coldProbed ? 'rebound cold' : 'hot-swapped'} IP to ${lease.exitIp} (${lease.country})`)
     return { browser: profile.browser, title: profile.title, exit, restarted: false }
   }
 

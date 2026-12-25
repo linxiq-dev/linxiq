@@ -60,3 +60,33 @@ test('a different IP on the same fixed node aborts the transaction', async t => 
     expectedExitIp: '192.0.2.1' } }), { code: 'PROXY_EXIT_MISMATCH' })
   assert.equal(agents.list().length, 0)
 })
+
+test('prepareNetwork mismatch on an already-active lease preserves the running browser lease', async t => {
+  const released = []
+  let activeOwnerId = ''
+  const gateway = {
+    status() {
+      return { leases: activeOwnerId ? [{ leaseId: 'lease-existing', ownerId: activeOwnerId }] : [] }
+    },
+    async lease() {
+      return {
+        leaseId: 'lease-existing',
+        nodeId: 'fixture',
+        exitIp: '192.0.2.2',
+        country: 'TW',
+        timezone: 'Asia/Taipei',
+        hasIpv6Drift: false,
+        http: 'http://127.0.0.1:18087',
+      }
+    },
+    async release(id) { released.push(id) },
+  }
+  const { agents } = setup(t, gateway)
+  const created = agents.create({
+    name: '运行中浏览器',
+    network: { mode: 'pool', nodeId: 'fixture', pinNode: true, expectedExitIp: '192.0.2.1' },
+  })
+  activeOwnerId = `browser:${created.id}`
+  await assert.rejects(agents.prepareNetwork(agents.find(created.id)), { code: 'PROXY_EXIT_MISMATCH' })
+  assert.deepEqual(released, [], 'pre-existing active lease must NOT be released on validation mismatch')
+})

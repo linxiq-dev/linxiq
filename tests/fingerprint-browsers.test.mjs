@@ -399,3 +399,98 @@ test('Fixed IP pinning: each pinned profile gets an exclusive node, aligns timez
     await assert.rejects(() => browsers.restoreNetwork(p2.browser), err => err?.code === 'PROXY_PINNED_NODE_UNAVAILABLE' || err?.code === 'PROXY_NO_NODE')
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
+
+test('switchIp updates pinned expectedExitIp & country, supports cold rebind, and rebind rolls back on unreachable probe', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'linxiq-switchip-fix-'))
+  try {
+    const extSrc = fakeExtensionSource(home)
+    const pool = new ProxyPool({ home, device: () => 'example-pc' })
+    const src = await pool.addSource({
+      name: 'TW-US-Nodes',
+      bucket: 'residential',
+      kind: 'uri-list',
+      content: [
+        'socks5://u:p@192.0.2.1:1080#TW-01',
+        'socks5://u:p@192.0.2.2:1080#TW-02',
+        'socks5://u:p@192.0.2.3:1080#TW-DEAD',
+      ].join('\n'),
+    })
+    await pool.syncSource(src.id)
+    const [n1, n2, nDead] = await pool.listNodes()
+    await pool.recordProbe(n1.id, { ok: true, exitIp: '192.0.2.11', ipv4: '192.0.2.11', country: 'TW', city: 'Taipei', timezone: 'Asia/Taipei', isp: 'HiNet', latencyMs: 60 })
+    await pool.recordProbe(n2.id, { ok: true, exitIp: '198.51.100.22', ipv4: '198.51.100.22', country: 'TW', city: 'Taipei', timezone: 'Asia/Taipei', isp: 'HiNet', latencyMs: 70 })
+    await pool.recordProbe(nDead.id, { ok: true, exitIp: '203.0.113.33', ipv4: '203.0.113.33', country: 'TW', city: 'Taipei', timezone: 'Asia/Taipei', isp: 'HiNet', latencyMs: 80 })
+
+    let n2CurrentIp = '198.51.100.22'
+    const gw = new MihomoGateway({
+      home,
+      pool,
+      binary: () => '/fake/mihomo',
+      spawnProc: () => Object.assign(new EventEmitter(), { exitCode: null, kill() { this.exitCode = 0; this.emit('exit', 0) } }),
+      fetchApi: async () => ({ ok: true, status: 204 }),
+      probe: async port => {
+        const lease = [...gw.leases.values()].find(l => l.port === port)
+        if (lease?.nodeId === nDead.id) return { ok: false, error: '节点不可达' }
+        const ip = lease?.nodeId === n2.id ? n2CurrentIp : '192.0.2.11'
+        return { ok: true, exitIp: ip, ipv4: ip, hasIpv6Drift: false, country: 'TW', city: 'Taipei', timezone: 'Asia/Taipei', lang: 'zh-TW', acceptLanguage: 'zh-TW,zh;q=0.9', isp: 'HiNet', latencyMs: 65 }
+      },
+    })
+
+    const running = new Set()
+    const browsers = new AgentBrowsers({
+      home,
+      token: () => 'tok',
+      connected: id => running.has(id),
+      waitFor: async id => running.has(id),
+      installed: brand => brand === 'fingerprint',
+      source: () => extSrc,
+      setup: async () => {},
+      launch: (_brand, args) => {
+        const id = browsers.list().find(p => args.some(a => a.includes(p.id)))?.browser
+        if (id) running.add(id)
+      },
+      kill: async dataDir => { for (const p of browsers.list()) if (dataDir.includes(p.id)) running.delete(p.browser) },
+      proxyGateway: gw,
+    })
+
+    // 1. Start pinned profile on n1 -> expectedExitIp becomes 192.0.2.11
+    const fp = browsers.create({
+      name: 'Muse-Old-03',
+      brand: 'fingerprint',
+      network: { mode: 'pool', country: 'TW', bucket: 'residential', nodeId: n1.id, pinNode: true },
+    })
+    await browsers.open(fp.id)
+    assert.equal(browsers.find(fp.id).network.nodeId, n1.id)
+    assert.equal(browsers.find(fp.id).network.expectedExitIp, '192.0.2.11')
+
+    // 2. Hot-swap to n2 -> BOTH nodeId AND expectedExitIp MUST update so subsequent restarts never hit PROXY_EXIT_MISMATCH
+    const swapped = await browsers.switchIp(fp.id, { nodeId: n2.id, sameCountry: true })
+    assert.equal(swapped.exit.ip, '198.51.100.22')
+    assert.equal(browsers.find(fp.id).network.nodeId, n2.id)
+    assert.equal(browsers.find(fp.id).network.expectedExitIp, '198.51.100.22')
+
+    // 3. Rebind to an unreachable node must fail AND roll back the live lease to n2
+    await assert.rejects(() => browsers.switchIp(fp.id, { nodeId: nDead.id, sameCountry: true }), { code: 'PROXY_UNREACHABLE' })
+    assert.equal(gw.status().leases[0].nodeId, n2.id)
+    assert.equal(browsers.find(fp.id).network.nodeId, n2.id)
+    assert.equal(browsers.find(fp.id).network.expectedExitIp, '198.51.100.22')
+
+    // 4. Cold stop & reopen succeeds cleanly with updated expectedExitIp
+    await browsers.stop(fp.id)
+    assert.equal(gw.status().leaseCount, 0)
+    await browsers.open(fp.id)
+    assert.equal(browsers.find(fp.id).exit.ip, '198.51.100.22')
+
+    // 5. Cold switchIp refreshes stale expectedExitIp after DHCP IP rotation without leaving a dangling lease
+    await browsers.stop(fp.id)
+    n2CurrentIp = '198.51.100.99'
+    await assert.rejects(() => browsers.open(fp.id), { code: 'PROXY_EXIT_MISMATCH' })
+    assert.equal(gw.status().leaseCount, 0)
+    const coldRebound = await browsers.switchIp(fp.id, { nodeId: n2.id, sameCountry: true })
+    assert.equal(coldRebound.exit.ip, '198.51.100.99')
+    assert.equal(gw.status().leaseCount, 0)
+    assert.equal(browsers.find(fp.id).network.expectedExitIp, '198.51.100.99')
+    await browsers.open(fp.id)
+    assert.equal(browsers.find(fp.id).exit.ip, '198.51.100.99')
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
