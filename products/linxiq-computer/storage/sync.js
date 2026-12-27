@@ -214,7 +214,12 @@ export async function createDriveSyncEngine({
       committed = await cloud.putDirect({ path: relPath, baseRev, bytes, sha256 })
     } else {
       const intent = await cloud.initUpload({ path: relPath, baseRev, sizeBytes, sha256 })
-      await cloud.uploadToPresignedUrl(intent.uploadUrl, absPath, { sizeBytes, sha256 })
+      const putUrl = intent.putUrl ?? intent.uploadUrl
+      await cloud.uploadToPresignedUrl(putUrl, absPath, {
+        sizeBytes,
+        sha256,
+        headers: intent.headers ?? {},
+      })
       committed = await cloud.finalizeUpload(intent.uploadId)
     }
 

@@ -8,6 +8,7 @@ import {
   openMasterKeyFromHandoff,
   pubkeyFingerprint,
   sealItem,
+  vaultHandoffChallengeMessage,
   verifyHandoffChallenge,
 } from '../products/linxiq-computer/vault-crypto.js'
 import { AccountVault, VAULT_ERRORS, localKeeper } from '../products/linxiq-computer/vault.js'
@@ -47,7 +48,6 @@ test('M3.3 Vault Route A zero-click handoff + §3.5 pubkey/epoch/challenge verif
     // In-memory mock Control Plane for /api/v1/vault/*
     let serverEpoch = 0
     const devices = new Map()
-    const signKeys = new Map()
     const handoffs = new Map()
     let handoffSeq = 0
 
@@ -64,7 +64,7 @@ test('M3.3 Vault Route A zero-click handoff + §3.5 pubkey/epoch/challenge verif
         // Enforce server.ts .strict() schema: { targetPubkey, expectedEpoch? }
         assert.deepEqual(Object.keys(body).sort(), ['expectedEpoch', 'targetPubkey'])
         const id = `ho-${++handoffSeq}`
-        const challenge = `chal-${handoffSeq}-xyz`
+        const challengeNonce = `chal-${handoffSeq}-xyz`
         devices.set(deviceId, { id: deviceId, userId, status: 'active', name: deviceId, identityPubkey: body.targetPubkey })
         const rec = {
           id,
@@ -72,29 +72,39 @@ test('M3.3 Vault Route A zero-click handoff + §3.5 pubkey/epoch/challenge verif
           targetDeviceId: deviceId,
           targetPubkey: body.targetPubkey,
           epoch: body.expectedEpoch ?? serverEpoch,
-          challenge,
+          challengeNonce,
           challengeVerified: false,
           confirmRequired: false,
           sealedMasterKeyB64: null,
         }
         handoffs.set(id, rec)
-        return { handoff: rec }
-      }
-      const verifyMatch = /^\/api\/v1\/vault\/handoffs\/([^/]+)\/verify-challenge$/.exec(path)
-      if (method === 'POST' && verifyMatch) {
-        // Enforce server.ts .strict() schema: { signature }
-        assert.deepEqual(Object.keys(body), ['signature'])
-        const rec = handoffs.get(decodeURIComponent(verifyMatch[1]))
-        const signPub = signKeys.get(rec.targetDeviceId)
-        const ok = verifyHandoffChallenge(signPub, body.signature, {
+        const challengeMessage = vaultHandoffChallengeMessage({
           handoffId: rec.id,
-          challenge: rec.challenge,
           userId: rec.userId,
           epoch: rec.epoch,
           targetDeviceId: rec.targetDeviceId,
           targetPubkey: rec.targetPubkey,
+          challengeNonce,
         })
+        return { handoff: rec, challengeNonce, challengeMessage }
+      }
+      const verifyMatch = /^\/api\/v1\/vault\/handoffs\/([^/]+)\/verify-challenge$/.exec(path)
+      if (method === 'POST' && verifyMatch) {
+        // Enforce server.ts .strict() schema: { signature } verified directly against row.target_pubkey (single keypair!)
+        assert.deepEqual(Object.keys(body), ['signature'])
+        const rec = handoffs.get(decodeURIComponent(verifyMatch[1]))
+        const expectedMsg = [
+          'linxiq-vault-handoff-v1',
+          rec.id,
+          rec.userId,
+          String(rec.epoch),
+          rec.targetDeviceId,
+          rec.targetPubkey,
+          rec.challengeNonce,
+        ].join(':')
+        const ok = verifyHandoffChallenge(rec.targetPubkey, body.signature, expectedMsg)
         rec.challengeVerified = ok
+        rec.challengeVerifiedAt = ok ? Date.now() : null
         return { handoff: rec }
       }
       if (method === 'GET' && path === '/api/v1/vault/handoffs/pending') {
@@ -167,8 +177,7 @@ test('M3.3 Vault Route A zero-click handoff + §3.5 pubkey/epoch/challenge verif
     assert.equal(vaultB.shouldPoll(), false)
     await assert.rejects(() => vaultB.initVault(), { code: VAULT_ERRORS.AWAITING_HANDOFF })
 
-    // 3. Device B registers its identity sign pubkey, requests handoff, and signs §3.5 challenge
-    signKeys.set('dev-b', (await vaultB.ensureDeviceKeys()).signPublicKey)
+    // 3. Device B requests handoff and signs canonical linxiq-vault-handoff-v1:... challenge with its SINGLE targetPubkey keypair!
     const reqB = await vaultB.requestHandoff()
     assert.equal(reqB.challengeVerified, true)
     assert.equal(vaultB.shouldPoll(), false)
@@ -177,10 +186,12 @@ test('M3.3 Vault Route A zero-click handoff + §3.5 pubkey/epoch/challenge verif
     const rec = handoffs.get(reqB.handoffId)
     // 4a. Unverified challenge -> rejected with VAULT_HANDOFF_CHALLENGE_FAILED
     rec.challengeVerified = false
+    rec.challengeVerifiedAt = null
     const rejChal = await vaultA.fulfillPendingHandoffs()
     assert.equal(rejChal.delivered.length, 0)
     assert.equal(rejChal.rejected[0].code, VAULT_ERRORS.HANDOFF_CHALLENGE_FAILED)
     rec.challengeVerified = true
+    rec.challengeVerifiedAt = Date.now()
 
     // 4b. Mismatched pubkey in verified device list -> rejected with VAULT_HANDOFF_PUBKEY_MISMATCH
     const origPub = devices.get('dev-b').identityPubkey
@@ -237,8 +248,10 @@ test('M3.3 Vault Route A zero-click handoff + §3.5 pubkey/epoch/challenge verif
 })
 
 test('M3.3 LINXIQ_OWN_UI hard deny in own-ui.js, protected.js, and vault-fill.js', async () => {
-  // Desktop own-ui recognizes linxiq-webview too
+  // Desktop own-ui recognizes linxiq-webview-shell.exe & linxiq-webview too
   assert.equal(OWN_UI_CODE, 'LINXIQ_OWN_UI')
+  assert.equal(isOwnApp('linxiq-webview-shell.exe'), true)
+  assert.equal(isOwnApp('linxiq-webview-shell'), true)
   assert.equal(isOwnApp('linxiq-webview'), true)
   assert.equal(isOwnApp('linxiq-view'), true)
   assert.equal(isOwnApp('linxiq-tray'), true)

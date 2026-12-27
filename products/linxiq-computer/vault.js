@@ -28,7 +28,6 @@ import {
   deviceBoxHex,
   fromB64u,
   newDeviceKey,
-  newIdentitySignKey,
   newMasterKey,
   openItem,
   openMasterKeyFromHandoff,
@@ -36,6 +35,7 @@ import {
   sealItem,
   sealMasterKeyForHandoff,
   signHandoffChallenge,
+  vaultHandoffChallengeMessage,
 } from './vault-crypto.js'
 
 const run = promisify(execFile)
@@ -173,11 +173,12 @@ export class AccountVault {
     name = () => 'linxiq',
     api,
     keeper,
+    identityKey = null, // optional { publicKey, privateKey, keyType?: 'ed25519'|'x25519', sign?: (msg: string) => string }
     vaultEnabled,
     vaultPolicy = () => 'auto',
     log = () => {},
   }) {
-    Object.assign(this, { file, account, userId, deviceId, server, session, name, rawApi: api, keeper, vaultPolicy, log })
+    Object.assign(this, { file, account, userId, deviceId, server, session, name, rawApi: api, keeper, identityKey, vaultPolicy, log })
     this._vaultEnabledFn = vaultEnabled ?? (() => this.vaultPolicy() !== 'none')
     this.who = this.currentAccount()
     this.endpoint = server()
@@ -278,40 +279,44 @@ export class AccountVault {
     return true
   }
 
-  /** Ensure this device has persistent P-256 handoff keypair + Ed25519 challenge signing keypair. */
+  /** Ensure this device has a single persistent identity keypair used for BOTH §3.5 challenge signing & handoff unsealing. */
   async ensureDeviceKeys() {
     this.checkScope()
+    if (this.identityKey?.publicKey && this.identityKey?.privateKey) {
+      const keyType = this.identityKey.keyType ?? 'x25519'
+      return {
+        keyType,
+        publicKey: this.identityKey.publicKey,
+        fingerprint: pubkeyFingerprint(this.identityKey.publicKey),
+        unsealPrivateKey: async () => this.identityKey.privateKey,
+        signChallenge: async message => (
+          typeof this.identityKey.sign === 'function'
+            ? this.identityKey.sign(message)
+            : signHandoffChallenge(this.identityKey.privateKey, message)
+        ),
+      }
+    }
     const local = this.readLocal() ?? {}
     let device = local.device
-    let signKey = local.signKey
-    let changed = false
-
-    if (!device?.publicKey || !device?.sealed) {
+    if (!device?.publicKey || !device?.sealed || device.keyType !== 'ed25519') {
       const made = newDeviceKey()
       device = {
+        keyType: 'ed25519',
         publicKey: made.publicKey,
         sealed: await this.keeper.seal(Buffer.from(made.privateKey, 'utf8')),
       }
-      changed = true
-    }
-    if (!signKey?.publicKey || !signKey?.sealed) {
-      const made = newIdentitySignKey()
-      signKey = {
-        publicKey: made.publicKey,
-        sealed: await this.keeper.seal(Buffer.from(made.privateKey, 'utf8')),
-      }
-      changed = true
-    }
-    if (changed) {
       await this.keeper.prepare?.(dirname(this.storageFile))
-      this.writeLocal({ ...local, device, signKey })
+      this.writeLocal({ ...local, device })
     }
     return {
+      keyType: 'ed25519',
       publicKey: device.publicKey,
       fingerprint: pubkeyFingerprint(device.publicKey),
-      signPublicKey: signKey.publicKey,
       unsealPrivateKey: async () => (await this.keeper.unseal(device.sealed)).toString('utf8'),
-      unsealSignPrivateKey: async () => (await this.keeper.unseal(signKey.sealed)).toString('utf8'),
+      signChallenge: async message => {
+        const priv = (await this.keeper.unseal(device.sealed)).toString('utf8')
+        return signHandoffChallenge(priv, message)
+      },
     }
   }
 
@@ -428,19 +433,23 @@ export class AccountVault {
     })
     const created = createdRaw?.handoff ?? createdRaw
     const handoffId = created?.id ?? created?.handoffId
-    const challenge = created?.challenge
-    if (!handoffId || !challenge) {
+    const challengeNonce = createdRaw?.challengeNonce ?? created?.challengeNonce ?? created?.challenge_nonce ?? created?.challenge
+    if (!handoffId || !challengeNonce) {
       throw fail('服务端未返回有效的私钥持有挑战', VAULT_ERRORS.HANDOFF_CHALLENGE_FAILED, 403)
     }
-    const signPriv = await keys.unsealSignPrivateKey()
-    const signature = signHandoffChallenge(signPriv, {
+    // §3.5: Compute canonical challenge string locally and verify server's challengeMessage (if present) matches byte-for-byte
+    const expectedMessage = vaultHandoffChallengeMessage({
       handoffId,
-      challenge,
       userId: this.identity.userId,
       epoch: status.vaultEpoch,
       targetDeviceId: this.identity.deviceId,
       targetPubkey: keys.publicKey,
+      challengeNonce,
     })
+    if (createdRaw?.challengeMessage && createdRaw.challengeMessage !== expectedMessage) {
+      throw fail('服务端返回的挑战消息与本地设备身份/纪元不匹配', VAULT_ERRORS.HANDOFF_CHALLENGE_FAILED, 403)
+    }
+    const signature = await keys.signChallenge(expectedMessage)
     const verifiedRaw = await this.api('POST', `/api/v1/vault/handoffs/${encodeURIComponent(handoffId)}/verify-challenge`, {
       signature,
     })
@@ -452,7 +461,7 @@ export class AccountVault {
     return {
       handoffId,
       epoch: status.vaultEpoch,
-      challengeVerified: verified?.challengeVerified === true || verified?.challenge_verified === true || verified?.challenge_verified === 1,
+      challengeVerified: verified?.challengeVerified === true || verified?.challenge_verified === true || verified?.challenge_verified === 1 || Boolean(verified?.challengeVerifiedAt ?? verified?.challenge_verified_at),
       fingerprint: keys.fingerprint,
       status: verified?.status ?? 'pending',
     }
@@ -514,8 +523,9 @@ export class AccountVault {
         userId: rawReq.userId ?? rawReq.user_id,
         targetDeviceId: rawReq.targetDeviceId ?? rawReq.target_device_id,
         targetPubkey: rawReq.targetPubkey ?? rawReq.target_pubkey,
+        targetKeyType: rawReq.targetKeyType ?? rawReq.keyType ?? 'ed25519',
         epoch: Number(rawReq.epoch),
-        challengeVerified: rawReq.challengeVerified === true || rawReq.challenge_verified === true || rawReq.challenge_verified === 1,
+        challengeVerified: rawReq.challengeVerified === true || rawReq.challenge_verified === true || rawReq.challenge_verified === 1 || Boolean(rawReq.challengeVerifiedAt ?? rawReq.challenge_verified_at),
         confirmRequired: rawReq.confirmRequired === true || rawReq.confirm_required === true || rawReq.confirm_required === 1,
         confirmedAt: rawReq.confirmedAt ?? rawReq.confirmed_at ?? null,
       }
@@ -564,6 +574,7 @@ export class AccountVault {
         userId: this.identity.userId,
         epoch: this.identity.vaultEpoch,
         targetDeviceId: req.targetDeviceId,
+        keyType: targetDevice?.keyType ?? req.targetKeyType ?? 'ed25519',
       })
       await this.api('POST', `/api/v1/vault/handoffs/${encodeURIComponent(req.id)}/deliver`, {
         expectedUserId: this.identity.userId,

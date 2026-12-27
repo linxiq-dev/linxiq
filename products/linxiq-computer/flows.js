@@ -121,28 +121,33 @@ export function createCloudFlowClient({ api, cacheFile, resolveSecret, executeSt
     },
 
     async get(flowId) {
-      const item = await api('GET', `/api/v1/flows/${encodeURIComponent(flowId)}`)
+      const res = await api('GET', `/api/v1/flows/${encodeURIComponent(flowId)}`)
+      const item = res?.flow ?? res
       const cache = readCache()
       cache.flows[item.id] = item
       writeCache(cache)
       return item
     },
 
-    async save(flow, { id, baseRev = 0 } = {}) {
+    async save(flow, { id, baseRev } = {}) {
       const validated = validateCloudFlow(flow)
-      // Explicitly verify zero secret plaintext hits the wire
-      const body = { ...validated, baseRev }
-      const saved = id
+      // Match server.ts createFlowSchema.strict() (no baseRev on POST) and updateFlowSchema.strict() (baseRev >= 1 on PUT)
+      const body = id
+        ? { ...validated, baseRev: baseRev ?? flow.baseRev ?? flow.rev ?? 1 }
+        : { ...validated }
+      const res = id
         ? await api('PUT', `/api/v1/flows/${encodeURIComponent(id)}`, body)
         : await api('POST', '/api/v1/flows', body)
+      const saved = res?.flow ?? res
       const cache = readCache()
       cache.flows[saved.id] = saved
       writeCache(cache)
       return saved
     },
 
-    async remove(flowId, { baseRev }) {
-      const res = await api('DELETE', `/api/v1/flows/${encodeURIComponent(flowId)}`, { baseRev })
+    async remove(flowId, { baseRev } = {}) {
+      const qs = baseRev !== undefined ? `?baseRev=${encodeURIComponent(String(baseRev))}` : ''
+      const res = await api('DELETE', `/api/v1/flows/${encodeURIComponent(flowId)}${qs}`)
       const cache = readCache()
       delete cache.flows[flowId]
       writeCache(cache)

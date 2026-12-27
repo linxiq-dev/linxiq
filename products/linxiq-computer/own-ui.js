@@ -15,7 +15,7 @@
 import { argsObject } from '../../core/sdk/device/desktop.js'
 
 /** Device windows, WebView shell, tray, Lab approval prompts, cards, pages and the canvas, and the macOS app. */
-const OWN = /^(?:灵栖远程|(?:linxiq|灵栖)(?:-view|-tray|-lab|-card|-app|-pages|-webview)?(?:\.exe)?)$/i
+const OWN = /^(?:灵栖远程|(?:linxiq|灵栖)(?:-view|-tray|-lab|-card|-app|-pages|-webview(?:-shell)?)?(?:\.exe)?)$/i
 export const isOwnApp = name => OWN.test(String(name ?? '').trim())
 
 export const OWN_UI_CODE = 'LINXIQ_OWN_UI'

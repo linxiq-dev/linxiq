@@ -269,13 +269,18 @@ export function createWebViewIpcDispatcher({
 }
 
 export function webviewBinary(installDir = resolvePaths().installDir) {
-  const exe = process.platform === 'win32' ? 'linxiq-webview.exe' : 'linxiq-webview'
-  const candidates = [
-    join(installDir, exe),
-    join(import.meta.dirname, exe),
-    join(import.meta.dirname, 'webview-shell', 'target', 'release', exe),
-    join(import.meta.dirname, 'webview-shell', 'target', 'debug', exe),
-  ]
+  const names = process.platform === 'win32'
+    ? ['linxiq-webview-shell.exe', 'linxiq-webview.exe']
+    : ['linxiq-webview-shell', 'linxiq-webview']
+  const candidates = []
+  for (const exe of names) {
+    candidates.push(
+      join(installDir, exe),
+      join(import.meta.dirname, exe),
+      join(import.meta.dirname, 'webview-shell', 'target', 'release', exe),
+      join(import.meta.dirname, 'webview-shell', 'target', 'debug', exe),
+    )
+  }
   return candidates.find(p => existsSync(p)) ?? null
 }
 

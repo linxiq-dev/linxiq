@@ -84,13 +84,21 @@ function createMockCloud() {
         })
       }
       const uploadId = `up-${uploads.size + 1}`
-      uploads.set(uploadId, { path, baseRev, sizeBytes, sha256, data: null })
-      return { uploadId, uploadUrl: `https://r2.example/upload/${uploadId}`, blobKey: `blob/${uploadId}` }
+      const checksum = Buffer.from(sha256, 'hex').toString('base64')
+      uploads.set(uploadId, { path, baseRev, sizeBytes, sha256, data: null, forwardedHeaders: null })
+      return {
+        uploadId,
+        putUrl: `https://r2.example/upload/${uploadId}`,
+        headers: { 'x-amz-checksum-sha256': checksum },
+        blobKey: `blob/${uploadId}`,
+      }
     },
-    async uploadToPresignedUrl(uploadUrl, filePath) {
+    async uploadToPresignedUrl(putUrl, filePath, opts) {
       calls.twoPhase++
-      const uploadId = uploadUrl.split('/').pop()
+      const uploadId = putUrl.split('/').pop()
       const rec = uploads.get(uploadId)
+      assert.ok(opts?.headers?.['x-amz-checksum-sha256'], 'must forward x-amz-checksum-sha256 header')
+      rec.forwardedHeaders = opts.headers
       rec.data = readFileSync(filePath)
     },
     async finalizeUpload(uploadId) {
@@ -253,9 +261,11 @@ test('M2.4 flows.js: private/team cloud flows, rejects public, resolves {{secret
       executeStep: async step => ({ ok: true, executed: step.args.cmd }),
       api: async (method, path, body) => {
         if (method === 'POST' && path === '/api/v1/flows') {
+          // Enforce server.ts createFlowSchema.strict(): NO baseRev on POST!
+          assert.equal('baseRev' in body, false, 'POST /api/v1/flows must NOT include baseRev')
           const item = { id: 'fl-1', rev: 1, ...body }
           serverFlows.set('fl-1', item)
-          return item
+          return { flow: item }
         }
         if (method === 'PUT' && path === '/api/v1/flows/fl-1') {
           const cur = serverFlows.get('fl-1')
@@ -264,10 +274,16 @@ test('M2.4 flows.js: private/team cloud flows, rejects public, resolves {{secret
           }
           const updated = { ...cur, ...body, rev: cur.rev + 1 }
           serverFlows.set('fl-1', updated)
-          return updated
+          return { flow: updated }
         }
         if (method === 'GET' && path === '/api/v1/flows/fl-1') {
-          return serverFlows.get('fl-1')
+          return { flow: serverFlows.get('fl-1') }
+        }
+        if (method === 'DELETE' && path.startsWith('/api/v1/flows/fl-1')) {
+          assert.equal(path, '/api/v1/flows/fl-1?baseRev=1', 'DELETE must pass baseRev as query param')
+          assert.equal(body, undefined)
+          serverFlows.delete('fl-1')
+          return { ok: true }
         }
         if (method === 'GET' && path === '/api/v1/flows') {
           return { items: [...serverFlows.values()] }
@@ -281,16 +297,21 @@ test('M2.4 flows.js: private/team cloud flows, rejects public, resolves {{secret
       visibility: 'team',
       steps: [rawStep],
     })
+    assert.equal(created.id, 'fl-1')
     assert.equal(created.rev, 1)
 
     // Update with wrong baseRev triggers 409 CONFLICT
-    await assert.rejects(() => client.save(created, { id: 'fl-1', baseRev: 0 }), { code: 'CONFLICT' })
+    await assert.rejects(() => client.save(created, { id: 'fl-1', baseRev: 99 }), { code: 'CONFLICT' })
 
-    // Run resolves secrets locally at execution time
+    // Run resolves secrets locally at execution time (unwraps { flow } from GET)
     const runResult = await client.run('fl-1')
     assert.equal(runResult.stepsExecuted, 1)
     assert.equal(runResult.results[0].ok, true)
     assert.ok(runResult.results[0].outcome.executed.includes('tok-xyz'))
+
+    // Delete passes ?baseRev=1 query param
+    const removed = await client.remove('fl-1', { baseRev: 1 })
+    assert.equal(removed.ok, true)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

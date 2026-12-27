@@ -76,7 +76,7 @@ test('Fix 2: AgentBrowsers.restoreRunningNetworks restores exact saved port and 
     await pool.syncSource(src.id)
     const [node] = await pool.listNodes()
     await pool.recordProbe(node.id, {
-      ok: true, exitIp: '203.198.250.22', ipv4: '203.198.250.22', hasIpv6Drift: false,
+      ok: true, exitIp: '192.0.2.22', ipv4: '192.0.2.22', hasIpv6Drift: false,
       country: 'HK', city: 'Hong Kong', timezone: 'Asia/Hong_Kong', isp: 'PCCW IMS', ipRisk: 'residential', latencyMs: 120,
     })
 
@@ -87,7 +87,7 @@ test('Fix 2: AgentBrowsers.restoreRunningNetworks restores exact saved port and 
       spawnProc: () => Object.assign(new EventEmitter(), { exitCode: null, kill() { this.exitCode = 0; this.emit('exit', 0) } }),
       fetchApi: async () => ({ ok: true, status: 204 }),
       probe: async () => ({
-        ok: true, exitIp: '203.198.250.22', ipv4: '203.198.250.22', hasIpv6Drift: false,
+        ok: true, exitIp: '192.0.2.22', ipv4: '192.0.2.22', hasIpv6Drift: false,
         country: 'HK', city: 'Hong Kong', timezone: 'Asia/Hong_Kong', lang: 'zh-HK',
         acceptLanguage: 'zh-HK,zh-TW;q=0.9', isp: 'PCCW IMS', ipRisk: 'residential', latencyMs: 110,
       }),
@@ -207,7 +207,7 @@ test('Fix 4: MihomoGateway preferResidential ranks real residential above health
 
     // Even if BGP node was already probed healthy (datacenter), pickCandidate MUST prefer unprobed residential nodes
     await pool.recordProbe(bgp.id, {
-      ok: true, exitIp: '203.175.14.53', ipv4: '203.175.14.53', hasIpv6Drift: false,
+      ok: true, exitIp: '203.0.113.53', ipv4: '203.0.113.53', hasIpv6Drift: false,
       country: 'HK', city: 'Hong Kong', timezone: 'Asia/Hong_Kong', isp: 'GOALNOW NETWORK', ipRisk: 'datacenter', latencyMs: 50,
     })
 
@@ -223,12 +223,12 @@ test('Fix 4: MihomoGateway preferResidential ranks real residential above health
         probeIdx++
         if (probeIdx === 1) {
           return {
-            ok: true, exitIp: '203.175.14.99', ipv4: '203.175.14.99', hasIpv6Drift: false,
+            ok: true, exitIp: '203.0.113.99', ipv4: '203.0.113.99', hasIpv6Drift: false,
             country: 'HK', city: 'Hong Kong', timezone: 'Asia/Hong_Kong', isp: 'Some Cloud Ltd', ipRisk: 'datacenter', latencyMs: 80,
           }
         }
         return {
-          ok: true, exitIp: '203.198.250.88', ipv4: '203.198.250.88', hasIpv6Drift: false,
+          ok: true, exitIp: '192.0.2.88', ipv4: '192.0.2.88', hasIpv6Drift: false,
           country: 'HK', city: 'Hong Kong', timezone: 'Asia/Hong_Kong', isp: 'PCCW IMS Limited', ipRisk: 'residential', latencyMs: 140,
         }
       },
@@ -239,7 +239,7 @@ test('Fix 4: MihomoGateway preferResidential ranks real residential above health
 
     const leased = await gw.lease({ ownerId: 'browser:agent-test02', country: 'HK', bucket: 'residential', preferResidential: true })
     assert.equal(leased.ipRisk, 'residential')
-    assert.equal(leased.exitIp, '203.198.250.88')
+    assert.equal(leased.exitIp, '192.0.2.88')
     assert.equal(leased.nodeId, res303.id)
     assert.ok([res302.id, res303.id].includes(leased.nodeId))
     await gw.stop()
