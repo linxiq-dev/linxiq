@@ -34,10 +34,16 @@ const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex')
 const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
 
 const P25519 = (1n << 255n) - 19n
+const ED25519_L = (1n << 252n) + 27742317777372353535851937790883648493n
 
 function modP(n) {
   const r = n % P25519
   return r >= 0n ? r : r + P25519
+}
+
+function modL(n) {
+  const r = n % ED25519_L
+  return r >= 0n ? r : r + ED25519_L
 }
 
 function modPowP(base, exp) {
@@ -50,6 +56,58 @@ function modPowP(base, exp) {
     e >>= 1n
   }
   return result
+}
+
+const ED25519_D = modP(-121665n * modPowP(121666n, P25519 - 2n))
+const ED25519_BX = 15112221349535400772501151409588531511454012693041857206046113283949847762202n
+const ED25519_BY = modP(4n * modPowP(5n, P25519 - 2n))
+const ED25519_BASE = [ED25519_BX, ED25519_BY, 1n, modP(ED25519_BX * ED25519_BY)]
+const ED25519_ZERO = [0n, 1n, 1n, 0n]
+
+function edAdd([X1, Y1, Z1, T1], [X2, Y2, Z2, T2]) {
+  const A = modP((Y1 - X1) * (Y2 - X2))
+  const B = modP((Y1 + X1) * (Y2 + X2))
+  const C = modP(2n * ED25519_D * T1 * T2)
+  const D = modP(2n * Z1 * Z2)
+  const E = modP(B - A)
+  const F = modP(D - C)
+  const G = modP(D + C)
+  const H = modP(B + A)
+  return [modP(E * F), modP(G * H), modP(F * G), modP(E * H)]
+}
+
+function edMul(point, scalar) {
+  let acc = ED25519_ZERO
+  let cur = point
+  let n = scalar
+  while (n > 0n) {
+    if (n & 1n) acc = edAdd(acc, cur)
+    cur = edAdd(cur, cur)
+    n >>= 1n
+  }
+  return acc
+}
+
+function edAffine([X, Y, Z]) {
+  const zi = modPowP(Z, P25519 - 2n)
+  return { x: modP(X * zi), y: modP(Y * zi) }
+}
+
+function scalarToLe32(val) {
+  const out = Buffer.alloc(32)
+  let v = modL(val)
+  for (let i = 0; i < 32; i++) {
+    out[i] = Number(v & 0xffn)
+    v >>= 8n
+  }
+  return out
+}
+
+function edEncode(point) {
+  const { x, y } = edAffine(point)
+  const out = bigIntToLe32(y)
+  if (x & 1n) out[31] |= 0x80
+  return out
 }
 
 function leBytesToBigInt(bytes) {
@@ -251,6 +309,32 @@ export function signHandoffChallenge(privateKeyB64u, messageOrParams) {
   const msg = normalizeChallengeMessage(messageOrParams)
   const priv = ed25519PrivateKeyObj(privateKeyB64u)
   return b64u(cryptoSign(null, Buffer.from(msg, 'utf8'), priv))
+}
+
+/**
+ * Signal XEdDSA signature with a 32-byte raw X25519 private key (base64url).
+ * Verified directly by Control Plane `@local/remote-crypto` `verifyIdentity(publicKey, text, sig)`.
+ */
+export function signX25519HandoffChallenge(privateKeyB64u, messageOrParams) {
+  const msg = Buffer.from(normalizeChallengeMessage(messageOrParams), 'utf8')
+  const clamped = Buffer.from(fromB64u(privateKeyB64u))
+  if (clamped.length !== 32) throw fail('X25519 private key must be 32 raw bytes')
+  clamped[0] &= 248
+  clamped[31] &= 127
+  clamped[31] |= 64
+  const k = modL(leBytesToBigInt(clamped))
+  const { x } = edAffine(edMul(ED25519_BASE, k))
+  const a = (x & 1n) === 1n ? modL(ED25519_L - k) : k
+  const A = edEncode(edMul(ED25519_BASE, a))
+  const prefix = Buffer.alloc(32, 0xff)
+  prefix[0] = 0xfe
+  const rHash = createHash('sha512').update(prefix).update(scalarToLe32(a)).update(msg).update(randomBytes(64)).digest()
+  const r = modL(leBytesToBigInt(rHash))
+  const R = edEncode(edMul(ED25519_BASE, r))
+  const hHash = createHash('sha512').update(R).update(A).update(msg).digest()
+  const h = modL(leBytesToBigInt(hHash))
+  const S = scalarToLe32(modL(r + h * a))
+  return b64u(Buffer.concat([R, S]))
 }
 
 /**

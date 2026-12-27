@@ -512,7 +512,7 @@ export class AccountVault {
     const pendingRes = await this.api('GET', '/api/v1/vault/handoffs/pending')
     const pending = Array.isArray(pendingRes?.items) ? pendingRes.items : (Array.isArray(pendingRes) ? pendingRes : [])
     const devices = verifiedDevices ?? (await this.api('GET', '/api/v1/devices'))?.items ?? []
-    const deviceById = new Map(devices.map(d => [d.id, d]))
+    const deviceById = new Map(devices.map(d => [d.id ?? d.deviceId, d]))
 
     const delivered = []
     const rejected = []
@@ -523,18 +523,19 @@ export class AccountVault {
         userId: rawReq.userId ?? rawReq.user_id,
         targetDeviceId: rawReq.targetDeviceId ?? rawReq.target_device_id,
         targetPubkey: rawReq.targetPubkey ?? rawReq.target_pubkey,
-        targetKeyType: rawReq.targetKeyType ?? rawReq.keyType ?? 'ed25519',
+        targetKeyType: rawReq.targetKeyType ?? rawReq.keyType ?? undefined,
         epoch: Number(rawReq.epoch),
         challengeVerified: rawReq.challengeVerified === true || rawReq.challenge_verified === true || rawReq.challenge_verified === 1 || Boolean(rawReq.challengeVerifiedAt ?? rawReq.challenge_verified_at),
         confirmRequired: rawReq.confirmRequired === true || rawReq.confirm_required === true || rawReq.confirm_required === 1,
         confirmedAt: rawReq.confirmedAt ?? rawReq.confirmed_at ?? null,
       }
       const targetDevice = deviceById.get(req.targetDeviceId)
-      const targetDeviceUserId = targetDevice?.userId ?? targetDevice?.user_id
-      const targetDevicePubkey = targetDevice?.identityPubkey ?? targetDevice?.identity_pubkey
+      const targetDeviceUserId = targetDevice?.userId ?? targetDevice?.user_id ?? targetDevice?.membershipId
+      const targetDevicePubkey = targetDevice?.identityPubkey ?? targetDevice?.identity_pubkey ?? targetDevice?.identityKey ?? targetDevice?.pubkey
+      const targetDeviceStatus = targetDevice?.status ?? 'active'
       const pubkeyOk = Boolean(
         targetDevice &&
-        targetDevice.status === 'active' &&
+        targetDeviceStatus === 'active' &&
         targetDeviceUserId === this.identity.userId &&
         targetDevicePubkey === req.targetPubkey,
       )
@@ -574,7 +575,7 @@ export class AccountVault {
         userId: this.identity.userId,
         epoch: this.identity.vaultEpoch,
         targetDeviceId: req.targetDeviceId,
-        keyType: targetDevice?.keyType ?? req.targetKeyType ?? 'ed25519',
+        keyType: targetDevice?.keyType ?? req.targetKeyType ?? this.identityKey?.keyType ?? 'ed25519',
       })
       await this.api('POST', `/api/v1/vault/handoffs/${encodeURIComponent(req.id)}/deliver`, {
         expectedUserId: this.identity.userId,
@@ -592,7 +593,8 @@ export class AccountVault {
   /** Read and decrypt one vault item by ID. */
   async read(id) {
     const key = await this.vaultKey()
-    const res = await this.api('GET', `/api/v1/vault/items/${encodeURIComponent(id)}`)
+    const raw = await this.api('GET', `/api/v1/vault/items/${encodeURIComponent(id)}`)
+    const res = raw?.item ?? raw
     if (!res || res.deletedAt) return { version: res?.rev ?? 0, value: undefined }
     const box = typeof res.ciphertextB64 === 'string'
       ? JSON.parse(Buffer.from(res.ciphertextB64, 'base64').toString('utf8'))
@@ -601,7 +603,44 @@ export class AccountVault {
       version: res.rev ?? res.version ?? 1,
       value: openItem(key, { id, epoch: this.identity.vaultEpoch }, box),
       meta: res.meta ?? {},
+      kind: res.kind ?? 'other',
+      name: res.name ?? id,
     }
+  }
+
+  /** List (and optionally decrypt) all vault items for the signed-in account. */
+  async list({ decrypt = false } = {}) {
+    const res = await this.api('GET', '/api/v1/vault/items')
+    const items = Array.isArray(res?.items) ? res.items : []
+    if (!decrypt) {
+      return items.map(item => ({
+        id: item.id,
+        kind: item.kind,
+        name: item.name,
+        rev: item.rev,
+        epoch: item.epoch,
+        meta: item.meta ?? {},
+        updatedAt: item.updatedAt,
+        deletedAt: item.deletedAt ?? null,
+      }))
+    }
+    const key = await this.vaultKey()
+    const out = []
+    for (const item of items) {
+      if (item.deletedAt) continue
+      const box = typeof item.ciphertextB64 === 'string'
+        ? JSON.parse(Buffer.from(item.ciphertextB64, 'base64').toString('utf8'))
+        : item.box
+      out.push({
+        id: item.id,
+        kind: item.kind,
+        name: item.name,
+        rev: item.rev,
+        meta: item.meta ?? {},
+        value: openItem(key, { id: item.id, epoch: this.identity.vaultEpoch }, box),
+      })
+    }
+    return out
   }
 
   /** Encrypt and write one vault item with optimistic revision check. */

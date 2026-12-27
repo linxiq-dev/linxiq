@@ -267,6 +267,13 @@ export class OwnerControl {
   // Only the in-process window supplies the fourth argument. JSON parameters are untrusted.
   async handle(method, params = {}, signal, { desktop = false } = {}) {
     if (method === 'plugins' && this.plugins) return this.plugins(params)
+    if (method === 'v1Drive' && this.v1Drive) return this.v1Drive(params)
+    if (method === 'vaultV1' && this.vaultV1) return this.vaultV1(params)
+    if (method === 'flowsV1' && this.flowsV1) return this.flowsV1(params)
+    if (method === 'servicesV1' && this.servicesV1) return this.servicesV1(params)
+    if (method === 'pluginMarket' && this.pluginMarket) return this.pluginMarket(params)
+    if (method === 'openWebView' && this.openWebView) return this.openWebView(params)
+    if (method === 'webviewIpc' && this.webviewIpc) return this.webviewIpc(params)
     if (method === 'status') {
       // The tray reads the macOS permissions (it runs as linxiq) and sends them with its reads.
       if (params.permissions) this.problems?.report(params.permissions)

@@ -38,20 +38,27 @@ export function bindPluginHostToMcpGateway({
   const registered = new Set()
 
   async function sync() {
-    const snapshot = await pluginHost.status()
-    const installed = snapshot?.installed ?? []
+    let snapshot
+    if (typeof pluginHost?.status === 'function') {
+      snapshot = await pluginHost.status()
+    } else if (typeof pluginHost?.owner === 'function') {
+      snapshot = await pluginHost.owner({ action: 'status' }).catch(() => null)
+    }
+    const installed = snapshot?.installed ?? snapshot?.plugins ?? []
     const nextActive = new Set()
 
     for (const plugin of installed) {
-      if (!plugin.running || !plugin.enabled) continue
+      const isLive = plugin.running === true || plugin.state === 'ready'
+      if (!isLive || !plugin.enabled) continue
 
       // Verify 24h Ed25519 entitlement lease when configured for commercial plugins
-      if (typeof getLease === 'function' && leasePublicKeys) {
+      const resolvedKeys = typeof leasePublicKeys === 'function' ? leasePublicKeys() : leasePublicKeys
+      if (typeof getLease === 'function' && resolvedKeys) {
         const leaseRecord = getLease(plugin.id)
         if (leaseRecord) {
-          const pubKey = typeof leasePublicKeys === 'string'
-            ? leasePublicKeys
-            : (leasePublicKeys[leaseRecord.keyId] ?? Object.values(leasePublicKeys)[0])
+          const pubKey = typeof resolvedKeys === 'string'
+            ? resolvedKeys
+            : (resolvedKeys[leaseRecord.keyId] ?? Object.values(resolvedKeys)[0])
           const ticket = typeof leaseRecord === 'string' ? leaseRecord : leaseRecord.ticket
           try {
             verifyPluginLease(ticket, {
@@ -70,10 +77,10 @@ export function bindPluginHostToMcpGateway({
         ? plugin.liveTools
         : (Array.isArray(plugin.tools) ? plugin.tools : [])
       const tools = rawTools.map(t => (typeof t === 'string'
-        ? { name: t, description: `${plugin.name || plugin.id}: ${t}`, inputSchema: { type: 'object', properties: {} } }
+        ? { name: t, description: `${plugin.name || plugin.title || plugin.id}: ${t}`, inputSchema: { type: 'object', properties: {} } }
         : {
           name: t.name,
-          description: t.description || `${plugin.name || plugin.id}: ${t.name}`,
+          description: t.description || `${plugin.name || plugin.title || plugin.id}: ${t.name}`,
           inputSchema: t.inputSchema || { type: 'object', properties: {} },
           ...(t.annotations ? { annotations: t.annotations } : {}),
         }))
@@ -81,18 +88,24 @@ export function bindPluginHostToMcpGateway({
       nextActive.add(plugin.id)
       gateway.registerPlugin({
         id: plugin.id,
+        ...(typeof plugin.instructions === 'string' && plugin.instructions.trim()
+          ? { instructions: plugin.instructions.trim() }
+          : {}),
         tools,
         async call(toolName, args, ctx) {
-          const response = await pluginHost.call(
-            plugin.id,
-            {
-              jsonrpc: '2.0',
-              id: 1,
-              method: 'tools/call',
-              params: { name: toolName, arguments: args ?? {} },
-            },
-            { signal: ctx?.signal },
-          )
+          const rpcMsg = {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: toolName, arguments: args ?? {} },
+          }
+          const response = typeof pluginHost.call === 'function'
+            ? await pluginHost.call(plugin.id, rpcMsg, { signal: ctx?.signal })
+            : await pluginHost.rpc(
+              { deviceId: deviceId() || 'local-mcp', connectionId: ctx?.sessionId || 'local-mcp', signal: ctx?.signal },
+              `plugin:${plugin.id}`,
+              rpcMsg,
+            )
           if (response?.error) {
             throw Object.assign(
               new Error(response.error.message || 'Plugin tool call failed'),

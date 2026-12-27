@@ -21,10 +21,16 @@ function decodeB64u(text) {
   return Buffer.from(text, 'base64url')
 }
 
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
+
 function toPublicKey(key) {
   if (typeof key === 'string') {
     if (key.includes('BEGIN PUBLIC KEY')) return createPublicKey(key)
-    return createPublicKey({ key: Buffer.from(key, 'base64'), format: 'der', type: 'spki' })
+    const raw = Buffer.from(key, /^[A-Za-z0-9_-]+$/.test(key) ? 'base64url' : 'base64')
+    if (raw.length === 32) {
+      return createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, raw]), format: 'der', type: 'spki' })
+    }
+    return createPublicKey({ key: raw, format: 'der', type: 'spki' })
   }
   return key
 }

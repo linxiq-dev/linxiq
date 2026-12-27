@@ -134,7 +134,9 @@ import { createAddPage } from './add-window.js'
 import { awaitDeviceApproval } from './access-receipt.js'
 import { pathToFileURL } from 'node:url'
 import { sharedStorage } from './storage/index.js'
+import { startV1DriveSync } from './storage/r2-cloud.js'
 import { runStorageCli } from './storage/cli.js'
+import { fetchMarketCatalog, installFromMarket, fetchAndVerifyLease, fetchSitePluginKeys, loadSavedLeases } from './plugins/market.js'
 import { createStoragePage } from './storage-window.js'
 import { createServices } from './services.js'
 import { createWechatWake, WECHAT_WAKE_CAPABILITY, WECHAT_WAKE_RPC } from './wechat-wake.js'
@@ -159,7 +161,7 @@ import { prepareFlowRunner, runPlaywrightFlow, withFlowNavigation } from './play
 import { resolveToolTarget, withFlowStartupTime } from './browser-target.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
-import { allowFlowStep, flowChangeLines, FlowLibrary, flowReplayMs, flowsFile, flowStats, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
+import { allowFlowStep, createCloudFlowClient, flowChangeLines, FlowLibrary, flowReplayMs, flowsFile, flowStats, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
 import { AccountVault, localKeeper, vaultFile } from './vault.js'
 import { allowsRememberedSecretUse, allowsUnattended, mask, SecretUses, VaultSecrets } from './vault-secrets.js'
 import { useVaultHooks, VaultDevices } from './vault-devices.js'
@@ -167,7 +169,7 @@ import { GUARD_SOCKET, GuardSecrets, GuardVault } from './vault-guard-client.js'
 import { asAdministrator, guardInstalled, installScript, removeScript } from './vault-guard-install.js'
 import { exportKeePass, readKeePass } from './vault-export.js'
 import { checkVaultReference, onSites } from '../linxiq-browser/src/flow.js'
-import { deviceCode } from './vault-crypto.js'
+import { deviceCode, signX25519HandoffChallenge } from './vault-crypto.js'
 import { describeStep } from '../linxiq-browser/src/flow.js'
 import { systemInfo } from './system-info.js'
 /** linxiq's own sites: their /app pages are the person's in every browser here (the extension refuses them to Agents). */
@@ -955,13 +957,13 @@ async function start() {
   // The account vault (vault.js): opened for the account here or on another computer, its key kept here once
   // opened (signing in with the password opens it). The notebook and the 做法库 go into it as two items, merged with
   // the copy here both ways; the end-to-end sync between computers goes on beside it for older linxiq.
-  let vaultState, vaultTimer, vaultSyncing
+  let vaultState, vaultTimer, vaultSyncing, hostIdentity
   const vaultSession = () => runtime
   const vaultScope = () => {
     const current = runtime, server = settings.server, account = settings.account
     const check = () => {
       if (!current || current !== runtime || !server || settings.server !== server || settings.account !== account)
-        throw Object.assign(new Error('账号或服务器已切换，保险箱操作已停止'), { code: 'VAULT_NOT_ALLOWED' })
+        throw Object.assign(new Error('账号或服务器已切换，保险箱操作已停止'), { code: 'VAULT_ACCOUNT_SWITCHED' })
     }
     const auth = async (method, url) => {
       check()
@@ -976,7 +978,7 @@ async function start() {
         headers: { ...await auth(method, url.href), 'x-linxiq-ui': '1', ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) })
       const data = await response.json().catch(() => ({}))
       check()
-      if (!response.ok) throw Object.assign(new Error(data?.error?.code ?? `HTTP ${response.status}`), { code: data?.error?.code ?? (response.status === 404 ? 'METHOD_NOT_FOUND' : `HTTP_${response.status}`) })
+      if (!response.ok) throw Object.assign(new Error(data?.error?.message ?? data?.error?.code ?? `HTTP ${response.status}`), { status: response.status, code: data?.error?.code ?? (response.status === 404 ? 'METHOD_NOT_FOUND' : `HTTP_${response.status}`), details: data?.error?.details })
       return data
     }
     return { current, api, auth, check }
@@ -991,7 +993,16 @@ async function start() {
   const localVault = () => {
     const file = vaultFile(home, settings.server, settings.account)
     if (vaultState?.file !== file || vaultState?.sessionAtStart !== vaultSession()) {
+      const idKey = hostIdentity
+        ? {
+          keyType: 'x25519',
+          publicKey: hostIdentity.publicKey,
+          privateKey: hostIdentity.privateKey,
+          sign: msg => signX25519HandoffChallenge(hostIdentity.privateKey, msg),
+        }
+        : null
       vaultState = new AccountVault({ file, server: () => settings.server, session: vaultSession, account: () => settings.account,
+        deviceId: () => hostId, identityKey: idKey,
         vaultPolicy: () => settings.vaultPolicy ?? (settings.role === 'worker' ? 'none' : 'auto'), name: () => settings.name,
         api: vaultScope().api, keeper: localKeeper({ home }), log: line => console.log(line) })
     }
@@ -1788,7 +1799,7 @@ async function start() {
       try { control.check({deviceId:id}); return agentScopes.allows(id,'plugins') } catch { return false }
     },
     freshAllows: id => agentScopes.freshVerdict(id,'plugins'),
-    onToolsChanged: () => { announceTools('plugins') },
+    onToolsChanged: () => { announceTools('plugins'); void pluginMcpBridge?.sync?.().catch(() => {}) },
     onSubscriptionsEnded: items => {
       for (const { peer, connectionId, connector, uri } of items) {
         const sender = peerSenders.get(connectionId)
@@ -2099,7 +2110,8 @@ async function start() {
   }
   const ensureController = async () => {
     try {
-      hostId = (await identities(settings).loadOrCreate(settings.name)).deviceId
+      hostIdentity = await identities(settings).loadOrCreate(settings.name)
+      hostId = hostIdentity.deviceId
       // The host an Agent added publishes its own services. The Agent's controller
       // is separate; a host with no control grant must not request an extra one.
       if (process.platform !== 'linux' || !settings.addedBy || settings.access?.control) await ensureControllerRole(settings)
@@ -3105,21 +3117,229 @@ async function start() {
     if (e.code === 'EADDRINUSE') { console.error('This linxiq home is already running.'); process.exit(73) }
     throw e
   }
+  // Linxiq 1.0 Cloud Drive (R2), Vault Route A, Cloud Flows, Services & Plugin Market control handlers
+  let v1DriveHandle = null
+  let v1DriveOpening = null
+  const ensureV1Drive = async () => {
+    if (v1DriveHandle) return v1DriveHandle
+    if (!runtime || !settings.server) throw new Error('请先登录 Linxiq 账号')
+    return v1DriveOpening ??= startV1DriveSync({
+      metaDir: join(home, 'drive-v1'),
+      driveDir: settings.driveDir || resolvedPaths.driveDir,
+      server: () => remoteServer(),
+      token: () => runtime.hostAccessToken(),
+      deviceId: hostId || 'local',
+      isOnline: () => runtime?.hostStatus().online === true,
+      registerSidebarShortcut: true,
+      log: line => console.log(line),
+    }).then(h => { v1DriveHandle = h; return h }).finally(() => { v1DriveOpening = null })
+  }
+  const ensureHostIdentityLoaded = async () => {
+    if (!hostIdentity && settings.server) {
+      hostIdentity = await identities(settings).loadOrCreate(settings.name)
+      hostId = hostIdentity.deviceId
+    }
+    return hostIdentity
+  }
+  const v1CloudFlows = () => createCloudFlowClient({
+    api: (method, path, body) => vaultScope().api(method, path, body),
+    cacheFile: join(home, 'flows-v1-cache.json'),
+  })
+  control.v1Drive = async ({ op = 'status', ...p } = {}) => {
+    const { cloud, engine } = await ensureV1Drive()
+    if (op === 'status') return engine.status()
+    if (op === 'sync') return engine.sync()
+    if (op === 'list' || op === 'ls') return cloud.list({ prefix: p.prefix, includeDeleted: p.includeDeleted === true })
+    if (op === 'quota') return cloud.quota()
+    if (op === 'conflicts') return { conflicts: engine.listConflicts() }
+    if (op === 'resolve') return engine.resolveConflict(p.path, p.resolution)
+    if (op === 'pin') return engine.pin(p.path)
+    if (op === 'unpin') return engine.unpin(p.path)
+    if (op === 'read') return { path: p.path, text: (await cloud.download(p.path)).toString('utf8') }
+    if (op === 'write') return cloud.putDirect({ path: p.path, baseRev: Number(p.baseRev ?? 0), bytes: Buffer.from(String(p.text ?? ''), 'utf8') })
+    if (op === 'delete') return cloud.delete({ path: p.path, baseRev: Number(p.baseRev ?? 1) })
+    if (op === 'revisions') return cloud.revisions(p.path)
+    throw new Error(`未知的 1.0 云盘操作: ${op}`)
+  }
+  control.vaultV1 = async ({ op = 'status', ...p } = {}) => {
+    await ensureHostIdentityLoaded()
+    const v = localVault()
+    if (op === 'status') return v.syncStatus()
+    if (op === 'init') return v.initVault()
+    if (op === 'handoff') return v.requestHandoff()
+    if (op === 'receive') return v.receiveHandoff(p.handoffId)
+    if (op === 'deliver' || op === 'fulfill') return v.fulfillPendingHandoffs()
+    if (op === 'list') return { items: await v.list({ decrypt: p.decrypt === true }) }
+    if (op === 'get') return v.read(p.id)
+    if (op === 'put') return v.put(p.id, Number(p.baseRev ?? 0), p.value, { kind: p.kind || 'other', name: p.name || p.id, meta: p.meta || {} })
+    throw new Error(`未知的 1.0 保险箱操作: ${op}`)
+  }
+  control.flowsV1 = async ({ op = 'list', ...p } = {}) => {
+    const client = v1CloudFlows()
+    if (op === 'list') return { items: await client.list({ visibility: p.visibility, teamId: p.teamId }) }
+    if (op === 'get') return client.get(p.id)
+    if (op === 'save') return client.save(p.flow, { id: p.id, baseRev: p.baseRev })
+    if (op === 'delete') return client.remove(p.id, { baseRev: p.baseRev })
+    throw new Error(`未知的 1.0 做法操作: ${op}`)
+  }
+  control.servicesV1 = async ({ op = 'list', ...p } = {}) => {
+    await ensureHostIdentityLoaded()
+    const api = vaultScope().api
+    if (op === 'list') return api('GET', '/api/v1/services')
+    if (op === 'create') return api('POST', '/api/v1/services', { deviceId: p.deviceId || hostId, slug: p.slug, name: p.name, localPort: Number(p.localPort), ...(p.entry ? { entry: p.entry } : {}) })
+    if (op === 'patch') return api('PATCH', `/api/v1/services/${encodeURIComponent(p.id)}`, p.patch ?? {})
+    if (op === 'delete') return api('DELETE', `/api/v1/services/${encodeURIComponent(p.id)}`)
+    throw new Error(`未知的 1.0 共享服务操作: ${op}`)
+  }
+  let cachedLeasePublicKey = null
+  const refreshSiteLeaseKey = async () => {
+    if (!settings.server) return cachedLeasePublicKey
+    try {
+      const site = await fetchSitePluginKeys({ server: remoteServer() })
+      if (site.pluginLeasePublicKey) cachedLeasePublicKey = site.pluginLeasePublicKey
+    } catch { /* non-fatal when offline */ }
+    return cachedLeasePublicKey
+  }
+  const marketDir = () => join(home, 'plugins-market')
+  control.pluginMarket = async ({ op = 'catalog', ...p } = {}) => {
+    if (!runtime || !settings.server) throw new Error('请先登录 Linxiq 账号')
+    const server = remoteServer()
+    const token = () => runtime.hostAccessToken()
+    if (op === 'catalog') {
+      return { items: await fetchMarketCatalog({ server, token, channel: p.channel || 'prod' }) }
+    }
+    if (op === 'lease') {
+      const leaseKey = await refreshSiteLeaseKey()
+      return fetchAndVerifyLease({ server, token, pluginId: p.id, leasePublicKey: leaseKey, deviceId: hostId })
+    }
+    if (op === 'install') {
+      const leaseKey = await refreshSiteLeaseKey()
+      const hostAdapter = {
+        admin: (action, params) => plugins.owner({ action, params }),
+      }
+      const res = await installFromMarket({
+        host: hostAdapter,
+        server,
+        token,
+        directory: marketDir(),
+        pluginId: p.id,
+        channel: p.channel || 'prod',
+        enable: p.enable !== false,
+        publisherPublicKeyPem: p.publisherPublicKeyPem,
+        leasePublicKey: leaseKey,
+        deviceId: hostId,
+      })
+      await pluginMcpBridge?.sync?.().catch(() => {})
+      return res
+    }
+    throw new Error(`未知的 1.0 插件市场操作: ${op}`)
+  }
+  const mcpCoreTools = [
+    {
+      name: 'link_devices',
+      description: 'List signed-in account devices and local Linxiq host status.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      async call() {
+        const localStatus = control.status()
+        let items = []
+        if (runtime && settings.server) {
+          const res = await vaultScope().api('GET', '/api/v1/devices').catch(() => ({ items: [] }))
+          items = Array.isArray(res?.items) ? res.items : []
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ selfDeviceId: hostId ?? null, online: localStatus.online, devices: items }, null, 2) }] }
+      },
+    },
+    {
+      name: 'link_storage',
+      description: 'Operate on the 1.0 R2 Cloud Drive (status, sync, list, read, write, delete, conflicts, resolve, pin, unpin, quota).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          op: { type: 'string', enum: ['status', 'sync', 'list', 'read', 'write', 'delete', 'conflicts', 'resolve', 'pin', 'unpin', 'quota'] },
+          path: { type: 'string' },
+          prefix: { type: 'string' },
+          text: { type: 'string' },
+          baseRev: { type: 'integer', minimum: 0 },
+          resolution: { type: 'string', enum: ['local', 'cloud', 'agent'] },
+        },
+        required: ['op'],
+        additionalProperties: false,
+      },
+      async call(args) {
+        const out = await control.v1Drive(args)
+        return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
+      },
+    },
+    {
+      name: 'link_vault',
+      description: 'Inspect 1.0 Account Vault status or item metadata (never leaks raw secrets unprompted).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          op: { type: 'string', enum: ['status', 'list'] },
+        },
+        required: ['op'],
+        additionalProperties: false,
+      },
+      async call(args) {
+        const out = await control.vaultV1({ op: args.op, decrypt: false })
+        return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
+      },
+    },
+    {
+      name: 'link_flows',
+      description: 'List or inspect cloud-synced private/team flows (/api/v1/flows).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          op: { type: 'string', enum: ['list', 'get'] },
+          id: { type: 'string' },
+          visibility: { type: 'string', enum: ['private', 'team'] },
+        },
+        required: ['op'],
+        additionalProperties: false,
+      },
+      async call(args) {
+        const out = await control.flowsV1(args)
+        return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
+      },
+    },
+    {
+      name: 'link_services',
+      description: 'List shared HTTP/WS services registered on the 1.0 Control Plane (/api/v1/services).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          op: { type: 'string', enum: ['list'] },
+        },
+        additionalProperties: false,
+      },
+      async call() {
+        const out = await control.servicesV1({ op: 'list' })
+        return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
+      },
+    },
+  ]
   try {
     mcpGateway = await createLocalMcpGateway({
       dataDir: home,
       driveDir: settings.driveDir || resolvedPaths.driveDir,
       getInjectPaths: () => Array.isArray(settings.contextInjectPaths) && settings.contextInjectPaths.length ? settings.contextInjectPaths : ['AGENTS.md'],
+      coreTools: mcpCoreTools,
       version: VERSION,
       log: line => console.log(line),
     })
     pluginMcpBridge = bindPluginHostToMcpGateway({
       pluginHost: plugins,
       gateway: mcpGateway,
-      userId: () => settings.account,
+      getLease: pluginId => loadSavedLeases(marketDir())[pluginId] ?? null,
+      leasePublicKeys: () => cachedLeasePublicKey,
+      userId: () => undefined,
       deviceId: () => hostId,
     })
+    void refreshSiteLeaseKey()
     void pluginMcpBridge.sync().catch(() => {})
+    setInterval(() => { void pluginMcpBridge?.sync?.().catch(() => {}) }, 10_000).unref?.()
   } catch (error) {
     console.warn(`local mcp gateway: ${error.message}`)
   }
@@ -4190,6 +4410,70 @@ else if (command === 'storage') {
     await runStorageCli(process.argv.slice(3), {
       call: (method, params, timeoutMs) => requestControl(method, params, home, timeoutMs),
     })
+  } catch (error) { fail(error.message) }
+}
+else if (command === 'drive') {
+  const [op = 'status', arg1, arg2] = positional
+  try {
+    const params = {
+      op,
+      ...(arg1 ? (op === 'list' || op === 'ls' ? { prefix: arg1 } : { path: arg1 }) : {}),
+      ...(arg2 ? (op === 'resolve' ? { resolution: arg2 } : { text: arg2 }) : {}),
+      ...(option('--base-rev') !== undefined ? { baseRev: Number(option('--base-rev')) } : {}),
+      ...(process.argv.includes('--include-deleted') ? { includeDeleted: true } : {}),
+    }
+    const reply = await requestControl('v1Drive', params, home, 120_000)
+    if (reply === null) fail('linxiq is not running on this computer')
+    console.log(JSON.stringify(reply, null, 2))
+  } catch (error) { fail(error.message) }
+}
+else if (command === 'vault') {
+  const [op = 'status', arg1, arg2] = positional
+  try {
+    const params = {
+      op,
+      ...(op === 'receive' && arg1 ? { handoffId: arg1 } : arg1 ? { id: arg1 } : {}),
+      ...(op === 'put' && arg2 !== undefined ? { value: (() => { try { return JSON.parse(arg2) } catch { return { secret: arg2 } } })() } : {}),
+      ...(option('--kind') ? { kind: option('--kind') } : {}),
+      ...(option('--name') ? { name: option('--name') } : {}),
+      ...(option('--base-rev') !== undefined ? { baseRev: Number(option('--base-rev')) } : {}),
+      ...(process.argv.includes('--decrypt') ? { decrypt: true } : {}),
+    }
+    const reply = await requestControl('vaultV1', params, home, 60_000)
+    if (reply === null) fail('linxiq is not running on this computer')
+    console.log(JSON.stringify(reply, null, 2))
+  } catch (error) { fail(error.message) }
+}
+else if (command === 'flows') {
+  const [op = 'list', arg1] = positional
+  try {
+    const params = {
+      op,
+      ...(arg1 && op !== 'save' ? { id: arg1 } : {}),
+      ...(op === 'save' && arg1 ? { flow: JSON.parse(readFileSync(resolve(arg1), 'utf8')) } : {}),
+      ...(option('--id') ? { id: option('--id') } : {}),
+      ...(option('--base-rev') !== undefined ? { baseRev: Number(option('--base-rev')) } : {}),
+      ...(option('--visibility') ? { visibility: option('--visibility') } : {}),
+    }
+    const reply = await requestControl('flowsV1', params, home, 30_000)
+    if (reply === null) fail('linxiq is not running on this computer')
+    console.log(JSON.stringify(reply, null, 2))
+  } catch (error) { fail(error.message) }
+}
+else if (command === 'market') {
+  const [op = 'catalog', id] = positional
+  try {
+    const pubKeyFile = option('--publisher-key')
+    const params = {
+      op,
+      ...(id ? { id } : {}),
+      channel: option('--channel') || 'prod',
+      ...(process.argv.includes('--no-enable') ? { enable: false } : {}),
+      ...(pubKeyFile ? { publisherPublicKeyPem: readFileSync(resolve(pubKeyFile), 'utf8') } : {}),
+    }
+    const reply = await requestControl('pluginMarket', params, home, 180_000)
+    if (reply === null) fail('linxiq is not running on this computer')
+    console.log(JSON.stringify(reply, null, 2))
   } catch (error) { fail(error.message) }
 }
 else if (command === 'browsers') {
