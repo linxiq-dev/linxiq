@@ -242,11 +242,15 @@ export class AccountVault {
     return result
   }
 
+  storageFileFor(uid, did) {
+    const id = createHash('sha256').update(JSON.stringify([this.endpoint ?? '', uid, did])).digest('hex').slice(0, 24)
+    return join(dirname(this.file), `v1-${id}.json`)
+  }
+
   get storageFile() {
     const uid = this.identity?.userId ?? this.userId() ?? this.who
     const did = this.identity?.deviceId ?? this.deviceId() ?? 'local'
-    const id = createHash('sha256').update(JSON.stringify([this.endpoint ?? '', uid, did])).digest('hex').slice(0, 24)
-    return join(dirname(this.file), `v1-${id}.json`)
+    return this.storageFileFor(uid, did)
   }
 
   readLocal() {
@@ -258,6 +262,22 @@ export class AccountVault {
       if (this.identity?.deviceId && saved.deviceId !== this.identity.deviceId) return undefined
       return saved
     } catch {
+      // Seamless migration: if the device initialized before server returned UUID userId,
+      // migrate the legacy email-keyed v1 file (matching same account email + deviceId) to canonical UUID file.
+      const canonicalUid = this.identity?.userId
+      const canonicalDid = this.identity?.deviceId ?? this.deviceId() ?? 'local'
+      if (canonicalUid && this.who && canonicalUid !== this.who) {
+        const legacyFile = this.storageFileFor(this.who, canonicalDid)
+        try {
+          const legacy = JSON.parse(readFileSync(legacyFile, 'utf8'))
+          if (legacy?.version === 3 && legacy.userId === this.who && legacy.deviceId === canonicalDid) {
+            const migrated = { ...legacy, userId: canonicalUid, deviceId: canonicalDid }
+            mkdirSync(dirname(this.storageFile), { recursive: true, mode: 0o700 })
+            writeFileAtomic(this.storageFile, JSON.stringify(migrated) + '\n', 0o600)
+            return migrated
+          }
+        } catch { /* no legacy file to migrate */ }
+      }
       return undefined
     }
   }

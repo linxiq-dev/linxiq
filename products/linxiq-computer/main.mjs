@@ -992,7 +992,7 @@ async function start() {
   let guardState
   const localVault = () => {
     const file = vaultFile(home, settings.server, settings.account)
-    if (vaultState?.file !== file || vaultState?.sessionAtStart !== vaultSession()) {
+    if (vaultState?.file !== file || vaultState?.sessionAtStart !== vaultSession() || vaultState?.identityKey?.publicKey !== hostIdentity?.publicKey) {
       const idKey = hostIdentity
         ? {
           keyType: 'x25519',

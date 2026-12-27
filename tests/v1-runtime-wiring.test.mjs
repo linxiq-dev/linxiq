@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { request as httpRequest } from 'node:http'
 import { createR2CloudAdapter, startV1DriveSync } from '../products/linxiq-computer/storage/r2-cloud.js'
+import { AccountVault, localKeeper } from '../products/linxiq-computer/vault.js'
+import { newMasterKey, newX25519DeviceKey, openMasterKeyFromHandoff, sealMasterKeyForHandoff } from '../products/linxiq-computer/vault-crypto.js'
 import { fetchAndVerifyLease, installFromMarket, pluginSigningPayload, verifyMarketSignature } from '../products/linxiq-computer/plugins/market.js'
 import { createLocalMcpGateway } from '../products/linxiq-computer/mcp-gateway.js'
 import { bindPluginHostToMcpGateway } from '../products/linxiq-computer/plugins/mcp-provider.js'
@@ -248,6 +250,67 @@ test('Plugin Market client + bindPluginHostToMcpGateway: Ed25519 signature, 24h 
     } finally {
       await gw.close()
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Vault handoff accepts both standard base64 & base64url, and migrates email-keyed local key to canonical UUID', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lxq-vault-mig-'))
+  try {
+    // 1. Standard base64 & base64url roundtrip
+    const kp = newX25519DeviceKey()
+    const mk = newMasterKey()
+    const aad = { userId: '01a2b877-5cdc-7a8e-ace0-9a8c0786bee7', epoch: 1, targetDeviceId: 'dev-mac', targetPubkey: kp.publicKey }
+    const stdB64 = sealMasterKeyForHandoff(kp.publicKey, mk, { ...aad, keyType: 'x25519' })
+    const b64url = stdB64.replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
+    assert.deepEqual(openMasterKeyFromHandoff(kp.privateKey, stdB64, aad), mk)
+    assert.deepEqual(openMasterKeyFromHandoff(kp.privateKey, b64url, aad), mk)
+
+    // 2. Email -> canonical UUID vault key migration
+    const endpoint = 'https://dev.linxiq.com'
+    const email = 'daily@example.invalid'
+    const uuid = '01a2b877-5cdc-7a8e-ace0-9a8c0786bee7'
+    const deviceId = '01a2b888-deec-7a80-b82f-a900f6131b5d'
+    const session = {}
+    let serverReturnsUuid = false
+    const fakeApi = async (method, path) => {
+      if (method === 'GET' && path === '/api/v1/vault/status') {
+        return serverReturnsUuid
+          ? { vaultEpoch: 1, userId: uuid, deviceId, confirmOnOldDevice: false }
+          : { vaultEpoch: 0 }
+      }
+      if (method === 'POST' && path === '/api/v1/vault/init') return { epoch: 1 }
+      throw new Error(`unexpected ${method} ${path}`)
+    }
+    const v1 = new AccountVault({
+      file: join(dir, 'vault.json'),
+      server: () => endpoint,
+      session: () => session,
+      account: () => email,
+      deviceId: () => deviceId,
+      api: fakeApi,
+      keeper: localKeeper({ home: dir }),
+    })
+    const initRes = await v1.initVault()
+    assert.equal(initRes.open, true)
+    const originalKey = await v1.vaultKey()
+
+    // Now Control Plane starts returning canonical UUID userId
+    serverReturnsUuid = true
+    const v2 = new AccountVault({
+      file: join(dir, 'vault.json'),
+      server: () => endpoint,
+      session: () => session,
+      account: () => email,
+      deviceId: () => deviceId,
+      api: fakeApi,
+      keeper: localKeeper({ home: dir }),
+    })
+    const st = await v2.syncStatus()
+    assert.equal(st.open, true)
+    assert.equal(st.vaultEpoch, 1)
+    assert.deepEqual(await v2.vaultKey(), originalKey)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

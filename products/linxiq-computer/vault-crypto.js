@@ -414,16 +414,21 @@ export function sealMasterKeyForHandoff(targetPubkey, masterKey, { userId, epoch
   const aad = Buffer.from(JSON.stringify(['linxiq-vault-handoff-v1', userId, epoch, targetDeviceId, targetPubkey]), 'utf8')
   const targetX25519 = keyType === 'x25519' ? fromB64u(targetPubkey) : ed25519PubToX25519Pub(rawEd25519Pub(targetPubkey))
   const box = wrapWithX25519(targetX25519, masterKey, aad, keyType)
-  return b64u(Buffer.from(JSON.stringify(box), 'utf8'))
+  return Buffer.from(JSON.stringify(box), 'utf8').toString('base64')
 }
 
 /**
  * Route A (§3.5): Opens a sealed master-key handoff envelope verifying AAD `(userId, epoch, targetDeviceId, targetPubkey)`.
+ * Accepts BOTH standard base64 (`+`, `/`, `=`) and base64url (`-`, `_`).
  */
 export function openMasterKeyFromHandoff(privateKey, sealedMasterKeyB64, { userId, epoch, targetDeviceId, targetPubkey }) {
   let box
   try {
-    box = JSON.parse(fromB64u(sealedMasterKeyB64).toString('utf8'))
+    if (typeof sealedMasterKeyB64 !== 'string' || !sealedMasterKeyB64 || !/^[A-Za-z0-9+/_-]+=*$/.test(sealedMasterKeyB64)) {
+      throw new Error('invalid base64')
+    }
+    const normalized = sealedMasterKeyB64.replaceAll('-', '+').replaceAll('_', '/')
+    box = JSON.parse(Buffer.from(normalized, 'base64').toString('utf8'))
   } catch {
     throw fail('Malformed sealed master key envelope')
   }
