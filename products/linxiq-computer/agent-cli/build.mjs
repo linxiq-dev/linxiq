@@ -34,7 +34,10 @@ rmSync(join(folder, 'canvas'), { recursive: true, force: true })
 // Nor a window for terminals; but a Linux server of either kind gives one.
 await buildTerminal(join(folder, 'terminal'), { linux: true })
 cpSync(join(here, 'README.md'), join(folder, 'README.md'))
-for (const script of ['install.ps1', 'host.sh']) cpSync(join(here, script), join(out, script))
+cpSync(join(here, 'install.ps1'), join(out, 'install.ps1'))
+cpSync(join(here, '../installer/install.sh'), join(out, 'install-unified.sh'))
+cpSync(join(here, '../installer/install.ps1'), join(out, 'install-unified.ps1'))
+cpSync(join(here, '../linux/linxiq.service'), join(folder, 'linxiq.service'))
 writeFileSync(join(out, 'install.sh'), readFileSync(join(here, 'install.sh'), 'utf8')
   .replace('__LINXIQ_RELEASE_KEYS__', JSON.stringify(RELEASE_KEYS)), { mode: 0o755 })
 

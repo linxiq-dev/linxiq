@@ -94,6 +94,7 @@ Section "linxiq"
   Delete "$INSTDIR\linxiq-card.exe"
   !insertmacro NewAgentProgram
   File "${STAGE}\linxiq-pages.exe"
+  File /nonfatal "${STAGE}\linxiq-webview-shell.exe"
   File /nonfatal "${STAGE}\linxiq-webview.exe"
   File "${STAGE}\linxiq-storage.exe"
   File "${STAGE}\linxiq-storage-user.mjs"
@@ -118,11 +119,13 @@ Section "linxiq"
   RMDir /r "$INSTDIR\adapters"
   RMDir /r "$INSTDIR\canvas"
   RMDir /r "$INSTDIR\terminal"
+  RMDir /r "$INSTDIR\webui"
   File /r "${STAGE}\adapters"
   File /r "${STAGE}\terminal"
   File /r "${STAGE}\preview"
   File /r "${STAGE}\skills"
   File /r "${STAGE}\bin"
+  File /nonfatal /r "${STAGE}\webui"
   !insertmacro NewNode
   ; $INSTDIR\bin on the machine PATH, once. The value is read and written as it is in the registry (REG_EXPAND_SZ,
   ; %SystemRoot% kept): .NET's SetEnvironmentVariable would store it expanded as REG_SZ.

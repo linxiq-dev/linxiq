@@ -36,22 +36,25 @@ node "$root/products/linxiq-computer/build.mjs" --out "$runtime" >/dev/null
 # The browser extension linxiq installs into the browsers here (browser-install.js), next to the runtime.
 extension="$out/browser-extension"
 node "$root/products/linxiq-browser/build.mjs" --out "$extension" >/dev/null
-for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/mcp products/linxiq-computer/pages products/dsh-screen; do
+for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/mcp products/linxiq-computer/pages products/linxiq-computer/webview-shell products/dsh-screen; do
   cargo build --locked --release --manifest-path "$root/$crate/Cargo.toml" --target-dir "$root/$crate/target"
 done
 tray="$root/products/linxiq-computer/tray/target/release"
 view="$root/products/linxiq-computer/view/target/release/linxiq-view"
 # What Agents run as their linxiq MCP server (mcp-hub.js).
 mcp="$root/products/linxiq-computer/mcp/target/release/linxiq-mcp"
-# Desktop web windows and the canvas Agents draw on (pages.js).
+# Desktop web windows (pages.js) and 1.0 system WebView shell (webview-shell).
 pages="$root/products/linxiq-computer/pages/target/release/linxiq-pages"
+webview_shell="$root/products/linxiq-computer/webview-shell/target/release/linxiq-webview-shell"
 screen="$root/products/dsh-screen/target/release/dsh-screen"
 if [ "$mode" = --update ]; then
   dest="${LINXIQ_HOME:-$HOME/.local/share/linxiq}/app"
   mkdir -p "$dest"
-  cp "$runtime" "$tray/linxiq-tray" "$view" "$pages" "$mcp" "$screen" "$dest/"
+  cp "$runtime" "$tray/linxiq-tray" "$view" "$pages" "$webview_shell" "$mcp" "$screen" "$dest/"
   rm -rf "$dest/browser-extension" && cp -R "$extension" "$dest/browser-extension"
-  for part in preview skills canvas terminal; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
+  for part in preview skills terminal; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
+  webui_src="${LINXIQ_WEBUI_DIR:-$root/../linxiq-remote/products/remote-server/dist/public}"
+  if [ -f "$webui_src/index.html" ]; then rm -rf "$dest/webui" && cp -R "$webui_src" "$dest/webui"; fi
   echo "$dest (restart linxiq to load the update)"
   exit 0
 fi
@@ -73,7 +76,7 @@ if [ "$mode" = --dmg ]; then
     x86_64) arch=x64; chip='Intel 芯片' ;;
     *) echo 'Unsupported macOS architecture' >&2; exit 2 ;;
   esac
-  node_version=v26.15.0
+  node_version=${LINXIQ_NODE_VERSION:-v24.24.0}
   node_dist=node-$node_version-darwin-$arch
   mkdir -p "$resources/node/bin"
   # LINXIQ_NODE_DIR: a folder with bin/node and LICENSE of this version (an installed linxiq.app's Contents/Resources/node)
@@ -100,7 +103,7 @@ else
   cp "$view" "$viewer_binary"
   cp "$screen" "$macos/"
 fi
-cp "$tray/linxiq-app" "$tray/linxiq-tray" "$mcp" "$macos/"
+cp "$tray/linxiq-app" "$tray/linxiq-tray" "$webview_shell" "$mcp" "$macos/"
 swiftc -O -target "$(uname -m)-apple-macos${minimum}" "$root/products/linxiq-computer/macos/device-key.swift" -o "$macos/linxiq-device-key"
 # Give the device and remote windows their own application identity so LaunchServices can
 # launch the menu bar app even when a window is already open.
@@ -154,8 +157,12 @@ cp "$root/products/linxiq-computer/computer/driver-deps/package.json" "$root/pro
 (cd "$drivers" && npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
 [ -f "$drivers/node_modules/@trycua/cua-driver/dist/index.js" ] && [ -d "$drivers/node_modules/@trycua/cua-driver-darwin-$arch" ] || { echo 'The Mac desktop driver package is missing' >&2; exit 1; }
 cp -R "$extension" "$resources/browser-extension"
-# Beside the runtime (build.mjs writes them there): an Agent's live preview page, the linxiq skill, and the canvas's drawing libraries.
-for part in preview skills canvas terminal; do rm -rf "$resources/$part" && cp -R "$(dirname "$runtime")/$part" "$resources/$part"; done
+# Beside the runtime (build.mjs writes them there): preview, skills, terminal (canvas deferred off 1.0 main build).
+for part in preview skills terminal; do rm -rf "$resources/$part" && cp -R "$(dirname "$runtime")/$part" "$resources/$part"; done
+webui_src="${LINXIQ_WEBUI_DIR:-$root/../linxiq-remote/products/remote-server/dist/public}"
+if [ -f "$webui_src/index.html" ]; then
+  rm -rf "$resources/webui" && cp -R "$webui_src" "$resources/webui"
+fi
 if [ "$mode" = --dmg ]; then
   minimum=$(
     {

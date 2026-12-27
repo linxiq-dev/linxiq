@@ -19,15 +19,19 @@
 param(
   [string]$Runtime,
   [string]$Extension,
+  [string]$WebUiDir,
   [string]$ScreenArchive,
   [string]$ScreenVersion,
   [string]$Repository = $(if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'linxiq-dev/linxiq' }),
-  [string]$NodeVersion = '26.15.0',
+  [string]$NodeVersion = '24.24.0',
   [string]$PluginBundle,
   [switch]$AppLocalCrt
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+  $env:PATH = "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin;$env:USERPROFILE\.cargo\bin;" + $env:PATH
+}
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $link = Split-Path -Parent $here
 $root = Split-Path -Parent (Split-Path -Parent $link)
@@ -85,12 +89,20 @@ $keeper = Join-Path (Split-Path -Parent $Runtime) 'linxiq-agent-keeper.mjs'
 if (-not (Test-Path $keeper)) { throw "No linxiq-agent-keeper.mjs next to $Runtime (products/linxiq-computer/build.mjs writes it)" }
 Copy-Item $keeper $stage
 Copy-Item (Join-Path (Split-Path -Parent $Runtime) 'linxiq-storage-user.mjs') $stage
-# Beside the runtime (build.mjs writes them there): the live preview page of an Agent's `linxiq mcp` and the linxiq
-# skill `linxiq agent setup` installs into Agents.
-foreach ($name in 'preview', 'skills', 'adapters', 'canvas', 'terminal') {
+# Beside the runtime (build.mjs writes them there): the live preview page, skills, adapters, terminal (canvas deferred off 1.0 main build).
+foreach ($name in 'preview', 'skills', 'adapters', 'terminal') {
   $from = Join-Path (Split-Path -Parent $Runtime) $name
   if (-not (Test-Path $from)) { throw "No $name next to $Runtime (products/linxiq-computer/build.mjs writes it)" }
   Copy-Item $from (Join-Path $stage $name) -Recurse -Force
+}
+# Local bundled React WebUI static files for linxiq-webview-shell (§3.5 isolated local origin)
+if (-not $WebUiDir) {
+  $siblingWebUi = Join-Path (Split-Path -Parent $root) 'linxiq-remote\products\remote-server\dist\public'
+  if (Test-Path (Join-Path $siblingWebUi 'index.html')) { $WebUiDir = $siblingWebUi }
+}
+if ($WebUiDir -and (Test-Path (Join-Path $WebUiDir 'index.html'))) {
+  Step "local WebUI static bundle ($WebUiDir)"
+  Copy-Item $WebUiDir (Join-Path $stage 'webui') -Recurse -Force
 }
 # The linxiq command for terminals (installer.nsi puts bin on the PATH): this install's Node and runtime.
 New-Item -ItemType Directory -Force (Join-Path $stage 'bin') | Out-Null
@@ -219,14 +231,14 @@ foreach ($key in $deps.Keys) {
 }
 
 # The tray, the remote desktop window, what Agents run as their linxiq MCP server, the
-# web/canvas windows (linxiq-pages, WebView2), the service and dsh-screen (MSVC).
+# web/terminal windows (linxiq-pages), 1.0 system WebView shell (linxiq-webview-shell), the service and dsh-screen (MSVC).
 $env:CARGO_TARGET_DIR = Join-Path $out 'cargo-target-msvc'
-foreach ($crate in (Join-Path $link 'tray'), (Join-Path $link 'view'), (Join-Path $link 'mcp'), (Join-Path $link 'pages'), (Join-Path $link 'service'), (Join-Path $root 'products\dsh-screen')) {
+foreach ($crate in (Join-Path $link 'tray'), (Join-Path $link 'view'), (Join-Path $link 'mcp'), (Join-Path $link 'pages'), (Join-Path $link 'webview-shell'), (Join-Path $link 'service'), (Join-Path $root 'products\dsh-screen')) {
   Step "cargo build ($(Split-Path -Leaf $crate))"
   Push-Location $crate
   try { cmd /c 'cargo build --release --locked 2>&1'; if ($LASTEXITCODE -ne 0) { throw "cargo build failed in $crate" } } finally { Pop-Location }
 }
-Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-tray.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-view.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-mcp.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-pages.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-service.exe') $stage
+Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-tray.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-view.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-mcp.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-pages.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-webview-shell.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-service.exe') $stage
 Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\dsh-screen.exe') (Join-Path $screen 'dsh-screen.exe') -Force
 
 # The installer.
