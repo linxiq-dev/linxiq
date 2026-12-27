@@ -23,6 +23,7 @@ mod look;
 mod operators;
 
 mod mark;
+mod paths;
 #[cfg(windows)]
 mod service_control;
 #[cfg(target_os = "macos")]
@@ -33,12 +34,13 @@ mod native_settings;
 #[cfg(target_os = "macos")]
 use native_settings::privacy;
 use mark::Mark;
+use paths::Paths;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -52,49 +54,8 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-struct Paths {
-    home: PathBuf,
-    node: PathBuf,
-    program: PathBuf,
-    /// A service install (windows/service): the service keeps the runtime running, the tray only shows it.
-    service: bool,
-    lab: bool,
-}
-
 fn paths() -> Paths {
-    let exe = std::env::current_exe().expect("own path");
-    let install = exe.parent().expect("installation folder").to_path_buf();
-    let lab = cfg!(windows) && exe.file_stem().and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("linxiq-lab"));
-    if lab {
-        let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA")).join("linxiq-lab");
-        return Paths { node: install.join("node/node.exe"), program: install.join("linxiq.mjs"), home, service: false, lab };
-    }
-    // A service install keeps its home in %ProgramData%\linxiq (marked by install.json there), whoever starts the tray.
-    let service_home = std::env::var_os("ProgramData").map(|data| PathBuf::from(data).join("linxiq")).filter(|h| cfg!(windows) && h.join("install.json").exists());
-    let service = std::env::var("LINXIQ_MODE").as_deref() == Ok("service") || service_home.is_some();
-    let home = std::env::var_os("LINXIQ_HOME").map(PathBuf::from).or(service_home).unwrap_or_else(|| {
-        if cfg!(windows) { PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("linxiq") }
-        else { PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/linxiq") }
-    });
-    #[cfg(windows)]
-    let (node, program) = (install.join("node").join("node.exe"), install.join("linxiq.mjs"));
-    // linxiq.app: Contents/MacOS/linxiq-tray, Contents/Resources/{linxiq.mjs, node/bin/node}.
-    // Development builds use <home>/app for updates without changing the signed launcher.
-    // Distribution builds use the runtime that ships with their installed Node.
-    #[cfg(not(windows))]
-    let (node, program) = {
-        let resources = install.parent().map(|contents| contents.join("Resources")).unwrap_or_else(|| install.clone());
-        let env = |name: &str| std::env::var_os(name).map(PathBuf::from);
-        let bundled_node = resources.join("node/bin/node");
-        let portable = bundled_node.is_file();
-        let node = env("LINXIQ_NODE").or_else(|| [bundled_node, PathBuf::from("/opt/homebrew/bin/node"), PathBuf::from("/usr/local/bin/node")].into_iter().find(|p| p.is_file())).unwrap_or_else(|| PathBuf::from("node"));
-        let mut programs = [home.join("app/linxiq.mjs"), resources.join("linxiq.mjs"), install.join("linxiq.mjs")];
-        if portable { programs.swap(0, 1); }
-        let program = env("LINXIQ_PROGRAM").or_else(|| programs.into_iter().find(|p| p.is_file())).unwrap_or_else(|| resources.join("linxiq.mjs"));
-        (node, program)
-    };
-    Paths { node, program, home, service, lab }
+    paths::discover()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -868,7 +829,10 @@ fn refill(menu: &Submenu, listed: &mut Vec<(String, Value)>, items: &mut Vec<Men
 
 fn runtime_command(p: &Paths) -> Command {
     let mut command = Command::new(&p.node);
-    command.arg(&p.program).env("LINXIQ_HOME", &p.home);
+    command
+        .arg(&p.program)
+        .env("LINXIQ_HOME", &p.home)
+        .env("LINXIQ_INSTALL_DIR", &p.install);
     if p.lab {
         let install = p.program.parent().expect("installation folder");
         let server = fs::read_to_string(install.join("lab-server.txt")).unwrap_or_default();
@@ -994,6 +958,18 @@ fn open_device_window(p: &Paths, shared: &Mutex<Shared>, tab: &str) {
     }
 }
 
+/// Ask the daemon to open the system WebView shell (M3.7) instead of old Rust settings tabs.
+fn open_webview(p: &Paths, shared: &Mutex<Shared>, page: &str) {
+    if shared.lock().unwrap().exiting() { return; }
+    if ask(&p.home, "openWebView", json!({ "page": page })).is_some() { return }
+    if ask(&p.home, "status", json!({})).is_some() { return }
+    if !start_background_if_allowed(p, shared) { return; }
+    for _ in 0..30 {
+        thread::sleep(Duration::from_millis(150));
+        if shared.lock().unwrap().exiting() || ask(&p.home, "openWebView", json!({ "page": page })).is_some() { return }
+    }
+}
+
 fn main() {
     if std::env::args().any(|arg| arg == "--background") {
         // A service install's runtime is the service's: start the service if it is stopped.
@@ -1064,6 +1040,7 @@ fn main() {
     let take_item = MenuItem::new("接管", true, None);
     let return_item = MenuItem::new("交还给 AI", true, None);
     let pause_item = CheckMenuItem::new("暂停接入", false, false, None);
+    let open_item = MenuItem::new("打开灵栖", true, None);
     let devices_item = MenuItem::new("打开设备窗口", true, None);
     let recent_item = MenuItem::new("", true, None);
     let settings_item = MenuItem::new("设置…", true, None);
@@ -1098,7 +1075,7 @@ fn main() {
     let quit_name = if p.lab { "退出联调版" } else { "退出灵栖" };
     let quit = MenuItem::new(quit_name, true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[&title, &devices_item]);
+    let _ = menu.append_items(&[&title, &open_item, &devices_item]);
     #[cfg(windows)]
     let _ = menu.append(&plugins_item);
     let _ = menu.append_items(&[&pause_item, &settings_item, &quit]);
@@ -1168,7 +1145,7 @@ fn main() {
             if matches!(event, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
                 let p = p.clone();
                 let shared = shared.clone();
-                thread::spawn(move || open_device_window(&p, &shared, "devices"));
+                thread::spawn(move || open_webview(&p, &shared, "home"));
             }
         }
 
@@ -1178,13 +1155,14 @@ fn main() {
             #[cfg(windows)]
             if id == *plugins_item.id() {
                 let (p, shared) = (p.clone(), shared.clone());
-                thread::spawn(move || open_device_window(&p, &shared, "plugins"));
+                thread::spawn(move || open_webview(&p, &shared, "plugins"));
                 continue;
             }
             let home = p.home.clone();
             // 重启灵栖 (an update not restarted yet): quit as 退出灵栖 does, the app opened again once this one is gone.
+            let is_clean_quit = id == *quit.id();
             if id == *restart_item.id() { relaunch_after_exit() }
-            if id == *quit.id() || id == *restart_item.id() {
+            if is_clean_quit || id == *restart_item.id() {
                 shared.lock().unwrap().exit = ExitState::Waiting;
                 let shared = shared.clone();
                 let wake = wake.clone();
@@ -1192,12 +1170,32 @@ fn main() {
                 let service = p.service && !served_elsewhere(&p);
                 let tray_only = p.service && !service;
                 thread::spawn(move || {
-                    // A service install quits by stopping the service (it starts again at boot, or when linxiq is
-                    // opened from Start); otherwise the tray's runtime quits.
+                    if is_clean_quit && !tray_only {
+                        paths::write_clean_quit_flag(&home);
+                    }
+                    // A service install quits cleanly via clean-quit.flag + service_control::stop() so
+                    // SCM failure recovery never auto-restarts it; otherwise the user-mode daemon quits.
                     #[cfg(windows)]
-                    let done = if tray_only { true } else if service { service_control::stop() } else { quit_background(&home) };
+                    let done = if tray_only {
+                        true
+                    } else if service && service_control::state().is_some() {
+                        service_control::stop()
+                    } else {
+                        let ok = quit_background(&home);
+                        if ok && is_clean_quit {
+                            paths::clear_clean_quit_flag(&home);
+                        }
+                        ok
+                    };
                     #[cfg(not(windows))]
-                    let done = { let _ = (service, tray_only); quit_background(&home) };
+                    let done = {
+                        let _ = (service, tray_only);
+                        let ok = quit_background(&home);
+                        if ok && is_clean_quit {
+                            paths::clear_clean_quit_flag(&home);
+                        }
+                        ok
+                    };
                     shared.lock().unwrap().exit = if done { ExitState::Finished } else { ExitState::Failed };
                     let _ = wake.send_event(());
                 });
@@ -1211,7 +1209,9 @@ fn main() {
             } else if id == *end_assist_item.id() {
                 thread::spawn(move || ask(&home, "assistEnd", json!({})));
             } else if id == *permissions_item.id() {
-                thread::spawn(move || ask(&home, "desktopWindow", json!({ "tab": "permissions" })));
+                let p = p.clone();
+                let shared = shared.clone();
+                thread::spawn(move || open_webview(&p, &shared, "access"));
             } else if id == *notes_item.id() {
                 thread::spawn(move || ask(&home, "canvas", json!({ "close": true })));
             } else if id == *draw_item.id() {
@@ -1227,16 +1227,23 @@ fn main() {
             } else if id == *driver_item.id() {
                 // The same installation as `linxiq drivers`, only when the person clicks it.
                 thread::spawn(move || ask(&home, "installDrivers", json!({})));
-            } else if id == *devices_item.id() || id == *settings_item.id() || id == *connections_item.id() || id == *account_item.id() || id == *assist_item.id() || id == *agents_item.id() {
-                let tab = if id == *devices_item.id() { "devices" }
-                    else if id == *settings_item.id() { "settings" }
-                    else if id == *connections_item.id() { "connections" }
+            } else if id == *open_item.id() {
+                let p = p.clone();
+                let shared = shared.clone();
+                thread::spawn(move || open_webview(&p, &shared, "home"));
+            } else if id == *devices_item.id() {
+                let p = p.clone();
+                let shared = shared.clone();
+                thread::spawn(move || open_device_window(&p, &shared, "devices"));
+            } else if id == *settings_item.id() || id == *connections_item.id() || id == *account_item.id() || id == *assist_item.id() || id == *agents_item.id() {
+                let page = if id == *settings_item.id() { "settings" }
+                    else if id == *connections_item.id() { "settings" }
                     else if id == *assist_item.id() { "assist" }
                     else if id == *agents_item.id() { "agents" }
                     else { "account" };
                 let p = p.clone();
                 let shared = shared.clone();
-                thread::spawn(move || open_device_window(&p, &shared, tab));
+                thread::spawn(move || open_webview(&p, &shared, page));
             } else if id == *diagnostics_item.id() {
                 let opener = if cfg!(windows) { "explorer.exe" } else { "open" };
                 let _ = Command::new(opener).arg(home.join("logs")).spawn();
@@ -1256,7 +1263,7 @@ fn main() {
             if runtime == Runtime::SignedOut {
                 let p = p.clone();
                 let shared = shared.clone();
-                thread::spawn(move || open_device_window(&p, &shared, "account"));
+                thread::spawn(move || open_webview(&p, &shared, "account"));
             }
         }
         if first { first = false; hud::debug("main loop first iteration"); }
@@ -1358,7 +1365,7 @@ fn main() {
             if input_fix.is_some() { let _ = menu.append(&input_fix_item); }
             if driver_fix.is_some() { let _ = menu.append(&driver_item); }
             if restart_fix.is_some() { let _ = menu.append(&restart_item); }
-            let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &devices_item]);
+            let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &open_item, &devices_item]);
             if canvas.is_some() { let _ = menu.append(&draw_item); }
             if notes > 0 { let _ = menu.append(&notes_item); }
             if !gone.is_empty() { let _ = menu.append(&gone_menu); }

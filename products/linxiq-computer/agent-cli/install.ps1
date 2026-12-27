@@ -1,10 +1,14 @@
-# 灵栖（linxiq）：把这台电脑上的 Agent 接入灵栖——为它们写好 linxiq 的 MCP 服务和 linxiq skill。
+﻿# 灵栖（linxiq）1.0 统一安装脚本（支持自定义安装目录、数据目录、云盘目录与开机自启开关）：
 #
 #   irm __LINXIQ_SERVER__/install/agent.ps1 | iex
 #
-# 装了灵栖桌面客户端时，用它自带的 linxiq 命令（C:\Program Files\linxiq\bin\linxiq.cmd）；否则下载 Agent CLI 包
-# （要 Node.js 22 或更新版本），核对 SHA-256 后放到 %LOCALAPPDATA%\linxiq\cli，并把它的 bin 加进本人的 PATH。
-# 最后运行 `linxiq agent setup`：只改 linxiq 自己的条目，改动前会备份 Agent 的配置文件。
+# 可选环境变量/参数：LINXIQ_INSTALL_DIR、LINXIQ_DATA_DIR、LINXIQ_DRIVE_DIR、LINXIQ_AUTOSTART (on|off)
+param(
+  [string]$InstallDir = $env:LINXIQ_INSTALL_DIR,
+  [string]$DataDir = $env:LINXIQ_DATA_DIR,
+  [string]$DriveDir = $env:LINXIQ_DRIVE_DIR,
+  [string]$Autostart = $env:LINXIQ_AUTOSTART
+)
 $ErrorActionPreference = 'Stop'
 $Server = '__LINXIQ_SERVER__'
 
@@ -29,10 +33,25 @@ function Install-LinxiqCli {
     Expand-Archive $zip (Join-Path $work 'x')
     $runtime = Get-ChildItem (Join-Path $work 'x') -Recurse -Filter linxiq.mjs | Select-Object -First 1
     if (-not $runtime) { throw 'Agent 包里没有 linxiq.mjs' }
-    $dest = Join-Path $env:LOCALAPPDATA 'linxiq\cli'
+    $dest = if ($InstallDir) { $InstallDir } else { Join-Path $env:LOCALAPPDATA 'linxiq\cli' }
     Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force (Split-Path -Parent $dest) | Out-Null
     Copy-Item $runtime.DirectoryName $dest -Recurse
+    if ($InstallDir -or $DataDir -or $DriveDir) {
+      $regPath = 'HKCU:\SOFTWARE\Linxiq'
+      New-Item -Path $regPath -Force | Out-Null
+      Set-ItemProperty -Path $regPath -Name 'InstallDir' -Value $dest
+      if ($DataDir) { Set-ItemProperty -Path $regPath -Name 'DataDir' -Value $DataDir }
+      if ($DriveDir) { Set-ItemProperty -Path $regPath -Name 'DriveDir' -Value $DriveDir }
+      Set-ItemProperty -Path $regPath -Name 'Mode' -Value 'user'
+      $ptrJson = @{
+        installDir = $dest
+        dataDir = $(if ($DataDir) { $DataDir } else { Join-Path $env:LOCALAPPDATA 'linxiq' })
+        driveDir = $(if ($DriveDir) { $DriveDir } else { Join-Path $env:USERPROFILE 'LinxiqDrive' })
+        mode = 'user'
+      } | ConvertTo-Json
+      Set-Content -Encoding UTF8 -Path (Join-Path $dest 'install.json') -Value $ptrJson
+    }
   } finally { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
   $bin = Join-Path $dest 'bin'
   New-Item -ItemType Directory -Force $bin | Out-Null
@@ -46,8 +65,10 @@ function Install-LinxiqCli {
   return $cmd
 }
 
-$installed = Join-Path ${env:ProgramFiles} 'linxiq\bin\linxiq.cmd'
+$installed = if ($InstallDir) { Join-Path $InstallDir 'bin\linxiq.cmd' } else { Join-Path ${env:ProgramFiles} 'linxiq\bin\linxiq.cmd' }
 $linxiq = if (Test-Path $installed) { $installed } else { Install-LinxiqCli }
+if ($Autostart -in @('on','true','1')) { & $linxiq autostart on }
+elseif ($Autostart -in @('off','false','0')) { & $linxiq autostart off }
 & $linxiq agent setup
 Write-Host '完成。请在各个 Agent 里重新加载 MCP 服务（或重启它们），然后让它调用 link_devices。'
 Write-Host '还没登录灵栖时，Agent 会提示你在灵栖里登录。新开的终端里可以直接运行 linxiq。'

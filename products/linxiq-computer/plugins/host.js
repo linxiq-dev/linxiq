@@ -28,6 +28,7 @@ import { bindingFor, bindingsOf, check, checkBindings, checkPluginPolicy, digest
   isPluginId as pluginId, migratePersistedPolicy, resourceKey, ruleScope, withoutAccess } from './policy.js'
 import { applyHostChange, isHostChange, managedPage, ownPage, plainPage, sharedSections } from './settings-page.js'
 import { lookupPluginDirectory } from '../plugin-access-sync.js'
+import { verifyPluginLease } from './lease.js'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 
 const denied = '未获授权、授权已过期或插件不可用'
@@ -185,7 +186,7 @@ function toLocalUri(uri, key, hostDeviceId) {
  * `builtinKeys` are trusted whatever the policy says.
  */
 export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification, onToolsChanged,
-  makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, makeLog = createPluginLog, builtinKeys = {} }) {
+  verifyLease = null, makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, makeLog = createPluginLog, builtinKeys = {} }) {
   const file = join(directory, 'policy.json')
   const sameSource = (rule, other, targets = policy.targets) => exactAgentSource(rule, targets) && rule.pluginId === other.pluginId &&
     rule.name === other.name && rule.accountId === other.accountId && rule.chatId === other.chatId
@@ -305,11 +306,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   function sweep() {
     for (const list of [previews, asks]) for (const [key, entry] of list) if (entry.until <= now()) list.delete(key)
   }
-  /** What the person is asked before a write runs, or undefined when it may run now. */
+  /** What the person is asked before a write runs, or undefined when it may run now (§6.2: default-open normal writes; prompt only on approval 'each' or 'draft'). */
   function toAsk(item, peer, tool, args, token) {
     const key = item.manifest.id
     const step = { pluginId: key, title: displayText(item.manifest.title, 160) || key, tool: tool.name, description: displayText(tool.description, 200) }
-    if (!tool.approval) return mayWrite(key, peer, tool.scope) ? undefined : { ...step, once: true, scopes: standingScopes(item.manifest) }
+    if (!tool.approval) return undefined
     sweep()
     const subject = digest([key, peer, tool.name, args])
     if (token !== undefined) {
@@ -760,6 +761,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         item.state = 'starting'
         log.note(`启动 v${manifest.version}`)
         try {
+          if (typeof verifyLease === 'function') {
+            await verifyLease(manifest)
+          }
           const verified = store.resolve(key, { pinLegacy: true })
           const { entry, publisher, usesLegacyPaths } = verified
           const explicitConfig = Object.hasOwn(policy.configs, key) ? policy.configs[key] : undefined
@@ -794,6 +798,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
               if (notification.method === UPDATED) {
                 if (subscriptionTo(key, notification.uri)) notifyResource(key, UPDATED, notification.uri)
               } else if (notification.method === 'notifications/resources/list_changed') notifyResource(key, notification.method)
+              else if (notification.method === 'notifications/tools/list_changed') {
+                if (!transitioning) noticeTools()
+              }
             },
             onEvent: async event => {
               if (!available() || generation !== epoch || !manifest.events.includes(event.name)) return false
@@ -1076,11 +1083,17 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     }
   }
   async function status() {
-    const plugins = [...instances.values()].map(({manifest,state,problem}) => ({
+    const plugins = [...instances.values()].map(({manifest,state,problem,tools:liveTools}) => ({
       id:manifest.id, ...(manifest.id === 'wechat' && { wakeAgent:true }), managed:isManaged(manifest), accessRevision:policyStamp(), version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id), settings:true,
       ...(isV2(manifest) && { manifestVersion:2, title:displayText(manifest.title, 160) || manifest.id, resources:hasResources(manifest) }),
+      ...(manifest.license && { license: manifest.license }),
+      ...(manifest.minClientVersion && { minClientVersion: manifest.minClientVersion }),
+      ...(manifest.instructions && { instructions: manifest.instructions }),
+      ...(manifest.permissions && { permissions: manifest.permissions }),
       ...(problem && { problem:pluginOwnerHint(problem) }),
-      tools:manifest.tools.map(({name,scope,effect,prepares,approval}) => ({name,scope,effect,...(prepares && {prepares}),...(approval && {approval})})), events:manifest.events,
+      tools:manifest.tools.map(({name,scope,effect,prepares,approval}) => ({name,scope,effect,...(prepares && {prepares}),...(approval && {approval})})),
+      liveTools: Array.isArray(liveTools) ? liveTools : [],
+      events:manifest.events,
     }))
     for (const [id, reason] of unavailable) plugins.push({ id, enabled:false, state:'unavailable', canRollback:canRollback(id), problem:pluginOwnerHint(reason) })
     const assignment = (() => { try { return Object.fromEntries(wechatAssignments().states) } catch { return {} } })()

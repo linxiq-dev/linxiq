@@ -1,391 +1,552 @@
+/**
+ * Linxiq 1.0 Cloud Drive Local Sync Engine (M2.3, §12.1–§12.5).
+ *
+ * Baseline across Windows / macOS / Linux:
+ *   - Customizable local sync directory (`driveDir`, default `~/LinxiqDrive`, resolved via `paths.js`).
+ *   - R2 is the sole cloud object store (`<= 4MB` direct PUT; `> 4MB` two-phase `storage_uploads` + finalize;
+ *     `302` direct download). Disk-pool / BYO / personal capacity nodes removed.
+ *   - Selective pin (`pin` / `unpin`) + Explorer/Finder sidebar shortcut (`ensureDriveSidebarShortcut`).
+ *   - §12.3 Conditional write + 409 CONFLICT-STOP:
+ *       * Every write/delete sends `baseRev`.
+ *       * On `409 CONFLICT` (`{ currentRev, sha256, updatedAt, updatedByDevice }`), NEVER creates conflict copies,
+ *         NEVER overwrites local or cloud content; pauses ONLY that file in `conflicts` table while all other
+ *         files continue syncing normally.
+ *       * Exposes `listConflicts()` and `resolveConflict(path, 'local' | 'cloud' | 'agent')`.
+ *   - §12.5 Offline edits & deletes:
+ *       * Edits/deletes while offline keep their baseline `rev` in SQLite; upon reconnect, replay with original
+ *         `baseRev` (succeeds cleanly when cloud unchanged, triggers conflict-stop when remote diverged).
+ *   - Existing Windows CFAPI / macOS FileProvider (`native.js`) kept strictly as non-blocking optional projection.
+ */
 import { DatabaseSync } from 'node:sqlite'
-import { createReadStream, constants, watch } from 'node:fs'
-import { copyFile, link, lstat, mkdir, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { createReadStream, constants, existsSync, watch } from 'node:fs'
+import { copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { EventEmitter, once } from 'node:events'
-import { digestFile, objectStore } from './objects.js'
+import { EventEmitter } from 'node:events'
+import { ensureDriveSidebarShortcut } from './shortcut.js'
 
-const inspect = async file => lstat(file,{bigint:true}).catch(e=>{ if (e.code!=='ENOENT') throw e })
-const stamp = st => [st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':')
-const within = (root,dir) => {
-  const path=relative(root,dir)
-  return !isAbsolute(path) && path!=='..' && !path.startsWith('..'+sep)
+export const DIRECT_UPLOAD_MAX_BYTES = 4 * 1024 * 1024 // 4 MiB (§M2.2)
+
+const inspect = async file => lstat(file, { bigint: true }).catch(e => { if (e.code !== 'ENOENT') throw e })
+const stamp = st => [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join(':')
+
+async function sha256File(filePath) {
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk)
+  return hash.digest('hex')
 }
-export const STORAGE_MODES = ['on-demand','cache','projects','backup']
-export const isHeadlessEnv = () => process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
-export function keyOf(key) {
-  key=key.replace(/^storage:\/\/\//,'').normalize('NFC')
-  if (!key.includes('/') || /[\\:*?"<>|\p{Cc}]/u.test(key) || Buffer.byteLength(key)>1024 ||
-      key.split('/').some(s=>!s || s.startsWith('.linxiq-') || s==='.DS_Store' || /[. ]$/.test(s) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(s) || Buffer.byteLength(s)>240))
-    throw Error('请选择项目内的文件')
+
+export function normalizeDrivePath(raw) {
+  const key = String(raw ?? '').replace(/^storage:\/\/\//, '').replaceAll('\\', '/').replace(/^\/+/, '').normalize('NFC')
+  if (!key || Buffer.byteLength(key) > 1024 || /[\\:*?"<>|\p{Cc}]/u.test(key)) {
+    throw Object.assign(new Error(`无效的云盘路径: ${raw}`), { code: 'INVALID_PATH' })
+  }
+  const parts = key.split('/')
+  if (parts.some(s => !s || s === '.' || s === '..' || s.startsWith('.linxiq-') || s === '.DS_Store' || /[. ]$/.test(s) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(s) || Buffer.byteLength(s) > 240)) {
+    throw Object.assign(new Error(`路径包含不支持跨平台同步的片段: ${raw}`), { code: 'INVALID_PATH' })
+  }
   return key
 }
-export async function storageEngine({home,api,connect,initial,signal,system=false,headless=isHeadlessEnv(),mirror,notify=()=>{}}) {
-  await mkdir(home,{recursive:true,mode:0o700})
-  home=await realpath(home)
-  const defaultObjectDir=join(home,'objects'), device=initial.device
-  await mkdir(defaultObjectDir,{recursive:true,mode:0o700})
-  const db=new DatabaseSync(join(home,'manifest.sqlite'))
-  db.exec(`PRAGMA journal_mode=WAL;
-    CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,data TEXT);
-    CREATE TABLE IF NOT EXISTS local(path TEXT PRIMARY KEY,stamp TEXT,sha TEXT,rev INTEGER);
-    CREATE INDEX IF NOT EXISTS local_content ON local(sha);
-    CREATE TABLE IF NOT EXISTS prefs(id TEXT PRIMARY KEY,data TEXT);`)
-  const events=new EventEmitter().setMaxListeners(0)
-  const changed=async ms=>{ await once(events,'change',{signal:AbortSignal.any([signal,AbortSignal.timeout(ms)])}).catch(()=>{}); signal.throwIfAborted() }
-  const saved=JSON.parse(db.prepare("SELECT data FROM prefs WHERE id='settings'").get()?.data??'{}')
-  const defaults=headless
-    ? {root:join(home,'共享存储'),mode:'on-demand',dirSync:false,storeDir:'',lightBytes:0,cacheBytes:512*1024**2,projects:[]}
-    : {root:join(home,'共享存储'),mode:'cache',dirSync:!system,storeDir:'',lightBytes:1024**2,cacheBytes:2*1024**3,projects:[]}
-  let settings={...defaults,...saved}
-  if (!STORAGE_MODES.includes(settings.mode)) settings.mode=defaults.mode
-  if (typeof settings.dirSync!=='boolean') settings.dirSync=defaults.dirSync
-  if (typeof settings.storeDir!=='string') settings.storeDir=''
-  // Keep existing service replicas at the top level. The desktop owns a separate
-  // namespace per local profile and account inside the chosen directory.
-  const mirrorKey=mirror && createHash('sha256').update(home).digest('hex')
-  const externalPool=dir=>mirrorKey?join(dir,'.linxiq-mirror',mirrorKey):dir
-  const objectDir=()=>settings.storeDir?externalPool(settings.storeDir):defaultObjectDir
-  const useDir=()=>!system && settings.dirSync!==false
-  let watcher, timer, interval, closed=false, state, serial=Promise.resolve(), error='', pending=false
-  let stats={usedBytes:0,objectCount:0}, lastSyncedAt, offline=false
-  const rows=new Map()
-  const current=()=>[...rows.values()]
-  const objects=objectStore({directory:objectDir,api,connect,signal,current,changed,mirror,workspace,
-    routing:()=>({region:state.region,cloud:state.plans?.some(plan=>plan.id===state.tier)})})
-  const record=db.prepare('INSERT OR REPLACE INTO local VALUES(?,?,?,?)')
-  const forget=db.prepare('DELETE FROM local WHERE path=?')
-  function merge(delta) {
-    if (delta.device!==device || delta.workspace!==initial.workspace) throw Error('账号已变化')
-    db.exec('BEGIN')
-    try {
-      if (delta.reset) { db.exec('DELETE FROM entries'); rows.clear() }
-      const put=db.prepare('INSERT OR REPLACE INTO entries VALUES(?,?)')
-      for (const e of delta.items) {
-        keyOf(e.path)
-        rows.set(e.path,e)
-        put.run(e.path,JSON.stringify(e))
-      }
-      db.exec('COMMIT')
-    } catch (e) { db.exec('ROLLBACK'); throw e }
-    const {items,...rest}=delta
-    state=rest
-    lastSyncedAt=Date.now()
-    offline=false
-    if (delta.reset || items.length) events.emit('manifest',{seq:delta.seq,changes:items.map(e=>({path:e.path,rev:e.rev,deletedAt:e.deletedAt,conflictOf:e.conflictOf}))})
+
+export const keyOf = normalizeDrivePath
+
+/**
+ * Create a Linxiq 1.0 Cloud Drive local sync engine.
+ *
+ * `cloud` adapter interface (matches Control Plane `/api/v1/storage/*` routes):
+ *   - `list()`: Promise<{ items: Array<{ path, rev, sizeBytes, sha256, deletedAt, updatedAt, updatedByDevice }> }>
+ *   - `putDirect({ path, baseRev, bytes, sha256 })`: Promise<{ path, rev, sizeBytes, sha256, updatedAt, updatedByDevice }>
+ *   - `initUpload({ path, baseRev, sizeBytes, sha256 })`: Promise<{ uploadId, uploadUrl, blobKey }>
+ *   - `uploadToPresignedUrl(uploadUrl, filePath, { sizeBytes, sha256 })`: Promise<void>
+ *   - `finalizeUpload(uploadId)`: Promise<{ path, rev, sizeBytes, sha256, updatedAt, updatedByDevice }>
+ *   - `download(path)`: Promise<Buffer>
+ *   - `delete({ path, baseRev })`: Promise<{ path, rev, deletedAt }>
+ *   - `restore({ path, rev })`: Promise<{ path, rev, sizeBytes, sha256 }>
+ */
+export async function createDriveSyncEngine({
+  metaDir,
+  driveDir,
+  cloud,
+  deviceId = 'local',
+  startOptionalProjection = null,
+  registerSidebarShortcut = true,
+  isOnline = () => true,
+  log = () => {},
+}) {
+  if (!metaDir || !driveDir) throw new Error('metaDir and driveDir are required')
+  await mkdir(metaDir, { recursive: true, mode: 0o700 })
+  await mkdir(driveDir, { recursive: true, mode: 0o700 })
+  const root = await realpath(driveDir)
+
+  const db = new DatabaseSync(join(metaDir, 'drive-sync.sqlite'))
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS cloud_entries (
+      path TEXT PRIMARY KEY,
+      rev INTEGER NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      deleted_at INTEGER,
+      updated_at INTEGER NOT NULL,
+      updated_by_device TEXT
+    );
+    CREATE TABLE IF NOT EXISTS local_state (
+      path TEXT PRIMARY KEY,
+      stamp TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      base_rev INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS pins (
+      path TEXT PRIMARY KEY,
+      pinned_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS conflicts (
+      path TEXT PRIMARY KEY,
+      base_rev INTEGER NOT NULL,
+      local_sha256 TEXT NOT NULL,
+      cloud_rev INTEGER NOT NULL,
+      cloud_sha256 TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      updated_by_device TEXT,
+      handed_to_agent INTEGER NOT NULL DEFAULT 0,
+      detected_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS pending_offline (
+      path TEXT PRIMARY KEY,
+      op TEXT NOT NULL,
+      base_rev INTEGER NOT NULL,
+      local_sha256 TEXT,
+      recorded_at INTEGER NOT NULL
+    );
+  `)
+
+  const events = new EventEmitter().setMaxListeners(0)
+  let closed = false
+  let watcher = null
+  let projectionHandle = null
+  let projectionError = null
+  let shortcutResult = null
+
+  const stmts = {
+    upsertCloud: db.prepare(`INSERT OR REPLACE INTO cloud_entries (path, rev, size_bytes, sha256, deleted_at, updated_at, updated_by_device) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+    getCloud: db.prepare(`SELECT * FROM cloud_entries WHERE path = ?`),
+    allCloud: db.prepare(`SELECT * FROM cloud_entries`),
+    upsertLocal: db.prepare(`INSERT OR REPLACE INTO local_state (path, stamp, sha256, base_rev) VALUES (?, ?, ?, ?)`),
+    getLocal: db.prepare(`SELECT * FROM local_state WHERE path = ?`),
+    allLocal: db.prepare(`SELECT * FROM local_state`),
+    delLocal: db.prepare(`DELETE FROM local_state WHERE path = ?`),
+    upsertPin: db.prepare(`INSERT OR REPLACE INTO pins (path, pinned_at) VALUES (?, ?)`),
+    delPin: db.prepare(`DELETE FROM pins WHERE path = ?`),
+    allPins: db.prepare(`SELECT path FROM pins`),
+    isPinned: db.prepare(`SELECT 1 FROM pins WHERE path = ?`),
+    upsertConflict: db.prepare(`INSERT OR REPLACE INTO conflicts (path, base_rev, local_sha256, cloud_rev, cloud_sha256, updated_at, updated_by_device, handed_to_agent, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+    getConflict: db.prepare(`SELECT * FROM conflicts WHERE path = ?`),
+    allConflicts: db.prepare(`SELECT * FROM conflicts ORDER BY detected_at DESC`),
+    delConflict: db.prepare(`DELETE FROM conflicts WHERE path = ?`),
+    markConflictAgent: db.prepare(`UPDATE conflicts SET handed_to_agent = 1 WHERE path = ?`),
+    upsertOffline: db.prepare(`INSERT OR REPLACE INTO pending_offline (path, op, base_rev, local_sha256, recorded_at) VALUES (?, ?, ?, ?, ?)`),
+    allOffline: db.prepare(`SELECT * FROM pending_offline ORDER BY recorded_at ASC`),
+    delOffline: db.prepare(`DELETE FROM pending_offline WHERE path = ?`),
   }
-  merge(initial)
-  const persist=()=>db.prepare("INSERT OR REPLACE INTO prefs VALUES('settings',?)").run(JSON.stringify(settings))
-  async function rootCheck() {
-    const root=settings.root
-    const info=await inspect(root)
-    if (!info?.isDirectory() || await realpath(root)!==root || settings.identity!==info.dev+':'+info.ino) throw Error('共享目录已移动或磁盘离线，已暂停同步')
-  }
-  async function bind(root) {
-    if (root!==join(home,'共享存储') && (root===home || root.startsWith(home+sep))) throw Error('请选择独立的共享目录')
-    if (!isAbsolute(root) || resolve(root)!==root) throw Error('请选择本机绝对路径')
-    // Only adopt an empty, explicitly selected directory. A missing bound volume is never recreated.
-    await mkdir(root,{recursive:true,mode:0o700})
-    if ((await readdir(root)).length || await realpath(root)!==root) throw Error('请选择没有链接的空目录')
-    const info=await inspect(root)
-    db.exec('DELETE FROM local')
-    settings={...settings,root,identity:info.dev+':'+info.ino}
-    persist()
-    watchRoot()
-  }
-  function watchRoot() {
-    watcher?.close()
-    try { watcher=watch(settings.root,{recursive:true},()=>schedule(450)); watcher.on('error',()=>watcher.close()) } catch { /* periodic rescan */ }
-  }
-  async function destination(key) {
-    await rootCheck()
-    const parts=keyOf(key).split('/'), name=parts.pop()
-    let parent=settings.root
-    for (const part of parts) {
-      parent=join(parent,part)
-      if (!await inspect(parent)) await mkdir(parent,{mode:0o700})
-      if (!(await inspect(parent))?.isDirectory() || (await realpath(parent)).normalize('NFC')!==parent.normalize('NFC')) throw Error('目录包含链接或名称冲突')
+
+  function localAbs(relPath) {
+    const clean = normalizeDrivePath(relPath)
+    const target = resolve(root, clean)
+    const rel = relative(root, target)
+    if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) {
+      throw Object.assign(new Error('路径超出云盘同步目录'), { code: 'INVALID_PATH' })
     }
-    return join(parent,name)
+    return target
   }
-  async function ensurePoolDir(dir) {
-    await mkdir(dir,{recursive:true,mode:0o700})
-    const info=await inspect(dir)
-    if (!info?.isDirectory() || await realpath(dir)!==dir) throw Error('对象池目录包含链接或不可写')
+
+  async function writeLocalAtomic(relPath, bytes) {
+    const dest = localAbs(relPath)
+    await mkdir(dirname(dest), { recursive: true, mode: 0o700 })
+    const tmp = join(dirname(dest), `.linxiq-tmp-${randomUUID()}`)
+    await writeFile(tmp, bytes)
+    await rename(tmp, dest)
+    const st = await inspect(dest)
+    return st
   }
-  async function prepareStoreDir(dir) {
-    if (!dir) return
-    if (!isAbsolute(dir) || resolve(dir)!==dir) throw Error('请选择本机绝对路径')
-    await ensurePoolDir(dir)
-    const pool=externalPool(dir)
-    if (mirrorKey) {
-      await ensurePoolDir(dirname(pool))
-      await ensurePoolDir(pool)
+
+  function recordConflict(path, { baseRev, localSha256, detail }) {
+    const conflict = {
+      path,
+      baseRev,
+      localSha256,
+      cloudRev: Number(detail?.currentRev ?? detail?.rev ?? baseRev),
+      cloudSha256: String(detail?.sha256 ?? ''),
+      updatedAt: Number(detail?.updatedAt ?? Date.now()),
+      updatedByDevice: detail?.updatedByDevice ?? null,
+      handedToAgent: false,
+      detectedAt: Date.now(),
     }
-    // The selected folder may already exist with ACLs that allow reads only.
-    const probe=join(pool,'.part-'+randomUUID())
-    await writeFile(probe,'',{flag:'wx',mode:0o600})
-    await rm(probe)
+    stmts.upsertConflict.run(
+      conflict.path,
+      conflict.baseRev,
+      conflict.localSha256,
+      conflict.cloudRev,
+      conflict.cloudSha256,
+      conflict.updatedAt,
+      conflict.updatedByDevice,
+      0,
+      conflict.detectedAt,
+    )
+    // Pause syncing ONLY this file; never touch local or cloud copy.
+    events.emit('conflict', conflict)
+    log(`drive sync: 409 CONFLICT on ${path} (baseRev=${baseRev}, cloudRev=${conflict.cloudRev}) — paused file only`)
+    return conflict
   }
-  // A verified editable copy is still a P0 source after a cache eviction.
-  async function workspace(e) {
-    if (!useDir()) return
-    const before=db.prepare('SELECT * FROM local WHERE sha=? LIMIT 1').get(e.sha256)
-    if(!before) return
-    const file=await destination(before.path)
-    const info=await inspect(file)
-    if(!info?.isFile() || info.nlink!==1n || stamp(info)!==before.stamp) return
-    return createReadStream(file,{flags:constants.O_RDONLY|(constants.O_NOFOLLOW??0)})
+
+  function isConflictError(err) {
+    return err?.status === 409 || err?.code === 'CONFLICT'
   }
-  const pinned=e=>e.pin.includes(device)||settings.mode==='backup'||(settings.mode!=='on-demand'&&settings.projects.includes(e.path.split('/')[0]))
-  function recreateRevision(path, expected) {
-    const old = rows.get(path)
-    return expected === 0 && state.tombstoneRecreation === true && old?.deletedAt ? old.rev : expected
-  }
-  async function publish(key,stream,baseRev) {
-    const path=keyOf(key)
-    if(!Number.isSafeInteger(baseRev) || baseRev<0) throw Error('请指定写入的基础版本')
-    const {file,size,sha256}=await objects.ingest(stream)
-    if (baseRev === 0) await refresh()
-    return api('put',{path,size,sha256,baseRev:recreateRevision(path,baseRev)},file)
-  }
-  async function localChanges() {
-    await rootCheck()
-    const previous=new Map(db.prepare('SELECT * FROM local').all().map(r=>[r.path,r]))
-    const seen=new Set(),blocked=[]
-    async function walk(dir,prefix) {
-      if (!(await inspect(dir))?.isDirectory() || (await realpath(dir)).normalize('NFC')!==dir.normalize('NFC'))
-        throw Error('目录已变化')
-      for (const item of await readdir(dir,{withFileTypes:true})) {
-        signal.throwIfAborted()
-        if (item.name.startsWith('.linxiq-') || item.name==='.DS_Store') continue
-        const file=join(dir,item.name), key=(prefix+item.name).normalize('NFC')
-        if (item.isSymbolicLink()) { blocked.push(key+'/');seen.add(key);continue }
-        if (item.isDirectory()) { await walk(file,key+'/'); continue }
-        if (!prefix || !item.isFile()) continue
-        seen.add(key)
-        const before=previous.get(key), st=await inspect(file)
-        if (!st?.isFile() || st.nlink!==1n || before?.stamp===stamp(st)) continue
-        try { keyOf(key) } catch { error='有文件名不支持跨平台同步';continue }
-        const data=await objects.ingest(createReadStream(file,{flags:constants.O_RDONLY|(constants.O_NOFOLLOW??0)}))
-        const after=await inspect(file)
-        if (!after || stamp(after)!==stamp(st)) continue
-        const e=rows.get(key)
-        let rev=before?.rev??recreateRevision(key,0)
-        if (e && !e.deletedAt && e.sha256===data.sha256) rev=e.rev
-        else if (before?.sha!==data.sha256) {
-          const written=await api('put',{path:key,baseRev:rev,size:data.size,sha256:data.sha256},data.file)
-          rev=written.rev
-          const latest = await inspect(file)
-          if (!latest || stamp(latest) !== stamp(st)) schedule()
-          if (written.conflictOf) {
-            // Keep the changed bytes under their new name before restoring the winning revision.
-            const conflict=await destination(written.path)
-            await copyFile(data.file,conflict,constants.COPYFILE_EXCL)
-            record.run(written.path,stamp(await inspect(conflict)),data.sha256,rev)
-            rev=before?.rev??0
-          }
-        }
-        record.run(key,stamp(st),data.sha256,rev)
-      }
-    }
-    await walk(settings.root,'')
-    await rootCheck()
-    for (const [key,before] of previous) if (!seen.has(key) && !blocked.some(prefix=>key.startsWith(prefix))) {
-      const e=rows.get(key)
-      if (e && !e.deletedAt && e.rev===before.rev) {
-        try { await api('edit',{path:key,action:'delete',baseRev:before.rev}) }
-        catch (err) { if (err.code!=='STORAGE_CHANGED') throw err }
-      }
-      forget.run(key)
-    }
-  }
-  async function materialize(e,force=false) {
-    const before=db.prepare('SELECT * FROM local WHERE path=?').get(e.path)
-    const autoLight=settings.mode!=='on-demand' && e.size<=settings.lightBytes
-    const hydrate=!e.deletedAt && (force || before && before.sha===e.sha256 && e.updatedBy===device || pinned(e) || autoLight)
-    if (!before && !hydrate) return
-    if (before && !e.deletedAt && before.sha===e.sha256 && hydrate) {
-      if (before.rev!==e.rev) record.run(e.path,before.stamp,before.sha,e.rev)
-      return
-    }
-    const file=await destination(e.path)
-    const content=hydrate?await objects.get(e,device):null
-    if (file!==await destination(e.path)) throw Error('路径已变化')
-    const st=await inspect(file)
-    // A row in local means we previously observed a real workspace file.
-    // Its absence is a local edit; the next scan reconciles it with the
-    // published revision. Hydrating now would undo the user's deletion.
-    if (before && !st && !e.deletedAt) { schedule(); return }
-    if (st && (!before || before.stamp!==stamp(st))) return
-    const tmp=join(settings.root,'.linxiq-new-'+randomUUID())
-    const backup=join(settings.root,'.linxiq-save-'+randomUUID())
-    // Fully prepare the new bytes before changing the visible tree. A crash after
-    // moving aside a file must never turn into a new user deletion on restart.
-    if (content) await copyFile(content.file,tmp,constants.COPYFILE_EXCL)
-    try {
-      if (st) {
-        await rename(file,backup)
-        if (await digestFile(backup)!==before.sha) {
-          await copyFile(backup,file,constants.COPYFILE_EXCL)
-          throw Error('文件正在编辑，稍后重试')
-        }
-      }
-      if (content) {
-        try { await link(tmp,file) }
-        catch (problem) {
-          if (!['EPERM','EXDEV','ENOTSUP'].includes(problem.code)) throw problem
-          await copyFile(tmp,file,constants.COPYFILE_EXCL)
-        }
-        await rm(tmp)
-        record.run(e.path,stamp(await inspect(file)),e.sha256,e.rev)
-      }
-      if (!content) forget.run(e.path)
-      if (st) await rm(backup)
-    } finally { if(content) await rm(tmp,{force:true}) }
-  }
-  async function scanObjects() {
-    const dir=objectDir()
-    await mkdir(dir,{recursive:true,mode:0o700})
-    const files=[]
-    let total=0
-    for (const name of await readdir(dir)) if (/^[a-f0-9]{64}$/.test(name)) {
-      const st=await inspect(join(dir,name))
-      if (st) { files.push({name,time:Number(st.mtimeMs),size:Number(st.size)}); total+=Number(st.size) }
-    }
-    stats={usedBytes:total,objectCount:files.length}
-    return {dir,files,total}
-  }
-  async function trim() {
-    let {dir,files,total}=await scanObjects()
-    const byHash=new Map()
-    for (const entry of current()) {
-      if (!byHash.has(entry.sha256)) byHash.set(entry.sha256,[])
-      byHash.get(entry.sha256).push(entry)
-    }
-    let count=files.length
-    for (const f of files.sort((a,b)=>a.time-b.time)) {
-      const linked=byHash.get(f.name)??[]
-      if (linked.length && (total<=settings.cacheBytes || linked.some(pinned))) continue
-      if (Date.now()-f.time<60000) continue
-      if (!mirror && linked.some(e=>e.replicas.includes(device))) {
-        const e=linked[0]
-        try { await api('edit',{action:'release',path:e.path,baseRev:e.rev}) } catch { continue }
-      }
-      await rm(join(dir,f.name),{force:true})
-      total-=f.size
-      count--
-    }
-    stats={usedBytes:Math.max(0,total),objectCount:Math.max(0,count)}
-  }
-  async function prefetchReplicas() {
-    if (mirror || !['projects','backup'].includes(settings.mode) || settings.cacheBytes<=0) return
-    let {total}=await scanObjects()
-    const fetched=new Set()
-    for (const e of current()) {
-      signal.throwIfAborted()
-      if (e.deletedAt || !pinned(e) || e.replicas.includes(device) || fetched.has(e.sha256)) continue
-      if (total+e.size>settings.cacheBytes) continue
-      fetched.add(e.sha256)
-      try {
-        await objects.get(e,device)
-        total+=e.size
-      } catch { error='部分供盘副本等待同步，请检查源设备在线状态' }
-    }
-  }
-  const queue=fn=>{
-    const task=serial.then(()=>{ signal.throwIfAborted(); if (closed) throw Error('已停止'); return fn() })
-    serial=task.catch(()=>{})
-    return task
-  }
-  const refresh=async()=>{
-    try { merge(await api('tree',{since:state.seq})) }
-    catch (problem) { offline=true; throw problem }
-  }
-  const sync=()=>queue(async()=>{
-    error=''
-    await refresh()
-    if (useDir()) { await localChanges(); await refresh() }
-    const sent=new Set(), wanted=new Set(state.wanted)
-    // Answer pending bridge requests before waiting for a different device's cold files.
-    for (const e of current().sort((a,b)=>Number(wanted.has(b.sha256))-Number(wanted.has(a.sha256)))) {
-      signal.throwIfAborted()
-      if (!mirror && e.replicas.includes(device) && !e.replicas.includes('cloud:'+state.tier) && !sent.has(e.sha256) &&
-          (wanted.has(e.sha256) || state.tier!=='bridge' && !e.deletedAt)) {
-        sent.add(e.sha256)
-        try { await objects.push(e) } catch { error='部分文件等待云端同步' }
-      }
-    }
-    if (useDir()) for (const e of current()) {
-      signal.throwIfAborted()
-      try { await materialize(e) } catch { error='部分文件等待同步，请检查副本电脑与目录权限' }
+
+  async function uploadFile(relPath, absPath, baseRev) {
+    const st = await inspect(absPath)
+    if (!st?.isFile()) throw new Error(`File missing: ${relPath}`)
+    const sizeBytes = Number(st.size)
+    const sha256 = await sha256File(absPath)
+
+    let committed
+    if (sizeBytes <= DIRECT_UPLOAD_MAX_BYTES) {
+      const bytes = await readFile(absPath)
+      committed = await cloud.putDirect({ path: relPath, baseRev, bytes, sha256 })
     } else {
-      await prefetchReplicas()
+      const intent = await cloud.initUpload({ path: relPath, baseRev, sizeBytes, sha256 })
+      await cloud.uploadToPresignedUrl(intent.uploadUrl, absPath, { sizeBytes, sha256 })
+      committed = await cloud.finalizeUpload(intent.uploadId)
     }
-    await trim()
-    notify()
-  })
-  function schedule(ms=80) {
-    if (closed || pending) return
-    pending=true
-    timer=setTimeout(()=>{ pending=false; void sync().catch(()=>{error='同步已暂停，请检查共享目录、网络和权限'}) },ms)
-    timer.unref?.()
+
+    stmts.upsertCloud.run(
+      relPath,
+      committed.rev,
+      committed.sizeBytes ?? sizeBytes,
+      committed.sha256 ?? sha256,
+      null,
+      committed.updatedAt ?? Date.now(),
+      committed.updatedByDevice ?? deviceId,
+    )
+    stmts.upsertLocal.run(relPath, stamp(st), sha256, committed.rev)
+    stmts.delOffline.run(relPath)
+    return committed
   }
-  if (useDir()) {
-    if (!settings.identity) await bind(settings.root)
-    else watchRoot()
-  }
-  await scanObjects().catch(()=>{})
-  interval=setInterval(()=>schedule(),30000).unref()
-  const status=()=>({...state,offline,lastSyncedAt,settings:{...settings,defaultRoot:settings.root===join(home,'共享存储'),defaultStoreDir:!settings.storeDir},stats:{...stats},headless,platform:process.platform,error,items:current()})
-  function entry(key) {
-    const e=rows.get(keyOf(key))
-    if (!e || e.deletedAt) throw Error('文件不在共享目录中')
-    return e
-  }
-  return {sync,events,status,objects,entry,device,
-    wake(){events.emit('change'); schedule()},
-    get:async key=>{const e=entry(key); return {...await objects.get(e,device),entry:e}},
-    put:(key,stream,baseRev)=>queue(async()=>{const e=await publish(key,stream,baseRev);await refresh();schedule();return e}),
-    edit:data=>queue(async()=>{const e=await api('edit',data);await refresh();schedule();return e}),
-    async configure(data) {
-      return queue(async()=>{
-        const storeDir=typeof data.storeDir==='string'?data.storeDir.trim():settings.storeDir
-        const root=data.root || settings.root
-        if (storeDir && (data.root || storeDir!==settings.storeDir) && (within(root,storeDir) || within(storeDir,root))) {
-          throw Error('对象池目录不能与同步目录重叠')
+
+  async function scanLocalFiles() {
+    const found = new Map() // relPath -> { absPath, st }
+    async function walk(dir, prefix) {
+      const entries = await readdir(dir, { withFileTypes: true })
+      for (const entry of entries) {
+        if (entry.name.startsWith('.linxiq-') || entry.name === '.DS_Store') continue
+        const abs = join(dir, entry.name)
+        if (entry.isSymbolicLink()) continue
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+        if (entry.isDirectory()) {
+          await walk(abs, rel)
+          continue
         }
-        if (storeDir!==settings.storeDir) await prepareStoreDir(storeDir)
-        if (typeof data.mode==='string') {
-          if (!STORAGE_MODES.includes(data.mode)) throw Error('不支持的存储模式')
-          settings.mode=data.mode
-          if (data.mode==='on-demand') {
-            if (data.lightBytes===undefined) settings.lightBytes=0
-            if (data.projects===undefined) settings.projects=[]
+        if (!entry.isFile()) continue
+        let clean
+        try { clean = normalizeDrivePath(rel) } catch { continue }
+        const st = await inspect(abs)
+        if (st?.isFile()) found.set(clean, { absPath: abs, st })
+      }
+    }
+    await walk(root, '')
+    return found
+  }
+
+  /**
+   * Perform one full sync cycle:
+   *   - If offline: capture local edits/deletes into `pending_offline` with their baseline `baseRev` (no data loss!).
+   *   - If online: pull cloud tree, push local/offline changes with `baseRev` (stopping ONLY conflicting files),
+   *     and materialize updated/pinned non-conflicting cloud files to local directory.
+   */
+  async function sync() {
+    if (closed) return { skipped: true }
+    const localFiles = await scanLocalFiles()
+    const prevLocals = new Map(stmts.allLocal.all().map(r => [r.path, r]))
+    const activeConflicts = new Set(stmts.allConflicts.all().map(r => r.path))
+
+    // 1. Detect local edits & deletes
+    const localEdits = []
+    const localDeletes = []
+
+    for (const [relPath, { absPath, st }] of localFiles) {
+      if (activeConflicts.has(relPath)) continue // Paused due to unresolved conflict!
+      const prev = prevLocals.get(relPath)
+      const currentStamp = stamp(st)
+      if (prev && prev.stamp === currentStamp) continue
+      const sha256 = await sha256File(absPath)
+      if (prev && prev.sha256 === sha256) {
+        stmts.upsertLocal.run(relPath, currentStamp, sha256, prev.base_rev)
+        continue
+      }
+      const baseRev = prev ? prev.base_rev : 0
+      localEdits.push({ relPath, absPath, st, sha256, baseRev })
+    }
+
+    for (const [relPath, prev] of prevLocals) {
+      if (activeConflicts.has(relPath)) continue
+      if (!localFiles.has(relPath)) {
+        localDeletes.push({ relPath, baseRev: prev.base_rev })
+      }
+    }
+
+    // Offline path (§12.5): queue edits/deletes with their baseline rev and return cleanly
+    if (!isOnline()) {
+      const now = Date.now()
+      for (const edit of localEdits) {
+        stmts.upsertOffline.run(edit.relPath, 'put', edit.baseRev, edit.sha256, now)
+      }
+      for (const del of localDeletes) {
+        stmts.upsertOffline.run(del.relPath, 'delete', del.baseRev, null, now)
+      }
+      return { offline: true, queuedEdits: localEdits.length, queuedDeletes: localDeletes.length, conflicts: listConflicts() }
+    }
+
+    // Online: pull cloud index first
+    const tree = await cloud.list()
+    const cloudMap = new Map()
+    for (const item of tree?.items ?? []) {
+      const p = normalizeDrivePath(item.path)
+      cloudMap.set(p, item)
+      stmts.upsertCloud.run(p, item.rev, item.sizeBytes ?? 0, item.sha256 ?? '', item.deletedAt ?? null, item.updatedAt ?? Date.now(), item.updatedByDevice ?? null)
+    }
+
+    // Merge pending_offline entries into edits/deletes preserving their recorded offline baseRev!
+    const editByPath = new Map(localEdits.map(e => [e.relPath, e]))
+    const delByPath = new Map(localDeletes.map(d => [d.relPath, d]))
+    for (const queued of stmts.allOffline.all()) {
+      if (activeConflicts.has(queued.path)) continue
+      if (queued.op === 'put') {
+        const present = localFiles.get(queued.path)
+        if (present && !editByPath.has(queued.path)) {
+          const sha256 = await sha256File(present.absPath)
+          editByPath.set(queued.path, { relPath: queued.path, absPath: present.absPath, st: present.st, sha256, baseRev: queued.base_rev })
+        }
+      } else if (queued.op === 'delete' && !localFiles.has(queued.path) && !delByPath.has(queued.path)) {
+        delByPath.set(queued.path, { relPath: queued.path, baseRev: queued.base_rev })
+      }
+    }
+
+    const synced = []
+    const conflictsFound = []
+
+    // 2. Push local edits with baseRev — conflict stops ONLY that file!
+    for (const edit of editByPath.values()) {
+      const remote = cloudMap.get(edit.relPath)
+      if (remote && !remote.deletedAt && remote.sha256 === edit.sha256) {
+        stmts.upsertLocal.run(edit.relPath, stamp(edit.st), edit.sha256, remote.rev)
+        stmts.delOffline.run(edit.relPath)
+        continue
+      }
+      try {
+        await uploadFile(edit.relPath, edit.absPath, edit.baseRev)
+        synced.push({ path: edit.relPath, op: 'upload' })
+      } catch (err) {
+        if (isConflictError(err)) {
+          const detail = err.details ?? err.conflict ?? {
+            currentRev: remote?.rev ?? edit.baseRev,
+            sha256: remote?.sha256 ?? '',
+            updatedAt: remote?.updatedAt ?? Date.now(),
+            updatedByDevice: remote?.updatedByDevice ?? null,
           }
+          const c = recordConflict(edit.relPath, { baseRev: edit.baseRev, localSha256: edit.sha256, detail })
+          stmts.delOffline.run(edit.relPath)
+          activeConflicts.add(edit.relPath)
+          conflictsFound.push(c)
+        } else {
+          throw err
         }
-        if (typeof data.dirSync==='boolean' && !system) {
-          settings.dirSync=data.dirSync
-          if (!data.dirSync) watcher?.close()
+      }
+    }
+
+    // 3. Push local deletes with baseRev — conflict stops ONLY that file!
+    for (const del of delByPath.values()) {
+      const remote = cloudMap.get(del.relPath)
+      if (!remote || remote.deletedAt) {
+        stmts.delLocal.run(del.relPath)
+        stmts.delOffline.run(del.relPath)
+        continue
+      }
+      try {
+        const res = await cloud.delete({ path: del.relPath, baseRev: del.baseRev })
+        stmts.upsertCloud.run(del.relPath, res.rev ?? remote.rev + 1, 0, '', res.deletedAt ?? Date.now(), Date.now(), deviceId)
+        stmts.delLocal.run(del.relPath)
+        stmts.delOffline.run(del.relPath)
+        synced.push({ path: del.relPath, op: 'delete' })
+      } catch (err) {
+        if (isConflictError(err)) {
+          const detail = err.details ?? err.conflict ?? {
+            currentRev: remote.rev,
+            sha256: remote.sha256,
+            updatedAt: remote.updatedAt,
+            updatedByDevice: remote.updatedByDevice,
+          }
+          const c = recordConflict(del.relPath, { baseRev: del.baseRev, localSha256: '', detail })
+          stmts.delOffline.run(del.relPath)
+          activeConflicts.add(del.relPath)
+          conflictsFound.push(c)
+        } else {
+          throw err
         }
-        if (data.root && data.root!==settings.root) {
-          if (system) throw Error('请在个人会话中更换目录')
-          if (headless && data.dirSync===undefined) settings.dirSync=true
-          await bind(data.root)
-        } else if (useDir() && !settings.identity) {
-          await bind(settings.root)
-        } else if (useDir()) {
-          watchRoot()
+      }
+    }
+
+    // 4. Materialize updated cloud files to local directory (skipping conflicted files & dirty locals!)
+    for (const [relPath, remote] of cloudMap) {
+      if (activeConflicts.has(relPath) || editByPath.has(relPath) || delByPath.has(relPath)) continue
+      const prev = stmts.getLocal.get(relPath)
+      if (remote.deletedAt) {
+        if (prev && localFiles.has(relPath)) {
+          await rm(localAbs(relPath), { force: true })
+          stmts.delLocal.run(relPath)
+          synced.push({ path: relPath, op: 'remote-delete' })
         }
-        for (const key of ['cacheBytes','lightBytes']) if (Number.isSafeInteger(data[key]) && data[key]>=0) settings[key]=data[key]
-        if (Array.isArray(data.projects) && data.projects.every(x=>typeof x==='string'&&!x.includes('/'))) settings.projects=[...new Set(data.projects.filter(Boolean))]
-        if (data.tier && data.tier!==state.tier) await api('plan',{tier:data.tier})
-        settings.storeDir=storeDir
-        persist(); schedule()
-        return {ok:true}
-      })
+        continue
+      }
+      if (prev && prev.rev === remote.rev && prev.sha256 === remote.sha256 && localFiles.has(relPath)) continue
+      // Pull new or updated file (always materialize pinned files and all files in baseline local sync dir)
+      const bytes = await cloud.download(relPath)
+      const dlSha = createHash('sha256').update(bytes).digest('hex')
+      if (remote.sha256 && dlSha !== remote.sha256) {
+        throw Object.assign(new Error(`Downloaded SHA-256 mismatch for ${relPath}`), { code: 'STORAGE_CHECKSUM_MISMATCH' })
+      }
+      const st = await writeLocalAtomic(relPath, bytes)
+      stmts.upsertLocal.run(relPath, stamp(st), dlSha, remote.rev)
+      synced.push({ path: relPath, op: 'download', rev: remote.rev })
+    }
+
+    events.emit('synced', { synced, conflicts: conflictsFound })
+    return { offline: false, synced, conflicts: listConflicts() }
+  }
+
+  function listConflicts() {
+    return stmts.allConflicts.all().map(row => ({
+      path: row.path,
+      baseRev: row.base_rev,
+      localSha256: row.local_sha256,
+      cloudRev: row.cloud_rev,
+      cloudSha256: row.cloud_sha256,
+      updatedAt: row.updated_at,
+      updatedByDevice: row.updated_by_device,
+      handedToAgent: row.handed_to_agent === 1,
+      detectedAt: row.detected_at,
+    }))
+  }
+
+  /**
+   * Resolve a 409 conflict explicitly (§12.3):
+   *   - 'local': upload local file using latest cloudRev as baseRev (previous cloud revision remains in history!)
+   *   - 'cloud': overwrite local file with latest cloud revision
+   *   - 'agent': mark conflict for Agent inspection without mutating local or cloud copy
+   */
+  async function resolveConflict(rawPath, resolution) {
+    const relPath = normalizeDrivePath(rawPath)
+    const row = stmts.getConflict.get(relPath)
+    if (!row) throw Object.assign(new Error(`No active conflict for ${relPath}`), { code: 'CONFLICT_NOT_FOUND' })
+    if (!['local', 'cloud', 'agent'].includes(resolution)) {
+      throw Object.assign(new Error('resolution must be local, cloud, or agent'), { code: 'INVALID_ARGUMENT' })
+    }
+
+    if (resolution === 'agent') {
+      stmts.markConflictAgent.run(relPath)
+      return {
+        ok: true,
+        resolution: 'agent',
+        path: relPath,
+        localPath: localAbs(relPath),
+        cloudRev: row.cloud_rev,
+        cloudSha256: row.cloud_sha256,
+      }
+    }
+
+    if (resolution === 'local') {
+      const absPath = localAbs(relPath)
+      if (!existsSync(absPath)) {
+        const res = await cloud.delete({ path: relPath, baseRev: row.cloud_rev })
+        stmts.delLocal.run(relPath)
+        stmts.delConflict.run(relPath)
+        return { ok: true, resolution: 'local', path: relPath, rev: res.rev }
+      }
+      const committed = await uploadFile(relPath, absPath, row.cloud_rev)
+      stmts.delConflict.run(relPath)
+      return { ok: true, resolution: 'local', path: relPath, rev: committed.rev }
+    }
+
+    // resolution === 'cloud'
+    const bytes = await cloud.download(relPath)
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    const st = await writeLocalAtomic(relPath, bytes)
+    stmts.upsertLocal.run(relPath, stamp(st), sha256, row.cloud_rev)
+    stmts.delConflict.run(relPath)
+    return { ok: true, resolution: 'cloud', path: relPath, rev: row.cloud_rev }
+  }
+
+  function pin(rawPath) {
+    const p = normalizeDrivePath(rawPath)
+    stmts.upsertPin.run(p, Date.now())
+    return { pinned: true, path: p }
+  }
+
+  function unpin(rawPath) {
+    const p = normalizeDrivePath(rawPath)
+    stmts.delPin.run(p)
+    return { pinned: false, path: p }
+  }
+
+  function listPins() {
+    return stmts.allPins.all().map(r => r.path)
+  }
+
+  // Non-blocking optional CFAPI / FileProvider projection layer (§12.1)
+  if (typeof startOptionalProjection === 'function') {
+    try {
+      projectionHandle = startOptionalProjection({ root, events, log })
+    } catch (err) {
+      projectionError = err?.message ?? String(err)
+      log(`drive sync: optional virtual-drive projection unavailable (${projectionError}); baseline local sync unaffected`)
+    }
+  }
+
+  // Non-blocking Explorer / Finder sidebar shortcut
+  if (registerSidebarShortcut) {
+    shortcutResult = await ensureDriveSidebarShortcut(root, { log }).catch(err => ({ ok: false, error: String(err) }))
+  }
+
+  try {
+    watcher = watch(root, { recursive: true }, () => { events.emit('local-change') })
+    watcher.on('error', () => {})
+  } catch { /* periodic sync covers systems without recursive watch */ }
+
+  return {
+    root,
+    events,
+    sync,
+    listConflicts,
+    resolveConflict,
+    pin,
+    unpin,
+    listPins,
+    isPinned: rawPath => Boolean(stmts.isPinned.get(normalizeDrivePath(rawPath))),
+    status: () => ({
+      root,
+      conflicts: listConflicts(),
+      pins: listPins(),
+      projection: projectionHandle ? (projectionHandle.status?.() ?? 'active') : (projectionError ? `degraded: ${projectionError}` : 'disabled'),
+      shortcut: shortcutResult,
+    }),
+    async close() {
+      closed = true
+      if (watcher) { try { watcher.close() } catch { /* ignore */ } watcher = null }
+      try { await projectionHandle?.close?.() } catch { /* ignore */ }
+      try { db.close() } catch { /* ignore */ }
     },
-    async close(){closed=true;clearTimeout(timer);clearInterval(interval);watcher?.close();await serial;db.close()}
   }
 }
+
+// Keep legacy export name alias for callers importing storageEngine
+export const STORAGE_MODES = ['local-sync', 'pinned']
+export const isHeadlessEnv = () => process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
+export const storageEngine = createDriveSyncEngine

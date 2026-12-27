@@ -1,0 +1,23 @@
+[package]
+name = "linxiq-webview-shell"
+version = "0.1.0"
+edition = "2021"
+description = "linxiq system WebView shell (WebView2 / WKWebView / WebKitGTK) with isolated local origin, strict CSP, and validated privileged IPC bridge."
+publish = false
+
+[[bin]]
+name = "linxiq-webview-shell"
+path = "src/main.rs"
+
+[dependencies]
+tao = "0.34"
+wry = { version = "0.53", features = ["transparent"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

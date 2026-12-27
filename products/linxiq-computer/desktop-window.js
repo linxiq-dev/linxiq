@@ -237,6 +237,9 @@ export function createDesktopWindow({ storage, home, viewer, control, service, l
       try {
         let result
         switch (request.action) {
+          case 'open-webui':
+            await run('openWebView', { page: typeof request.page === 'string' ? request.page : 'settings' })
+            break
           case 'storage':
             if (typeof pages.storage === 'function') await show('storage')
             else await storage()

@@ -7,7 +7,8 @@
 import * as kdbxweb from 'kdbxweb'
 import { argon2d, argon2id } from 'hash-wasm'
 import { SECRET_KINDS } from './vault-secrets.js'
-import { SCOPE_NAMES } from './conventions.js'
+
+const SCOPE_NAMES = { account: '全账号', computer: '单台电脑', site: '网站' }
 
 let ready = false
 function engine() {

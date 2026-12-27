@@ -132,22 +132,12 @@ export class GuardVault {
     }
     throw fail('Other computers kept writing this vault item; try again', 'VAULT_CONFLICT')
   }
-  enable(password) { return this.call('enable', { password }) }
-  unlock(password) { return this.call('unlock', { password }) }
-  unlockWithRescue(code) { return this.call('unlockWithRescue', { code }) }
-  relock(password) { return this.call('relock', { password }) }
-  newRescueCode(password) { return this.call('newRescueCode', { password }) }
-  changePassword(current, next) { return this.call('changePassword', { current, next }) }
-  rotate(password) { return this.call('rotate', { password }) }
-  rotationPlan() { return this.call('rotationPlan') }
-  async askHandoff() { const asked = await this.call('askHandoff'); this.asked = asked; return asked }
-  approveHandoff(id, confirm) { return this.call('approveHandoff', { id, password: confirm?.password }) }
-  refuseHandoff(id) { return this.call('refuseHandoff', { id }) }
-  close(password) { return this.call('close', { password }) }
-  forgetClosed() { return this.call('forgetClosed') }
+  initVault() { return this.call('initVault') }
+  requestHandoff() { return this.call('requestHandoff') }
+  receiveHandoff(handoffId) { return this.call('receiveHandoff', { handoffId }) }
+  fulfillPendingHandoffs() { return this.call('fulfillPendingHandoffs') }
   forget() { this.state = { open: false, expected: false }; return this.call('forget').catch(error => this.log(`vault guard: ${error.code ?? error.message}`)) }
-  adopt(key, keyVersion) { return this.call('adopt', { key: key.toString('base64url'), keyVersion }) }
-  exportKeePass(password, accountPassword, notebook, flows) { return this.call('export', { password, accountPassword, notebook, flows }) }
+  exportKeePass(password, notebook, flows) { return this.call('export', { password, notebook, flows }) }
 }
 
 /** The secrets through the guard (vault-secrets.js VaultSecrets's methods): never a value, but of one allowed in commands. */

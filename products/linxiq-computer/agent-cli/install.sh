@@ -1,15 +1,33 @@
 #!/bin/sh
-# 灵栖（linxiq）：把这台电脑上的 Agent 接入灵栖——为它们写好 linxiq 的 MCP 服务和 linxiq skill。
+# 灵栖（linxiq）1.0 统一安装脚本（兼容有界面与无界面服务器，支持自定义目录与开机自启开关）：
 #
-#   curl -fsSL __LINXIQ_SERVER__/install/agent.sh | sh
+#   curl -fsSL __LINXIQ_SERVER__/install/agent.sh | sh -s -- [--install-dir <DIR>] [--data-dir <DIR>] [--drive-dir <DIR>] [--autostart on|off]
 #
-# 装了灵栖桌面客户端时，用它自带的 linxiq 命令；否则下载 Agent CLI 包（要 Node.js 22 或更新版本），
-# 核对 SHA-256 后放到 ~/.linxiq/cli，并建 ~/.local/bin/linxiq。最后运行 `linxiq agent setup`：
-# 只改 linxiq 自己的条目，改动前会备份 Agent 的配置文件。
+# 装了灵栖桌面客户端时，用它自带的 linxiq 命令；否则下载 Agent CLI 包（要 Node.js 24 LTS 或 22+），
+# 核对 SHA-256 后放到自定义或默认安装目录，写入 ~/.config/linxiq/install.json，并建 ~/.local/bin/linxiq。
 set -eu
 SERVER='__LINXIQ_SERVER__'
 SHIM="$HOME/.local/bin/linxiq"
 MARK='# linxiq shim'
+INSTALL_DIR=''
+DATA_DIR=''
+DRIVE_DIR=''
+AUTOSTART=''
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+    --install-dir=*) INSTALL_DIR="${1#*=}"; shift ;;
+    --data-dir) DATA_DIR="$2"; shift 2 ;;
+    --data-dir=*) DATA_DIR="${1#*=}"; shift ;;
+    --drive-dir) DRIVE_DIR="$2"; shift 2 ;;
+    --drive-dir=*) DRIVE_DIR="${1#*=}"; shift ;;
+    --autostart) AUTOSTART="$2"; shift 2 ;;
+    --autostart=*) AUTOSTART="${1#*=}"; shift ;;
+    --upgrade-only) break ;;
+    *) shift ;;
+  esac
+done
 
 say() { printf '%s\n' "$*"; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
@@ -112,11 +130,34 @@ if [ -z "$linxiq" ]; then
   mkdir -p "$work/x" && tar -xzf "$work/agent.tar.gz" -C "$work/x"
   runtime=$(find "$work/x" -name linxiq.mjs -type f | head -n 1)
   [ -n "$runtime" ] || die "Agent 包里没有 linxiq.mjs"
-  dest="$HOME/.linxiq/cli"
+  dest="${INSTALL_DIR:-$HOME/.linxiq/cli}"
   rm -rf "$dest.new" && mkdir -p "$(dirname "$dest")" && cp -R "$(dirname "$runtime")" "$dest.new"
   rm -rf "$dest" && mv "$dest.new" "$dest"
+  # 写入 1.0 轻量安装指针（~/.config/linxiq/install.json）
+  if [ -n "$INSTALL_DIR" ] || [ -n "$DATA_DIR" ] || [ -n "$DRIVE_DIR" ]; then
+    cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/linxiq"
+    mkdir -p "$cfg_dir"
+    "$node" -e '
+      const fs = require("node:fs"), path = require("node:path")
+      const [file, installDir, dataDir, driveDir] = process.argv.slice(1)
+      const ptr = {
+        installDir: installDir || undefined,
+        dataDir: dataDir || undefined,
+        driveDir: driveDir || undefined,
+        mode: "user",
+        updatedAt: new Date().toISOString(),
+      }
+      fs.writeFileSync(file, JSON.stringify(ptr, null, 2) + "\n", { mode: 0o600 })
+    ' "$cfg_dir/install.json" "$dest" "$DATA_DIR" "$DRIVE_DIR"
+  fi
   write_shim "$node" "$dest/linxiq.mjs"
   linxiq="$SHIM"
+fi
+
+if [ "$AUTOSTART" = "on" ] || [ "$AUTOSTART" = "true" ] || [ "$AUTOSTART" = "1" ]; then
+  "$linxiq" autostart on || true
+elif [ "$AUTOSTART" = "off" ] || [ "$AUTOSTART" = "false" ] || [ "$AUTOSTART" = "0" ]; then
+  "$linxiq" autostart off || true
 fi
 
 "$linxiq" agent setup

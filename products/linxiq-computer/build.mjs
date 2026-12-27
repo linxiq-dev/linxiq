@@ -12,7 +12,6 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { validateCatalog } from './plugins/catalog.js'
 import { playwrightMetadata } from './build-playwright.mjs'
-import { buildLibraries } from './canvas/libs.mjs'
 import { buildTerminal } from './terminal/build.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url)), root = resolve(here, '../..')
@@ -114,9 +113,8 @@ cpSync(join(here, 'agent-cli/preview'), join(beside, 'preview'), { recursive: tr
 cpSync(join(root, 'core/sdk/device/live-video.js'), join(beside, 'preview/live-video.js'))
 rmSync(join(beside, 'skills/linxiq'), { recursive: true, force: true })
 cpSync(join(here, 'agent-skill/linxiq'), join(beside, 'skills/linxiq'), { recursive: true })
-// The drawing libraries of the canvas (canvas/libs.mjs), for the computers with a screen.
+// Canvas libraries deferred off 1.0 main build (§2.2.B / §21).
 rmSync(join(beside, 'canvas'), { recursive: true, force: true })
-await buildLibraries(join(beside, 'canvas'))
 // The terminals of this computer, and the window for those of another (terminal/).
 await buildTerminal(join(beside, 'terminal'))
 // The Mac's vault guard (vault-guard-main.mjs), a file of its own: it runs as root from its own folder, apart from

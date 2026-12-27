@@ -1,25 +1,17 @@
 /**
- * The account in the device panel: its devices and the clients on each, organizations, and signup invites.
- * Reading and changing use this computer's own linxiq credentials (the Server lets the account's Mac or Windows linxiq
- * manage it: service-sharing.js). A Server that still wants the account session gets the password once, kept in memory
- * only for as long as the Server keeps it (8 hours). What waits for the person is allowed on the web, never here.
+ * Account & Team management (Linxiq 1.0: pure 6-digit email OTP + /api/v1/teams; zero password login).
  */
-import { passwordProof } from './vault-crypto.js'
 
 const TEXT = {
-  // Refused credentials: this computer's sign-in (a password is checked only when one is typed: unlock).
-  AUTH_INVALID: '灵栖登录已失效，请重新登录这台电脑',
-  ACCOUNT_AUTH_REQUIRED: '需要确认账号密码',
+  AUTH_INVALID: '灵栖登录已失效，请重新使用邮箱 6 位验证码登录',
+  ACCOUNT_AUTH_REQUIRED: '请在网页端完成邮箱 6 位验证码登录授权',
   ACCOUNT_DISABLED: '这个账号已停用',
   RATE_LIMITED: '操作太频繁，请稍后再试',
-  INVITE_LIMIT_REACHED: '未使用的邀请码已达上限，作废不用的或等对方注册后再生成',
-  INVITE_NOT_FOUND: '这个邀请已经用过或不存在',
-  ORGANIZATION_NOT_FOUND: '没有找到这个组织，或你已不在其中',
-  ORGANIZATION_INVITE_INVALID: '组织邀请无效、已过期或已用过',
-  ORGANIZATION_ADMIN_REQUIRED: '只有组织管理员能这样做',
-  ORGANIZATION_ADMIN_CANNOT_LEAVE: '请先把管理员移交给其他成员，再退出组织',
-  ORGANIZATION_MEMBER_NOT_FOUND: '没有找到这个成员',
-  ORGANIZATION_DEVICE_UNSUPPORTED: '只有装了灵栖的电脑能共享',
+  TEAM_NOT_FOUND: '没有找到这个团队，或你已不在其中',
+  TEAM_INVITE_INVALID: '团队邀请无效、已过期或已用过',
+  TEAM_ADMIN_REQUIRED: '只有团队管理员能这样做',
+  TEAM_ADMIN_CANNOT_LEAVE: '请先把管理员移交给其他成员，再退出团队',
+  TEAM_MEMBER_NOT_FOUND: '没有找到这个成员',
   DEVICE_NOT_FOUND: '没有找到这台设备',
   NAME_TAKEN: '这个名字已被使用，请换一个容易区分的设备名称。',
   INVALID_MESSAGE: '填写的内容不符合要求',
@@ -166,38 +158,23 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     return call(path, { method, body, as: 'session' })
   }
 
-  /** An account session from the password; `typed` is the account's email when this computer does not know it. */
-  async function unlock(password, typed) {
-    const origin = server(), email = account() ?? (typeof typed === 'string' && typed.trim() ? typed.trim() : undefined)
-    if (!origin) throw Object.assign(new Error('请先登录灵栖'), { code: 'NOT_SIGNED_IN' })
-    if (!email) throw new Error('请填写账号邮箱')
-    if (typeof password !== 'string' || !password) throw new Error('请输入账号密码')
-    // An account with a vault takes the verifier derived from the password, not the password (vault-crypto).
-    const proof = await passwordProof(origin, email, password, request)
-    const response = await request(new URL('/api/v1/auth/login', origin), { method: 'POST', signal: AbortSignal.timeout(10_000),
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, ...proof }) })
-    const data = await response.json().catch(() => ({}))
-    if (!response.ok || typeof data.token !== 'string') throw Object.assign(new Error(data?.error?.message ?? `HTTP ${response.status}`), { code: data?.error?.code })
-    // How long the session lasts, by the Server's own clock (its Date header), counted on this computer's clock:
-    // a computer whose clock is hours off took a fresh session for an ended one and asked for the password again.
-    const issued = Date.parse(response.headers.get('date') ?? '')
-    const lasts = Number.isFinite(issued) && Number(data.expiresAt) > issued ? Number(data.expiresAt) - issued : 8 * 3600_000
-    session = { token: data.token, expiresAt: now() + Math.min(lasts, 8 * 3600_000), server: origin, account: email }
-    log('account manage: account session confirmed')
+  /** Password authentication is retired in Linxiq 1.0; use 6-digit email OTP web login. */
+  async function unlock() {
+    throw Object.assign(new Error('灵栖 1.0 已取消账号密码登录，请前往网页端使用邮箱 6 位验证码登录'), { code: 'AUTH_EMAIL_OTP_ONLY' })
   }
 
   const mine = item => { const id = self(); return Boolean(id) && (item.endpointId === id || item.deviceId === id) }
-  const devices = async () => devicesOf((await call('/api/v1/account/devices?identity=application')).items ?? [], mine)
-  const organizations = async () => (await call('/api/v1/organizations')).items ?? []
+  const devices = async () => devicesOf((await call('/api/v1/devices')).items ?? [], mine)
+  const organizations = async () => (await call('/api/v1/teams')).items ?? []
   const shareTo = async m => {
-    const device = encodeURIComponent(String(m.deviceId ?? '')), organization = encodeURIComponent(String(m.organizationId ?? ''))
-    const path = `/api/v1/organizations/${organization}/devices/${device}`
-    if (m.share === false) { await change(path, 'DELETE'); return '已停止共享' }
+    const device = encodeURIComponent(String(m.deviceId ?? '')), teamId = encodeURIComponent(String(m.teamId ?? m.organizationId ?? ''))
+    const path = `/api/v1/teams/${teamId}/shares`
+    if (m.share === false) { await change(`/api/v1/teams/${teamId}/shares/${encodeURIComponent(String(m.shareId ?? device))}`, 'DELETE'); return '已停止共享' }
     const origin = server(), who = account()
     if (!m.permissions || typeof m.permissions !== 'object') return '已取消，原来的共享没变'
     if (origin !== server() || who !== account()) throw new Error('账号已切换，请重新设置共享')
     const permissions = ordinaryPermissions(m.permissions)
-    await change(path, 'PUT', permissions)
+    await change(path, 'POST', { resourceType: 'device', resourceId: device, permissions })
     return '已共享'
   }
 

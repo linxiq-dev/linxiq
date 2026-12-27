@@ -1,5 +1,6 @@
 import * as page from './page.js'
 import { checkCheckout, checkVaultReference } from './flow.js'
+import { isLinxiqOwnDomain, LINXIQ_OWN_UI_CODE } from './protected.js'
 import { sessionTab } from './tabs.js'
 
 const key = tabId => `vault-mask:${tabId}`
@@ -36,11 +37,18 @@ export async function fillFromVault(session, step, { locate, resolveVault, vault
     if (current?.id !== tab.id) throw new Error('代填标签页已切换')
     const top = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
     if (!top?.documentId) throw new Error('代填页面已切换')
+    if (isLinxiqOwnDomain(top.url)) {
+      throw Object.assign(new Error('禁止将保险箱凭据、银行卡或验证码自动代填到灵栖自身域名'), { code: LINXIQ_OWN_UI_CODE })
+    }
     checkUrl(top.url)
     const frame = await page.flowTargetDocument(tab.id, ref, checkUrl, 'vault')
     return { top: new URL(top.url).origin, frame: new URL(frame.url).origin, topDocument: top.documentId, frameDocument: frame.documentId }
   }
   const document = await identify()
+  // Hard-deny autofilling any vault password/card/PIN/OTP into Linxiq's own domains (§6.4, M3.6).
+  if (isLinxiqOwnDomain(document.top) || isLinxiqOwnDomain(document.frame)) {
+    throw Object.assign(new Error('禁止将保险箱凭据、银行卡或验证码自动代填到灵栖自身域名'), { code: LINXIQ_OWN_UI_CODE })
+  }
   const summary = step.checkout === undefined ? undefined : checkCheckout(step.checkout)
   const readCheckout = async () => {
     if (!summary) return undefined

@@ -17,16 +17,38 @@ import { randomUUID } from 'node:crypto'
 import { onSites, siteOf } from '../linxiq-browser/src/flow.js'
 
 export const BROWSER_SECRET_FIELDS = {
-  'website-login': ['username', 'password'], 'payment-card': ['number', 'expiry', 'holder', 'securityCode'],
-  'payment-password': ['password'], 'personal-info': ['address', 'phone', 'nationalId'], proxy: ['username', 'password'],
+  'website-login': ['username', 'password'], 'web_login': ['username', 'password'],
+  'payment-card': ['number', 'expiry', 'holder', 'securityCode'], 'payment_card': ['number', 'expiry', 'holder', 'securityCode'],
+  'payment-password': ['password'], 'payment_pin': ['password'],
+  'personal-info': ['address', 'phone', 'nationalId'], 'personal_info': ['address', 'phone', 'nationalId'],
+  proxy: ['username', 'password'],
 }
-export const SECRET_KINDS = { 'api-key': 'API key', token: '令牌', password: '密码', database: '数据库密码', 'private-key': '私钥',
-  other: '其它', 'website-login': '网站登录', 'payment-card': '支付卡', 'payment-password': '支付密码', 'personal-info': '个人信息', proxy: '代理' }
+export const SECRET_KINDS = {
+  'api-key': 'API key', 'api_key': 'API key',
+  token: '令牌',
+  password: '密码',
+  database: '数据库密码', 'db_password': '数据库密码',
+  'private-key': '私钥', 'private_key': '私钥',
+  other: '其它',
+  'website-login': '网站登录', 'web_login': '网站登录',
+  'payment-card': '支付卡', 'payment_card': '支付卡',
+  'payment-password': '支付密码', 'payment_pin': '支付密码',
+  'personal-info': '个人信息', 'personal_info': '个人信息',
+  proxy: '代理',
+  'env-var': '环境变量', 'env_var': '环境变量',
+}
+
+/** Detects whether a free-form string appears to contain raw secret/token material (used by flows & feedback). */
+const SECRET_PATTERN = /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*['"]?[A-Za-z0-9_\-./+=]{12,})/i
+export function looksSecret(text) {
+  return typeof text === 'string' && SECRET_PATTERN.test(text)
+}
+
 const ITEM = 'secrets'
-const UNATTENDED_KINDS = new Set(['api-key', 'token', 'database', 'other'])
-export const allowsRememberedSecretUse = (secret, owned) => owned === true && UNATTENDED_KINDS.has(secret.kind)
-export const allowsUnattended = (secret, defaultAllowed) => allowsRememberedSecretUse(secret, true) &&
-  (typeof secret.unattended === 'boolean' ? secret.unattended : defaultAllowed === true)
+// Linxiq 1.0 (§6.2 & §8.4): account secrets & env vars are default-open for account Agents (auditable & revocable).
+export const allowsRememberedSecretUse = (_secret, owned) => owned === true
+export const allowsUnattended = (secret, defaultAllowed = true) =>
+  typeof secret?.unattended === 'boolean' ? secret.unattended : defaultAllowed !== false
 const invalid = (message, code = 'INVALID_ARGUMENT') => Object.assign(new Error(message), { code })
 const empty = () => ({ version: 1, secrets: {}, grants: {} })
 

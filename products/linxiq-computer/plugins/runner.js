@@ -9,8 +9,13 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
+import { compareSemver } from './lease.js'
 import { pluginOwnerError } from './hints.js'
 import { LXP_MAX_BYTES, MAX_PACKAGE_ENTRIES, METADATA_BYTES, PACKAGE_BYTES, SIGNATURE_FILE, decodeLxp, lxpBlocks, packagePath } from './lxp.js'
+
+const PLUGIN_INSTRUCTIONS_MAX_BYTES = 4096
+const CLIENT_VERSION_DEFAULT = '1.0.0'
+const PERMISSION_KEYS = new Set(['tools', 'events', 'resources', 'settings', 'localFiles', 'network'])
 
 const LEGACY_PACKAGE_BYTES = 32 * 1024 * 1024
 const MAX_TOOLS = 256
@@ -106,6 +111,32 @@ function validateManifest(manifest) {
     if ((title !== undefined && (typeof title !== 'string' || !title.trim() || title.length > 128 || /[\u0000-\u001f]/.test(title))) ||
         (resources !== undefined && typeof resources !== 'boolean') ||
         (settings !== undefined && typeof settings !== 'boolean')) throw new Error('Invalid plugin title, resources or settings declaration')
+    // Linxiq 1.0 canonical optional/required market fields (aligned in board #17/#18 & plugin-manifest.ts)
+    if (manifest.license !== undefined && (typeof manifest.license !== 'string' || !manifest.license.trim() || manifest.license.length > 64 || /[\u0000-\u001f]/.test(manifest.license))) {
+      throw new Error('Invalid plugin license declaration')
+    }
+    if (manifest.minClientVersion !== undefined && (!matches(manifest.minClientVersion, VERSION) || manifest.minClientVersion.length > 64)) {
+      throw new Error('Invalid plugin minClientVersion declaration')
+    }
+    if (manifest.instructions !== undefined && (typeof manifest.instructions !== 'string' || Buffer.byteLength(manifest.instructions, 'utf8') > PLUGIN_INSTRUCTIONS_MAX_BYTES)) {
+      throw new Error('Invalid plugin instructions declaration (max 4096 UTF-8 bytes)')
+    }
+    if (manifest.permissions !== undefined) {
+      const p = manifest.permissions
+      if (!object(p) || Object.keys(p).some(k => !PERMISSION_KEYS.has(k)) ||
+          typeof p.tools !== 'boolean' || typeof p.events !== 'boolean' ||
+          typeof p.resources !== 'boolean' || typeof p.settings !== 'boolean' ||
+          (p.localFiles !== undefined && typeof p.localFiles !== 'boolean') ||
+          (p.network !== undefined && typeof p.network !== 'boolean')) {
+        throw new Error('Invalid plugin permissions declaration')
+      }
+    }
+    if (manifest.description !== undefined && (typeof manifest.description !== 'string' || manifest.description.length > 1000)) {
+      throw new Error('Invalid plugin description declaration')
+    }
+    if (manifest.publisher !== undefined && (typeof manifest.publisher !== 'string' || !manifest.publisher.trim() || manifest.publisher.length > 128)) {
+      throw new Error('Invalid plugin publisher declaration')
+    }
   }
   if (!Array.isArray(manifest.tools) || manifest.tools.length > MAX_TOOLS ||
       !manifest.tools.every(tool => object(tool) && matches(tool.name, NAME) && matches(tool.scope, NAME) &&
@@ -745,7 +776,7 @@ export function createPluginRunner({
       if (!current.initialized || !onResourceNotification) return
       if (method === 'notifications/resources/updated' && object(params) && field(params.uri, 1024)) {
         try { Promise.resolve(onResourceNotification({ method, uri: params.uri })).catch(() => {}) } catch { /* Notification errors do not stop the runner. */ }
-      } else if (method === 'notifications/resources/list_changed') {
+      } else if (method === 'notifications/resources/list_changed' || method === 'notifications/tools/list_changed') {
         try { Promise.resolve(onResourceNotification({ method })).catch(() => {}) } catch { /* Notification errors do not stop the runner. */ }
       }
       return

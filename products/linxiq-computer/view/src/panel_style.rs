@@ -617,3 +617,61 @@ pub fn presence(ui: &mut Ui, online: bool, offline_text: &str) {
     // Shortened when the line runs out, before the actions at its end.
     ui.add(egui::Label::new(RichText::new(if online { "在线" } else { offline_text }).color(color).size(12.0)).truncate());
 }
+
+/// A row of `height`, its contents centered on one line (a trailing right-to-left part stays on that line too).
+pub(crate) fn line<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_height(height);
+        add(ui)
+    }).inner
+}
+
+pub(crate) fn text<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or("")
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+pub(crate) fn rights(permissions: &serde_json::Value) -> String {
+    if permissions["mode"] != "control" {
+        return "仅查看".into();
+    }
+    let extra: Vec<&str> = [("files", "文件"), ("commands", "终端"), ("agents", "Agent")]
+        .into_iter()
+        .filter(|(key, _)| permissions[*key] == true)
+        .map(|(_, label)| label)
+        .collect();
+    if extra.is_empty() { "可控制".into() } else { format!("可控制 · {}", extra.join("、")) }
+}
+
+/// Who connects: their device name, and what they are (AI, a guest, an invited account).
+pub(crate) fn who(controller: &serde_json::Value) -> String {
+    let name = controller["name"].as_str().unwrap_or("对方");
+    let kind = if controller["kind"] == "agent" {
+        "AI".to_owned()
+    } else if let Some(account) = controller["account"].as_str() {
+        account.to_owned()
+    } else if controller["guest"] == true {
+        "未登录".to_owned()
+    } else {
+        "灵栖用户".to_owned()
+    };
+    format!("{name}（{kind}）")
+}
+
+/// When an assistance ends at the latest (“1 小时 20 分钟后结束”).
+pub(crate) fn ends(at: Option<u64>) -> String {
+    let Some(at) = at else { return String::new() };
+    let minutes = at.saturating_sub(now_ms()) / 60_000;
+    match minutes {
+        0 => "即将结束".into(),
+        1..=59 => format!("{minutes} 分钟后结束"),
+        _ if minutes % 60 == 0 => format!("{} 小时后结束", minutes / 60),
+        _ => format!("{} 小时 {} 分钟后结束", minutes / 60, minutes % 60),
+    }
+}
+

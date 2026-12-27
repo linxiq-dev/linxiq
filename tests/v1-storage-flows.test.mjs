@@ -1,0 +1,297 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  DIRECT_UPLOAD_MAX_BYTES,
+  createDriveSyncEngine,
+} from '../products/linxiq-computer/storage/sync.js'
+import {
+  createCloudFlowClient,
+  resolveFlowSecrets,
+  validateCloudFlow,
+} from '../products/linxiq-computer/flows.js'
+
+function createMockCloud() {
+  const files = new Map() // path -> { path, rev, bytes, sha256, deletedAt, updatedAt, updatedByDevice }
+  const uploads = new Map()
+  const calls = { direct: 0, twoPhase: 0, deletes: 0 }
+
+  return {
+    files,
+    calls,
+    seed(path, buf, updatedByDevice = 'other-device') {
+      const prev = files.get(path)
+      const rev = (prev?.rev ?? 0) + 1
+      const sha256 = createHash('sha256').update(buf).digest('hex')
+      files.set(path, {
+        path,
+        rev,
+        sizeBytes: buf.length,
+        bytes: Buffer.from(buf),
+        sha256,
+        deletedAt: null,
+        updatedAt: Date.now(),
+        updatedByDevice,
+      })
+      return files.get(path)
+    },
+    async list() {
+      return {
+        items: [...files.values()].map(({ bytes: _b, ...meta }) => meta),
+      }
+    },
+    async putDirect({ path, baseRev, bytes, sha256 }) {
+      calls.direct++
+      const prev = files.get(path)
+      const curRev = prev?.rev ?? 0
+      if (baseRev !== curRev) {
+        throw Object.assign(new Error('409 CONFLICT'), {
+          status: 409,
+          code: 'CONFLICT',
+          currentRev: curRev,
+          sha256: prev?.sha256 ?? null,
+          updatedAt: prev?.updatedAt ?? Date.now(),
+          updatedByDevice: prev?.updatedByDevice ?? 'remote',
+        })
+      }
+      const next = {
+        path,
+        rev: curRev + 1,
+        sizeBytes: bytes.length,
+        bytes: Buffer.from(bytes),
+        sha256,
+        deletedAt: null,
+        updatedAt: Date.now(),
+        updatedByDevice: 'local',
+      }
+      files.set(path, next)
+      return { ...next, bytes: undefined }
+    },
+    async initUpload({ path, baseRev, sizeBytes, sha256 }) {
+      const prev = files.get(path)
+      const curRev = prev?.rev ?? 0
+      if (baseRev !== curRev) {
+        throw Object.assign(new Error('409 CONFLICT'), {
+          status: 409,
+          code: 'CONFLICT',
+          currentRev: curRev,
+          sha256: prev?.sha256 ?? null,
+          updatedAt: prev?.updatedAt ?? Date.now(),
+          updatedByDevice: prev?.updatedByDevice ?? 'remote',
+        })
+      }
+      const uploadId = `up-${uploads.size + 1}`
+      uploads.set(uploadId, { path, baseRev, sizeBytes, sha256, data: null })
+      return { uploadId, uploadUrl: `https://r2.example/upload/${uploadId}`, blobKey: `blob/${uploadId}` }
+    },
+    async uploadToPresignedUrl(uploadUrl, filePath) {
+      calls.twoPhase++
+      const uploadId = uploadUrl.split('/').pop()
+      const rec = uploads.get(uploadId)
+      rec.data = readFileSync(filePath)
+    },
+    async finalizeUpload(uploadId) {
+      const rec = uploads.get(uploadId)
+      const prev = files.get(rec.path)
+      const curRev = prev?.rev ?? 0
+      const next = {
+        path: rec.path,
+        rev: curRev + 1,
+        sizeBytes: rec.data.length,
+        bytes: rec.data,
+        sha256: rec.sha256,
+        deletedAt: null,
+        updatedAt: Date.now(),
+        updatedByDevice: 'local',
+      }
+      files.set(rec.path, next)
+      return { ...next, bytes: undefined }
+    },
+    async download(path) {
+      const entry = files.get(path)
+      if (!entry) throw new Error(`Not found: ${path}`)
+      return Buffer.from(entry.bytes)
+    },
+    async delete({ path, baseRev }) {
+      calls.deletes++
+      const prev = files.get(path)
+      const curRev = prev?.rev ?? 0
+      if (baseRev !== curRev) {
+        throw Object.assign(new Error('409 CONFLICT'), {
+          status: 409,
+          code: 'CONFLICT',
+          currentRev: curRev,
+          sha256: prev?.sha256 ?? null,
+          updatedAt: prev?.updatedAt ?? Date.now(),
+          updatedByDevice: prev?.updatedByDevice ?? 'remote',
+        })
+      }
+      prev.rev = curRev + 1
+      prev.deletedAt = Date.now()
+      return { path, rev: prev.rev, deletedAt: prev.deletedAt }
+    },
+  }
+}
+
+test('M2.3 Drive Sync: <=4MB direct + >4MB two-phase, 409 conflict-stop without conflict copies, offline replay, optional projection resilience', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lxq-drive-'))
+  const cloud = createMockCloud()
+  let online = true
+  const engine = await createDriveSyncEngine({
+    metaDir: join(dir, 'meta'),
+    driveDir: join(dir, 'LinxiqDrive'),
+    cloud,
+    registerSidebarShortcut: false,
+    isOnline: () => online,
+    // Failing optional CFAPI/FileProvider projection MUST NOT block baseline local sync
+    startOptionalProjection: () => { throw new Error('CFAPI unavailable in test') },
+  })
+  try {
+    assert.ok(engine.status().projection.startsWith('degraded:'))
+
+    // 1. Small file (<=4MB) uses direct PUT; large file (>4MB) uses two-phase upload
+    writeFileSync(join(engine.root, 'small.txt'), 'hello small')
+    writeFileSync(join(engine.root, 'big.bin'), Buffer.alloc(DIRECT_UPLOAD_MAX_BYTES + 1024, 0x41))
+    await engine.sync()
+    assert.equal(cloud.calls.direct, 1)
+    assert.equal(cloud.calls.twoPhase, 1)
+    assert.equal(cloud.files.get('small.txt').rev, 1)
+    assert.equal(cloud.files.get('big.bin').rev, 1)
+
+    // 2. Selective pin / unpin
+    engine.pin('small.txt')
+    assert.equal(engine.isPinned('small.txt'), true)
+    engine.unpin('small.txt')
+    assert.equal(engine.isPinned('small.txt'), false)
+
+    // 3. 409 CONFLICT-STOP: diverge small.txt on both cloud and local; add unrelated other.txt
+    cloud.seed('small.txt', Buffer.from('cloud v2 edit'), 'laptop-2')
+    writeFileSync(join(engine.root, 'small.txt'), 'local v2 edit')
+    writeFileSync(join(engine.root, 'other.txt'), 'independent file')
+
+    const syncRes = await engine.sync()
+    assert.equal(syncRes.conflicts.length, 1)
+    assert.equal(syncRes.conflicts[0].path, 'small.txt')
+    // NO conflict copies created!
+    const rootFiles = readdirSync(engine.root)
+    assert.ok(!rootFiles.some(name => name.includes('conflict')), `must not create conflict copies: ${rootFiles}`)
+    // Local file and cloud file BOTH remain intact!
+    assert.equal(readFileSync(join(engine.root, 'small.txt'), 'utf8'), 'local v2 edit')
+    assert.equal(cloud.files.get('small.txt').bytes.toString('utf8'), 'cloud v2 edit')
+    // Unrelated file synced normally!
+    assert.equal(cloud.files.get('other.txt').bytes.toString('utf8'), 'independent file')
+
+    // 4. Resolve conflict: 'agent' -> marks handedToAgent without mutating; 'local' -> uploads using latest cloudRev
+    const agentRes = await engine.resolveConflict('small.txt', 'agent')
+    assert.equal(agentRes.resolution, 'agent')
+    assert.equal(engine.listConflicts()[0].handedToAgent, true)
+
+    const localRes = await engine.resolveConflict('small.txt', 'local')
+    assert.equal(localRes.resolution, 'local')
+    assert.equal(engine.listConflicts().length, 0)
+    assert.equal(cloud.files.get('small.txt').bytes.toString('utf8'), 'local v2 edit')
+    assert.equal(cloud.files.get('small.txt').rev, 3)
+
+    // 5. Resolve conflict with 'cloud'
+    cloud.seed('other.txt', Buffer.from('cloud wins'), 'laptop-2')
+    writeFileSync(join(engine.root, 'other.txt'), 'local loses')
+    await engine.sync()
+    assert.equal(engine.listConflicts().length, 1)
+    await engine.resolveConflict('other.txt', 'cloud')
+    assert.equal(readFileSync(join(engine.root, 'other.txt'), 'utf8'), 'cloud wins')
+    assert.equal(engine.listConflicts().length, 0)
+
+    // 6. Offline edit & replay when back online
+    online = false
+    writeFileSync(join(engine.root, 'other.txt'), 'offline edit')
+    const offRes = await engine.sync()
+    assert.equal(offRes.offline, true)
+    assert.equal(cloud.files.get('other.txt').bytes.toString('utf8'), 'cloud wins')
+
+    online = true
+    await engine.sync()
+    assert.equal(cloud.files.get('other.txt').bytes.toString('utf8'), 'offline edit')
+  } finally {
+    await engine.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('M2.4 flows.js: private/team cloud flows, rejects public, resolves {{secret:NAME}} strictly locally', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lxq-flows-'))
+  try {
+    // Reject public visibility (no public marketplace in 1.0)
+    assert.throws(() => validateCloudFlow({
+      name: 'Public Flow',
+      visibility: 'public',
+      steps: [{ tool: 'command', action: 'run', args: { cmd: 'echo hi' } }],
+    }), { code: 'INVALID_ARGUMENT' })
+
+    // Local secret placeholder resolution (zero plaintext stored in flow)
+    const rawStep = {
+      tool: 'command',
+      action: 'run',
+      args: { cmd: 'curl -H "Authorization: Bearer {{secret:API_TOKEN}}" https://api.example' },
+    }
+    const used = []
+    const resolved = await resolveFlowSecrets(rawStep, async name => {
+      assert.equal(name, 'API_TOKEN')
+      return 'super-secret-value'
+    }, used)
+    assert.deepEqual(used, [{ name: 'API_TOKEN', value: 'super-secret-value' }])
+    assert.ok(resolved.args.cmd.includes('super-secret-value'))
+    assert.ok(!rawStep.args.cmd.includes('super-secret-value'), 'original flow definition must stay placeholder-only')
+
+    // Cloud flow client roundtrip + baseRev conflict stop
+    const serverFlows = new Map()
+    const client = createCloudFlowClient({
+      cacheFile: join(dir, 'flows-cache.json'),
+      resolveSecret: async name => name === 'API_TOKEN' ? 'tok-xyz' : undefined,
+      executeStep: async step => ({ ok: true, executed: step.args.cmd }),
+      api: async (method, path, body) => {
+        if (method === 'POST' && path === '/api/v1/flows') {
+          const item = { id: 'fl-1', rev: 1, ...body }
+          serverFlows.set('fl-1', item)
+          return item
+        }
+        if (method === 'PUT' && path === '/api/v1/flows/fl-1') {
+          const cur = serverFlows.get('fl-1')
+          if (body.baseRev !== cur.rev) {
+            throw Object.assign(new Error('409 CONFLICT'), { status: 409, code: 'CONFLICT', currentRev: cur.rev })
+          }
+          const updated = { ...cur, ...body, rev: cur.rev + 1 }
+          serverFlows.set('fl-1', updated)
+          return updated
+        }
+        if (method === 'GET' && path === '/api/v1/flows/fl-1') {
+          return serverFlows.get('fl-1')
+        }
+        if (method === 'GET' && path === '/api/v1/flows') {
+          return { items: [...serverFlows.values()] }
+        }
+        return {}
+      },
+    })
+
+    const created = await client.save({
+      name: 'Deploy Check',
+      visibility: 'team',
+      steps: [rawStep],
+    })
+    assert.equal(created.rev, 1)
+
+    // Update with wrong baseRev triggers 409 CONFLICT
+    await assert.rejects(() => client.save(created, { id: 'fl-1', baseRev: 0 }), { code: 'CONFLICT' })
+
+    // Run resolves secrets locally at execution time
+    const runResult = await client.run('fl-1')
+    assert.equal(runResult.stepsExecuted, 1)
+    assert.equal(runResult.results[0].ok, true)
+    assert.ok(runResult.results[0].outcome.executed.includes('tok-xyz'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

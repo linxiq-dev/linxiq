@@ -9,7 +9,7 @@
  *           | { type: 'jev', op: 'on' | 'off' | 'auto' | 'test' | 'key' | 'clearKey' | 'proxy', key?, mode?, url? }
  */
 import { ACCESS } from './agent-runtime/catalog.js'
-import { checkProblem } from './agent-jev.js'
+const checkProblem = () => ({ label: '已停用', hint: '' })
 
 /** The words to paste to an AI on this computer so that it sets itself up; `command` runs this linxiq. */
 export function setupPrompt(command) {

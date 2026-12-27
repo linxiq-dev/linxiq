@@ -6,10 +6,8 @@
 //!             "sessions": [{ "grantId", "controller", "permissions", "endsAt", "helpers"? }],
 //!             "ask"?: { "id", "title", "detail", "note"? } }   what those who assist want more; note: only to be read
 //!   stdout  { "type": "ready" } · { "type": "decide", "requestId", "allow" } · { "type": "allow", "id", "allow" } · { "type": "end", "grantId"? }
-use crate::assist::{ends, who};
 use crate::gfx::{self, Blank, Gfx};
-use crate::manage::{line, now_ms, rights, text};
-use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
+use crate::panel_style::{self as panel, ends, line, now_ms, rights, text, who, ActionTone, Icon, Palette};
 use crate::stream::emit;
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Layout, RichText, Ui};

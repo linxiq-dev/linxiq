@@ -15,12 +15,13 @@ export const newPassword = () => Array.from({ length: 6 }, () => ALPHABET[random
 /** 123 456 789: read out loud in threes. */
 export const formatCode = code => String(code ?? '').replace(/^(\d{3})(\d{3})(\d{3})$/, '$1 $2 $3')
 
-/** What an invite or the device code may allow, by name. */
+/** What an invite or the device code may allow, by name (§10.3: default full open permissions, one-click elevate/end on banner). */
 export const PRESETS = {
-  assist: { mode: 'control', files: true, commands: false, agents: false },
+  assist: { mode: 'control', files: true, commands: true, agents: true },
   view: { mode: 'view', files: false, commands: false, agents: false },
   ai: { mode: 'control', files: true, commands: true, agents: true },
 }
+export const DEFAULT_ASSIST_TTL_MS = 2 * 60 * 60_000 // 2 hours default (§10.3)
 export const permissionsOf = value => value?.mode === 'control'
   ? { mode: 'control', files: value.files === true, commands: value.commands === true, agents: value.agents === true }
   : { mode: 'view', files: false, commands: false, agents: false }

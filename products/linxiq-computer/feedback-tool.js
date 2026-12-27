@@ -7,7 +7,7 @@
  * The Server records who sent it (the Agent and the computer it runs on), its linxiq version and platform; the tool
  * sends only what the Agent writes, and refuses text that looks like a secret (conventions.js).
  */
-import { looksSecret } from './conventions.js'
+import { looksSecret } from './vault-secrets.js'
 
 export const FEEDBACK_KINDS = ['problem', 'suggestion', 'other']
 export const FEEDBACK_STATUS = { new: '未读', seen: '已看', planned: '已排期', done: '已解决', declined: '不做' }

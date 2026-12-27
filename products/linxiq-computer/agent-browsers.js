@@ -32,13 +32,18 @@ import { checkFingerprintConfig, defaultFingerprintConfig, fingerprintLaunchArgs
 import { localeForCountry } from './proxy-pool.js'
 import { whereTo } from './where-to.js'
 
-/** Browsers an Agent browser can be (Edge/Chrome for daily use; fingerprint for isolated C++ fingerprint kernel). */
-export const AGENT_BRANDS = ['edge', 'chrome', 'fingerprint']
-const DAILY_BRANDS = ['edge', 'chrome']
-/** Brands that load the extension from the command line (branded Chrome does not, since 137). */
-const LOADS_EXTENSION = new Set(['edge', 'fingerprint'])
-/** Brands that need developer mode flipped on once via extensions page before keeping --load-extension across restarts (Edge and Chromium 148+ fingerprint kernel). */
-const NEEDS_DEV_MODE = new Set(['edge', 'fingerprint'])
+/**
+ * Linxiq 1.0 converges strictly to 2 browser modes (§13.1, M3.6):
+ *   1. User Browser (via browser extension in browsers.js)
+ *   2. Agent Fingerprint Browser (isolated C++ fingerprint kernel + configurable proxy/geo)
+ * The legacy "standalone non-fingerprint Edge/Chrome Profile" 3rd mode is removed.
+ */
+export const AGENT_BRANDS = ['fingerprint']
+const DAILY_BRANDS = ['fingerprint']
+/** Brands that load the extension from the command line. */
+const LOADS_EXTENSION = new Set(['fingerprint'])
+/** Brands that need developer mode flipped on once via extensions page before keeping --load-extension across restarts. */
+const NEEDS_DEV_MODE = new Set(['fingerprint'])
 const MAX = 32
 
 export const agentBrowsersFile = home => join(home, 'agent-browsers.json')

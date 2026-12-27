@@ -19,8 +19,159 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { bindParams, checkFlow, describeStep, FLOW_CONFIRM_MS, siteOf } from '../linxiq-browser/src/flow.js'
-import { looksSecret } from './conventions.js'
+import { looksSecret } from './vault-secrets.js'
 import { asks, siteCalled } from './site-names.js'
+
+export const FLOW_VISIBILITIES = Object.freeze(['private', 'team'])
+export const CROSS_DEVICE_TOOLS = Object.freeze(['computer', 'browser', 'command', 'wait', 'assert'])
+const SECRET_REF_PATTERN = /\{\{secret:([A-Za-z0-9_.\-\u4e00-\u9fa5]{1,64})\}\}/g
+
+/**
+ * Resolves `{{secret:NAME}}` placeholders strictly on the local machine at execution time (§13.2, M2.4).
+ * Secret plaintext NEVER leaves the device or gets persisted into cloud flow definitions.
+ */
+export async function resolveFlowSecrets(value, resolveSecret, seenSecrets = []) {
+  if (typeof value === 'string') {
+    const matches = [...value.matchAll(SECRET_REF_PATTERN)]
+    if (!matches.length) return value
+    let out = value
+    for (const match of matches) {
+      const secretName = match[1]
+      const plaintext = await resolveSecret(secretName)
+      if (typeof plaintext !== 'string' || !plaintext) {
+        throw Object.assign(new Error(`本机保险箱中找不到密钥引用 {{secret:${secretName}}}`), { code: 'SECRET_NOT_FOUND' })
+      }
+      seenSecrets.push({ name: secretName, value: plaintext })
+      out = out.split(match[0]).join(plaintext)
+    }
+    return out
+  }
+  if (Array.isArray(value)) {
+    const arr = []
+    for (const item of value) arr.push(await resolveFlowSecrets(item, resolveSecret, seenSecrets))
+    return arr
+  }
+  if (value && typeof value === 'object') {
+    const obj = {}
+    for (const [k, v] of Object.entries(value)) {
+      obj[k] = await resolveFlowSecrets(v, resolveSecret, seenSecrets)
+    }
+    return obj
+  }
+  return value
+}
+
+/** Validates a 1.0 cross-device flow before cloud sync (private/team only; zero raw secret literals!). */
+export function validateCloudFlow(flow) {
+  if (!flow || typeof flow !== 'object') throw Object.assign(new Error('Invalid flow object'), { code: 'INVALID_ARGUMENT' })
+  const visibility = flow.visibility ?? 'private'
+  if (!FLOW_VISIBILITIES.includes(visibility)) {
+    throw Object.assign(new Error('流程仅支持 private 或 team 可见性（不做公开流程平台）'), { code: 'INVALID_ARGUMENT' })
+  }
+  const name = String(flow.name ?? '').trim()
+  if (!name || name.length > 120) throw Object.assign(new Error('流程名称需为 1–120 字符'), { code: 'INVALID_ARGUMENT' })
+  if (!Array.isArray(flow.steps) || flow.steps.length === 0 || flow.steps.length > 100) {
+    throw Object.assign(new Error('流程需包含 1–100 个步骤'), { code: 'INVALID_ARGUMENT' })
+  }
+  // Ensure no raw secret plaintext leaked anywhere in flow JSON (only {{secret:NAME}} references allowed)
+  const serialized = JSON.stringify({ name, description: flow.description ?? '', steps: flow.steps, params: flow.params ?? [] })
+  if (looksSecret(serialized)) {
+    throw Object.assign(new Error('流程不得包含密钥明文，请使用 {{secret:NAME}} 引用'), { code: 'SECRET_LIKE' })
+  }
+  for (const step of flow.steps) {
+    if (!step || typeof step !== 'object') throw Object.assign(new Error('无效的流程步骤'), { code: 'INVALID_ARGUMENT' })
+    if (step.tool && !CROSS_DEVICE_TOOLS.includes(step.tool)) {
+      throw Object.assign(new Error(`不支持的流程步骤工具: ${step.tool}`), { code: 'INVALID_ARGUMENT' })
+    }
+  }
+  return {
+    name,
+    description: String(flow.description ?? '').slice(0, 1000),
+    visibility,
+    ...(flow.teamId ? { teamId: String(flow.teamId) } : {}),
+    steps: flow.steps,
+    params: Array.isArray(flow.params) ? flow.params : [],
+  }
+}
+
+/**
+ * Cloud-synced Flow Store client (`/api/v1/flows`, private & team only, `baseRev` conflict-stop).
+ */
+export function createCloudFlowClient({ api, cacheFile, resolveSecret, executeStep }) {
+  const readCache = () => {
+    try { return JSON.parse(readFileSync(cacheFile, 'utf8')) } catch { return { flows: {} } }
+  }
+  const writeCache = doc => {
+    if (!cacheFile) return
+    mkdirSync(dirname(cacheFile), { recursive: true, mode: 0o700 })
+    writeFileAtomic(cacheFile, JSON.stringify(doc, null, 2) + '\n', 0o600)
+  }
+
+  return {
+    async list({ visibility, teamId } = {}) {
+      const qs = new URLSearchParams()
+      if (visibility) qs.set('visibility', visibility)
+      if (teamId) qs.set('teamId', teamId)
+      const res = await api('GET', `/api/v1/flows${qs.size ? `?${qs}` : ''}`)
+      const items = Array.isArray(res?.items) ? res.items : []
+      const cache = readCache()
+      for (const item of items) cache.flows[item.id] = item
+      writeCache(cache)
+      return items
+    },
+
+    async get(flowId) {
+      const item = await api('GET', `/api/v1/flows/${encodeURIComponent(flowId)}`)
+      const cache = readCache()
+      cache.flows[item.id] = item
+      writeCache(cache)
+      return item
+    },
+
+    async save(flow, { id, baseRev = 0 } = {}) {
+      const validated = validateCloudFlow(flow)
+      // Explicitly verify zero secret plaintext hits the wire
+      const body = { ...validated, baseRev }
+      const saved = id
+        ? await api('PUT', `/api/v1/flows/${encodeURIComponent(id)}`, body)
+        : await api('POST', '/api/v1/flows', body)
+      const cache = readCache()
+      cache.flows[saved.id] = saved
+      writeCache(cache)
+      return saved
+    },
+
+    async remove(flowId, { baseRev }) {
+      const res = await api('DELETE', `/api/v1/flows/${encodeURIComponent(flowId)}`, { baseRev })
+      const cache = readCache()
+      delete cache.flows[flowId]
+      writeCache(cache)
+      return res
+    },
+
+    /** Execute a cross-device flow, resolving `{{secret:NAME}}` locally per step without leaking plaintext. */
+    async run(flowId, { params = {} } = {}) {
+      const flow = await this.get(flowId).catch(() => readCache().flows[flowId])
+      if (!flow) throw Object.assign(new Error(`Flow not found: ${flowId}`), { code: 'FLOW_NOT_FOUND' })
+      const results = []
+      for (let i = 0; i < flow.steps.length; i++) {
+        const rawStep = flow.steps[i]
+        const usedSecrets = []
+        const resolvedArgs = await resolveFlowSecrets(rawStep.args ?? rawStep, resolveSecret, usedSecrets)
+        const outcome = await executeStep({
+          index: i,
+          device: rawStep.device ?? 'local',
+          tool: rawStep.tool ?? 'browser',
+          args: resolvedArgs,
+          params,
+          usedSecrets,
+        })
+        results.push({ index: i, tool: rawStep.tool ?? 'browser', device: rawStep.device ?? 'local', ok: outcome?.ok !== false, outcome })
+      }
+      return { flowId: flow.id, rev: flow.rev, stepsExecuted: results.length, results }
+    },
+  }
+}
 
 export const LIMITS = { flows: 100, proposals: 50, decided: 500, sites: 300, notes: 10, note: 300, runs: 500 }
 const HISTORY = 5

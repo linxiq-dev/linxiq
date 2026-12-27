@@ -25,8 +25,7 @@ RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 BrandingText "linxiq ${VERSION}"
 
-; $R9 is %ProgramData% (set in .onInit; NSIS has no constant for it whatever the shell context).
-!define HOME "$R9\linxiq"
+!define POINTER_KEY "SOFTWARE\Linxiq"
 !define SERVICE "Linxiq"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Linxiq"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
@@ -36,27 +35,52 @@ BrandingText "linxiq ${VERSION}"
 !define ACL_PRIVATE_FILE `/inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F`
 !define ACL_PUBLIC `/inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX`
 
+Var DATA_DIR
+Var DRIVE_DIR
+Var AUTOSTART_OPT
+
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+!include "FileFunc.nsh"
 !include "${__FILEDIR__}\replace.nsh"
 
 Function .onInit
   SetShellVarContext all
-  ReadEnvStr $R9 ProgramData
+  ReadEnvStr $R9 LOCALAPPDATA
   StrCmp $R9 "" 0 +2
-    StrCpy $R9 "C:\ProgramData"
+    StrCpy $R9 "$PROFILE\AppData\Local"
+  ; Default customizable DataDir & DriveDir; override via /DATA_DIR= /DRIVE_DIR= /AUTOSTART=0|1
+  StrCpy $DATA_DIR "$R9\linxiq"
+  StrCpy $DRIVE_DIR "$PROFILE\LinxiqDrive"
+  StrCpy $AUTOSTART_OPT "auto"
+  ${GetParameters} $0
+  ${GetOptions} $0 "/DATA_DIR=" $1
+  StrCmp $1 "" +2 0
+    StrCpy $DATA_DIR "$1"
+  ${GetOptions} $0 "/DRIVE_DIR=" $2
+  StrCmp $2 "" +2 0
+    StrCpy $DRIVE_DIR "$2"
+  ${GetOptions} $0 "/AUTOSTART=" $3
+  StrCmp $3 "0" 0 +2
+    StrCpy $AUTOSTART_OPT "demand"
+  StrCmp $3 "false" 0 +2
+    StrCpy $AUTOSTART_OPT "demand"
 FunctionEnd
 
 Function un.onInit
   SetShellVarContext all
-  ReadEnvStr $R9 ProgramData
-  StrCmp $R9 "" 0 +2
-    StrCpy $R9 "C:\ProgramData"
+  SetRegView 64
+  ReadRegStr $DATA_DIR HKLM "${POINTER_KEY}" "DataDir"
+  SetRegView 32
+  StrCmp $DATA_DIR "" 0 +3
+    ReadEnvStr $R9 LOCALAPPDATA
+    StrCpy $DATA_DIR "$R9\linxiq"
 FunctionEnd
 
 Section "linxiq"
@@ -70,6 +94,7 @@ Section "linxiq"
   Delete "$INSTDIR\linxiq-card.exe"
   !insertmacro NewAgentProgram
   File "${STAGE}\linxiq-pages.exe"
+  File /nonfatal "${STAGE}\linxiq-webview.exe"
   File "${STAGE}\linxiq-storage.exe"
   File "${STAGE}\linxiq-storage-user.mjs"
   File "${STAGE}\linxiq.mjs"
@@ -87,14 +112,13 @@ Section "linxiq"
   File "${STAGE}\linxiq-agent-keeper.mjs"
   File /r "${STAGE}\browser-extension"
   RMDir /r "$INSTDIR\extension"
-  ; Beside the runtime: an Agent's live preview page and the linxiq skill (`linxiq agent setup`), and the linxiq command.
+  ; Beside the runtime: preview, skills, adapters, terminal, bin (canvas deferred off 1.0 main build).
   RMDir /r "$INSTDIR\preview"
   RMDir /r "$INSTDIR\skills"
   RMDir /r "$INSTDIR\adapters"
   RMDir /r "$INSTDIR\canvas"
   RMDir /r "$INSTDIR\terminal"
   File /r "${STAGE}\adapters"
-  File /r "${STAGE}\canvas"
   File /r "${STAGE}\terminal"
   File /r "${STAGE}\preview"
   File /r "${STAGE}\skills"
@@ -106,110 +130,84 @@ Section "linxiq"
   Pop $0
   SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
 
-  CreateDirectory "${HOME}"
-  CreateDirectory "${HOME}\service"
-  CreateDirectory "${HOME}\logs"
+  CreateDirectory "$DATA_DIR"
+  CreateDirectory "$DATA_DIR\service"
+  CreateDirectory "$DATA_DIR\logs"
+  CreateDirectory "$DRIVE_DIR"
+
+  ; Write lightweight install pointer to HKLM\SOFTWARE\Linxiq + read-only mirror $INSTDIR\install.json (§3.4)
+  SetRegView 64
+  WriteRegStr HKLM "${POINTER_KEY}" "InstallDir" "$INSTDIR"
+  WriteRegStr HKLM "${POINTER_KEY}" "DataDir" "$DATA_DIR"
+  WriteRegStr HKLM "${POINTER_KEY}" "DriveDir" "$DRIVE_DIR"
+  WriteRegStr HKLM "${POINTER_KEY}" "Mode" "service"
+  SetRegView 32
+  FileOpen $0 "$INSTDIR\install.json" w
+  FileWrite $0 `{"version":1,"installDir":"$INSTDIR","dataDir":"$DATA_DIR","driveDir":"$DRIVE_DIR","mode":"service","versionTag":"${VERSION}"}`
+  FileClose $0
 
   ; Whose computer this is: the person running the first install (an update, run by the service as SYSTEM, keeps it).
-  IfFileExists "${HOME}\service\owner.json" owned 0
+  IfFileExists "$DATA_DIR\service\owner.json" owned 0
     ReadEnvStr $1 USERDOMAIN
     ReadEnvStr $2 USERNAME
     StrCmp $2 "" owned
     StrCmp $2 "SYSTEM" owned
-    ; Run as SYSTEM (the service's update), USERNAME is the computer's own account, PC$: not a person.
     StrCpy $3 $2 1 -1
     StrCmp $3 "$$" owned
-    FileOpen $0 "${HOME}\service\owner.json" w
+    FileOpen $0 "$DATA_DIR\service\owner.json" w
     FileWrite $0 `{"user":"$1\\$2"}`
     FileClose $0
   owned:
 
   ; The drivers in the place the runtime looks for them, with the manifest it checks.
-  RMDir /r "${HOME}\device-drivers\install-bundled"
-  SetOutPath "${HOME}\device-drivers\install-bundled"
+  RMDir /r "$DATA_DIR\device-drivers\install-bundled"
+  SetOutPath "$DATA_DIR\device-drivers\install-bundled"
   File /r "${STAGE}\drivers\*.*"
-  FileOpen $0 "${HOME}\device-drivers\current.json" w
+  FileOpen $0 "$DATA_DIR\device-drivers\current.json" w
   FileWrite $0 `{"version":1,"platform":"win32","arch":"x64","bundle":"install-bundled","desktopVersion":"${DESKTOP_VERSION}","desktop":"node_modules\\@trycua\\cua-driver\\dist\\index.js"}`
   FileClose $0
   ; dsh-screen: this computer's screen video (H.264, with its own GStreamer), where the runtime looks for it.
-  RMDir /r "${HOME}\device-drivers\screen"
-  SetOutPath "${HOME}\device-drivers\screen"
+  RMDir /r "$DATA_DIR\device-drivers\screen"
+  SetOutPath "$DATA_DIR\device-drivers\screen"
   File /r "${STAGE}\screen\*.*"
   SetOutPath "$INSTDIR"
-  ; The marker the tray finds the home by.
-  FileOpen $0 "${HOME}\install.json" w
-  FileWrite $0 `{"mode":"service","version":"${VERSION}"}`
-  FileClose $0
 
   DetailPrint "正在检查桌面驱动…"
-  System::Call 'Kernel32::SetEnvironmentVariable(t "LINXIQ_HOME", t "${HOME}")i'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINXIQ_HOME", t "$DATA_DIR")i'
   nsExec::ExecToLog `"$INSTDIR\node\node.exe" "$INSTDIR\linxiq.mjs" drivers`
   Pop $0
 
-  ; The home: people signed in here may read the drivers, the marker, control.json (the tray's pipe) and the logs;
-  ; the identity, the settings, the session link's token and the local record are SYSTEM's and the administrators'.
-  nsExec::Exec `icacls "${HOME}" ${ACL_PUBLIC}`
-  Pop $0
-  ; Folders take the inheritance flags; files do not (icacls refuses (OI)(CI) on a file after it removed the
-  ; inheritance, which left a file nobody could read). Files are given to the Administrators first, so an earlier
-  ; such file is repaired.
-  !macro PrivateFolder PATH
-    IfFileExists "${PATH}\*.*" 0 +3
-      nsExec::Exec `icacls "${PATH}" ${ACL_PRIVATE}`
-      Pop $0
-  !macroend
-  !macro PrivateFile PATH
-    IfFileExists "${PATH}" 0 +5
-      nsExec::Exec `takeown /f "${PATH}" /a`
-      Pop $0
-      nsExec::Exec `icacls "${PATH}" ${ACL_PRIVATE_FILE}`
-      Pop $0
-  !macroend
-  !insertmacro PrivateFolder "${HOME}\remote"
-  !insertmacro PrivateFolder "${HOME}\service"
-  !insertmacro PrivateFolder "${HOME}\updates"
-  !insertmacro PrivateFolder "${HOME}\agents"
-  ; The service workbench keeps this computer's tunnel token there (services.js): made now so it is private from the start.
-  CreateDirectory "${HOME}\storage"
-  !insertmacro PrivateFolder "${HOME}\storage"
-  CreateDirectory "${HOME}\services"
-  !insertmacro PrivateFolder "${HOME}\services"
-  !insertmacro PrivateFile "${HOME}\settings.json"
-  !insertmacro PrivateFile "${HOME}\audit.jsonl"
-  !insertmacro PrivateFile "${HOME}\agent-work.jsonl"
-
-  ; The service: automatic start, started again when it ends.
+  ; Service startup type honors /AUTOSTART=0|1 (default auto, user can toggle to Manual via WebUI or `linxiq autostart off`).
   nsExec::Exec `sc.exe query ${SERVICE}`
   Pop $0
   StrCmp $0 "0" 0 create
-    nsExec::Exec `sc.exe config ${SERVICE} binPath= "\"$INSTDIR\linxiq-service.exe\"" start= auto obj= LocalSystem DisplayName= "灵栖 linxiq"`
+    nsExec::Exec `sc.exe config ${SERVICE} binPath= "\"$INSTDIR\linxiq-service.exe\"" start= $AUTOSTART_OPT obj= LocalSystem DisplayName= "灵栖 linxiq"`
     Pop $0
     Goto configured
   create:
-    nsExec::Exec `sc.exe create ${SERVICE} binPath= "\"$INSTDIR\linxiq-service.exe\"" start= auto obj= LocalSystem DisplayName= "灵栖 linxiq"`
+    nsExec::Exec `sc.exe create ${SERVICE} binPath= "\"$INSTDIR\linxiq-service.exe\"" start= $AUTOSTART_OPT obj= LocalSystem DisplayName= "灵栖 linxiq"`
     Pop $0
   configured:
-  nsExec::Exec `sc.exe description ${SERVICE} "灵栖 linxiq：开机自启，让本机随时可被账号里的其他设备和助手远程查看、操作。"`
+  nsExec::Exec `sc.exe description ${SERVICE} "灵栖 linxiq：锁屏/UAC 接管与用户态守护启动。"`
   Pop $0
+  ; Clean exit (code 0) NEVER triggers failure recovery; only unexpected crashes restart.
   nsExec::Exec `sc.exe failure ${SERVICE} reset= 86400 actions= restart/5000/restart/10000/restart/30000`
   Pop $0
-  ; The person signed in here (interactive users) may start and stop it: the tray's 退出灵栖 stops it, opening linxiq
-  ; starts it again. System and administrators keep full control; services and others only read it.
+  nsExec::Exec `sc.exe failureflag ${SERVICE} 0`
+  Pop $0
   nsExec::Exec `sc.exe sdset ${SERVICE} "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"`
   Pop $0
   nsExec::Exec `sc.exe start ${SERVICE}`
   Pop $0
 
-  ; Ctrl+Alt+Del from a remote window (dsh-screen's SendSAS on the screen host): Windows sends it for services only
-  ; where policy allows software SAS (SoftwareSASGeneration 1 = services, 3 = services and Ease of Access apps). The
-  ; value found at the first install is kept for the uninstaller.
+  ; Ctrl+Alt+Del from a remote window (SendSAS on secure desktop).
   SetRegView 64
   ClearErrors
   ReadRegDWORD $0 HKLM "${POLICY_KEY}" "SoftwareSASGeneration"
   IfErrors 0 +2
     StrCpy $0 "none"
-  IfFileExists "${HOME}\service\sas-policy-before.txt" sasKept 0
-    FileOpen $1 "${HOME}\service\sas-policy-before.txt" w
+  IfFileExists "$DATA_DIR\service\sas-policy-before.txt" sasKept 0
+    FileOpen $1 "$DATA_DIR\service\sas-policy-before.txt" w
     FileWrite $1 "$0"
     FileClose $1
   sasKept:
@@ -240,9 +238,12 @@ Section "Uninstall"
   nsExec::Exec `sc.exe delete ${SERVICE}`
   Pop $0
   DeleteRegKey HKLM "${UNINSTALL_KEY}"
+  SetRegView 64
+  DeleteRegKey HKLM "${POINTER_KEY}"
+  SetRegView 32
   ; The software SAS policy as it was before linxiq.
-  IfFileExists "${HOME}\service\sas-policy-before.txt" 0 sasRestored
-    FileOpen $1 "${HOME}\service\sas-policy-before.txt" r
+  IfFileExists "$DATA_DIR\service\sas-policy-before.txt" 0 sasRestored
+    FileOpen $1 "$DATA_DIR\service\sas-policy-before.txt" r
     FileRead $1 $0
     FileClose $1
     SetRegView 64
@@ -251,14 +252,13 @@ Section "Uninstall"
       Goto +2
       WriteRegDWORD HKLM "${POLICY_KEY}" "SoftwareSASGeneration" $0
     SetRegView 32
-    Delete "${HOME}\service\sas-policy-before.txt"
+    Delete "$DATA_DIR\service\sas-policy-before.txt"
   sasRestored:
   Delete "$SMPROGRAMS\灵栖 linxiq.lnk"
-  ; $INSTDIR\bin off the machine PATH again (read and written as it is, as the install did).
   nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$k=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment',$$true); $$p=[string]$$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$d='$INSTDIR\bin'; $$k.SetValue('Path',((($$p -split ';') | Where-Object { $$_ -and $$_ -ne $$d }) -join ';'),[Microsoft.Win32.RegistryValueKind]::ExpandString); $$k.Close()"`
   Pop $0
   SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
-  Delete "${HOME}\install.json"
-  RMDir /r "${HOME}\device-drivers"
+  Delete "$INSTDIR\install.json"
+  RMDir /r "$DATA_DIR\device-drivers"
   RMDir /r "$INSTDIR"
 SectionEnd

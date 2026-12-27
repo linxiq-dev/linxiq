@@ -409,30 +409,19 @@ export class OwnerControl {
       if (!this.account) throw new Error('Account changes are not available')
       return this.account[method](params)
     }
-    // The browsers here (the tray's 浏览器 window, `linxiq browsers`): browsers, browserInstall { brand, profile }, browsersWindow.
-    // The person's Agents and Jev on this computer (agent-setup.js, agent-jev.js; the Agent 接入 page, `linxiq agent`):
-    // agentSetup { op: list | setup | remove | shared | unshare | config | refresh, id?, mcp?, skills? },
-    // jev { op: status | on | off | auto | check | test | key | clearKey, key? }.
+    // Local 1.0 system WebView shell & privilege bridge (webview-bridge.js)
+    if (method === 'openWebView') {
+      if (!this.openWebView) throw new Error('WebView 窗口不可用')
+      return this.openWebView(params ?? {})
+    }
+    if (method === 'webviewIpc') {
+      if (!this.webviewIpc) throw new Error('WebView 本地桥接不可用')
+      return this.webviewIpc(params ?? {})
+    }
     if (method === 'agentPolicy' && this.agentPolicy) return this.agentPolicy(params)
-    if (method === 'agentSetup' || method === 'jev') {
+    if (method === 'agentSetup') {
       if (!this.agentSetup) throw new Error('Agent setup is not available')
       return this.agentSetup[method](params ?? {})
-    }
-    // The account notebook (conventions.js): reading it, and proposals (`linxiq conventions add`, an Agent here). Any
-    // program of this person can reach this pipe, an Agent too: a change from here is a proposal the person allows on
-    // the account, and nothing is decided from here (linxiq's own window changes and decides: main.mjs).
-    if (method === 'conventions' || method === 'conventionsPropose') {
-      if (!this.conventions) throw new Error('Conventions are not available')
-      return this.conventions[method](params ?? {})
-    }
-    // An Agent here asks for a computer's SSH key to be deployed (main.mjs): the 部署公钥 page opens filled in; the person
-    // types the password there. Nothing is deployed from the pipe itself.
-    if (method === 'sshDeployRequest') {
-      if (!this.sshDeployRequest) throw new Error('SSH key deployment is not available')
-      return this.sshDeployRequest(params ?? {})
-    }
-    if (method === 'conventionsSave' || method === 'conventionsDecide') {
-      throw Object.assign(new Error('账号记事本只能在灵栖自己的窗口里修改和批准；从这里只能提议（conventionsPropose），要本人在「权限」里同意'), { code: 'PERMISSION_DENIED' })
     }
     // The service workbench (services.js): services | servicePublish { name, url } | serviceRemove { key }; calling the
     // account's services from here (service-access.js): serviceToken | serviceConnect | serviceDisconnect | serviceConnections; the tray's
@@ -448,24 +437,6 @@ export class OwnerControl {
     if (['browsers', 'browserInstall', 'browserAdopt', 'browsersWindow', 'agentBrowsers', 'agentBrowserCreate', 'agentBrowserOpen', 'agentBrowserRemove'].includes(method)) {
       if (!this.browsers) throw new Error('Browsers are not available')
       return this.browsers[method](params)
-    }
-    // The goal loop's calibration records (jev-stats.js): jevStats { days?, enabled? } — `linxiq jev stats`.
-    if (method === 'jevStats') {
-      if (!this.jevStats) throw new Error('Jev stats are not available')
-      return this.jevStats(params ?? {})
-    }
-    // The tray's canvas menu (canvas.js): take everything down, as if the person closed each, so no answer comes from here;
-    // Esc: strokes and drawings only; what went lately or a pinned tool comes up again; an Agent may draw here again.
-    if (method === 'canvas') {
-      if (!this.canvas) throw new Error('The canvas is not available')
-      // In a terminal Esc is the program's in there (vim), again and again: what is drawn stays.
-      if (params.clear === true) return { closed: this.typing?.() ? 0 : this.canvas.clear() }
-      if (params.close === true) {
-        const closed = this.canvas.closeAll()
-        this.audit({ at: new Date().toISOString(), event: 'canvas-closed', ...closed })
-        return closed
-      }
-      return this.canvasAction?.(params) ?? {}
     }
     // An Agent on this computer signs in with this computer's account, as its own controller (agentSignIn { name }).
     if (method === 'agentSignIn') {

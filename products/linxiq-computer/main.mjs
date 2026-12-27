@@ -84,14 +84,15 @@ import { mcpServer, MCP_PROTOCOL_VERSION } from './mcp.js'
 import { LinkController } from '../../core/sdk/remote-controller/index.js'
 import { createUpdater, createAutoUpdate } from './update.js'
 import { relaunchPlan, startDetached } from './self-update.js'
-import { createCanvas, LIBRARIES } from './canvas.js'
-import { createAssets } from './canvas/assets.js'
-import { createMirrors } from './canvas/mirror.js'
 import { createAssistGuests } from './assist-guests.js'
 import { createAssistTalks } from './assist-talks.js'
-import { alike, colorsAt, libraryFile, pixels } from './canvas/around.js'
 import { compactPicture, laidOver } from './images.js'
 import { createPages } from './pages.js'
+import { resolvePaths, migrateDirectory, gatewayFile } from './paths.js'
+import { getAutostart, setAutostart, requestCleanQuit } from './autostart.js'
+import { createLocalMcpGateway, runStdioBridge } from './mcp-gateway.js'
+import { createWebViewHost, createWebViewIpcDispatcher } from './webview-bridge.js'
+import { bindPluginHostToMcpGateway } from './plugins/mcp-provider.js'
 import { folderOperation, personalWorkspace } from './folders.js'
 import { directOwnerOperation, readPeerKind } from './peer-kind.js'
 import { playSpeech } from './speech.js'
@@ -126,12 +127,9 @@ import { BrowserKeepalive } from './browser-keepalive.js'
 import { ensureFingerprintKernel, findFingerprintKernel } from './fingerprint-kernel.js'
 import { createPayments } from './payments.js'
 import { asks } from './site-names.js'
-import { createConventionsPage } from './conventions-window.js'
 import { createFlowsPage } from './flows-window.js'
 import { readImportSources, vaultImportProposals } from './vault-import.js'
 import { createVaultPage } from './vault-window.js'
-import { sshOperation } from './ssh-deploy.js'
-import { createSshPage } from './ssh-window.js'
 import { createAddPage } from './add-window.js'
 import { awaitDeviceApproval } from './access-receipt.js'
 import { pathToFileURL } from 'node:url'
@@ -146,7 +144,6 @@ import { createDevicePolicy } from './device-policy.js'
 import { createConfirm } from './confirm.js'
 import { createNotices, showNotification } from './notices.js'
 import { createServiceAccess } from './service-access.js'
-import { runMcpBridge } from './service-mcp-bridge.js'
 import { createServicesPage } from './services-window.js'
 import { createServicesTool, SERVICES_TOOL } from './services-tool.js'
 import { callFeedback, feedbackLine, FEEDBACK_STATUS } from './feedback-tool.js'
@@ -162,7 +159,6 @@ import { prepareFlowRunner, runPlaywrightFlow, withFlowNavigation } from './play
 import { resolveToolTarget, withFlowStartupTime } from './browser-target.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
-import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
 import { allowFlowStep, flowChangeLines, FlowLibrary, flowReplayMs, flowsFile, flowStats, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
 import { AccountVault, localKeeper, vaultFile } from './vault.js'
 import { allowsRememberedSecretUse, allowsUnattended, mask, SecretUses, VaultSecrets } from './vault-secrets.js'
@@ -193,11 +189,7 @@ import { assistCredentials, assistMessage, endAssist, incomingInvites, redeemAss
 import { bindDeviceContinuity, createRefreshProver } from './device-continuity.js'
 import { InputLock } from './input-lock.js'
 import { setForegroundGuard } from '../../core/sdk/desktop/index.js'
-import { jevConfigFile } from '../../core/sdk/device/jev-settings.js'
-import { setJevRecorder } from '../../core/sdk/jev/stats.js'
-import { createJevStatsStore, jevStatsText, summarizeJevStats } from './jev-stats.js'
 import { AGENT_NAME, agentFromClient } from './agent-names.js'
-import { checkProblem, createJevControl, jevKeyHelp } from './agent-jev.js'
 import { agentContext, manualConfig, nativeMcp, refreshSkills, removeAgent, removeShared, scanAgents, setupAgent, setupShared, skillSourceNear } from './agent-setup.js'
 import { createAgentsPage } from './agents-window.js'
 import { connect as connectSocket } from 'node:net'
@@ -226,29 +218,20 @@ const LAB = process.env.LINXIQ_MODE === 'lab'
 /** A Server on this very computer needs no HTTPS. By its name too: a browser treats http://localhost as a secure page, never a bare address. */
 const LOOPBACK = ['localhost', '127.0.0.1', '[::1]']
 const labServer = LAB ? new URL(process.env.LINXIQ_SERVER).origin : undefined
-const usualHome = join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local/share'), 'linxiq')
-const baseHome = process.env.LINXIQ_HOME || usualHome
-// An Agent's own identity: its own controller sign-in in <home>/agents/<name>, apart from the person's linxiq on
-// this computer and from other Agents. `linxiq mcp` names it after the Agent's MCP clientInfo (agent-names.js);
-// `--as <name>` or LINXIQ_AS name it by hand.
-// Every Agent signs in as linxiq-agent. Sign-ins made before as codex or claude-code keep that source: the Server
-// does not change an Agent's source once it has one.
+// Unified 1.0 path discovery (§3.4, cures P0-2): LINXIQ_HOME -> lightweight install pointer -> default dir.
+const resolvedPaths = resolvePaths()
+const baseHome = resolvedPaths.dataDir
+const driveDir = resolvedPaths.driveDir
 function linkConnectionSource(agent) {
   return agent ? 'linxiq-agent' : 'linxiq'
 }
-const agentName = (() => {
-  const i = process.argv.indexOf('--as'), named = i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined
-  const waiting = process.argv[2] === 'plugin' && process.argv[3] === 'wait'
-  if (named || !waiting) return named
-  // Only infer the identity when exactly one Agent is configured here.
-  let all = []
-  try { all = readdirSync(join(baseHome, 'agents')).filter(name => AGENT_NAME.test(name) && existsSync(join(baseHome, 'agents', name, 'settings.json'))) } catch { /* none yet */ }
-  return all.length === 1 ? all[0] : undefined
-})()
-if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--as takes a short lowercase name, such as claude or codex'); process.exit(2) }
-const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'files', 'screen', 'status', 'view', 'update', 'feedback', 'agent', 'plugin']
-if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.filter(name => name !== 'mcp-hub').join(', ')}`); process.exit(2) }
-const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
+// Linxiq 1.0 (§4.2): all `--as` / `LINXIQ_AS` CLI identity bypasses are retired.
+if (process.argv.includes('--as') || process.env.LINXIQ_AS) {
+  console.error('Linxiq 1.0 已取消 --as / LINXIQ_AS 旁路；请直接连接本机唯一 MCP 网关（linxiq mcp 或 http://127.0.0.1:<port>/mcp）。')
+  process.exit(2)
+}
+const agentName = undefined
+const home = baseHome
 // Where only plain HTTPS gets out (a cloud sandbox: no WebSocket upgrade, no UDP), linxiq's sockets to its Remote go
 // over HTTPS (linxiq-remote web-socket.ts); which way each Remote is reached is remembered here for 12 hours.
 const transportFile = join(baseHome, 'transport.json')
@@ -274,12 +257,9 @@ function reachServer(server) {
 // in an Agent's runtime: a credential copied off this computer does not refresh anywhere else.
 setRefreshProver(createRefreshProver(baseHome, process.platform === 'win32' && !SERVICE && agentName
   ? { through: credential => requestControl('refreshProof', credential, baseHome, 8000) } : {}))
-// Keep the user's decision config environment before switching driver state to this runtime's home. A runtime that
-// `daemon` starts inherits the switched DSH_HOME, so the person's own is handed on in LINXIQ_PERSON_DSH_HOME.
+// Keep the user's decision config environment before switching driver state to this runtime's home.
 if (process.env.LINXIQ_PERSON_DSH_HOME === undefined) process.env.LINXIQ_PERSON_DSH_HOME = process.env.DSH_HOME ?? ''
-const jevEnvironment = { DSH_HOME: process.env.LINXIQ_PERSON_DSH_HOME || undefined, DSH_JEV_CONFIG: process.env.DSH_JEV_CONFIG }
-/** DSH's decision settings on this computer (its Jev key and endpoint still serve linxiq's Agents), if any. */
-const dshJevFile = () => { try { return jevConfigFile(jevEnvironment) } catch { return undefined } }
+const dshJevFile = () => undefined
 // The device tools keep drivers and settings under DSH_HOME; a runtime keeps them in its own home,
 // apart from any DSH on this computer.
 process.env.DSH_HOME = home
@@ -329,10 +309,9 @@ const identities = settings => new IdentityStore({ directory: serverStorageDirec
 const defaultServer = settings => labServer || settings.server || settings.lastServer || process.env.LINXIQ_SERVER || DEFAULT_SERVER
 const defaultName = () => hostname()
 
-/** A Windows service install's home, when this computer has one: its runtime serves the person's terminal and Agents too. */
+/** Unified single data directory discovery via paths.js (no hardcoded %ProgramData%\linxiq split). */
 function serviceHome() {
-  const at = process.platform === 'win32' && process.env.ProgramData ? join(process.env.ProgramData, 'linxiq') : null
-  return at && at !== home && existsSync(join(at, 'install.json')) ? at : null
+  return resolvedPaths.dataDir !== home ? resolvedPaths.dataDir : null
 }
 
 /**
@@ -718,72 +697,16 @@ async function start() {
   mkdirSync(home, { recursive: true, mode: 0o700 })
   if (!managedDeviceDrivers().desktop) console.warn('The desktop driver is not installed; run linxiq drivers. Until then the computer connector reports that it is unavailable.')
   const logger = new SafeLogger({ debug: () => {}, info: line => console.log(line), warn: line => console.warn(line), error: line => console.error(line) }, process.env.LINXIQ_LOG_LEVEL || 'info', 'dsh-remote')
-  // The canvas and local desktop web windows (pages.js, canvas.js): link_canvas and remote terminal.
+  // Local desktop web windows (pages.js: remote terminal). Canvas is deferred off 1.0 main build (§2.2.B).
   const pages = createPages({ log: line => console.log(line), openUrl: url => openInBrowser(url),
     data: () => { const local = desktopSession()?.localAppData; return local ? join(local, 'linxiq', 'pages') : join(home, 'pages') } })
-  const canvasFolder = join(home, 'canvas')
-  // The canvas could be unfolded and drawn on from 0.10.23-rc.47 to rc.50: what was kept of that is put aside and goes after a
-  // month. An Agent started from it worked in work/: what it made there stays.
-  const oldBoards = join(canvasFolder, 'boards-old')
-  try { renameSync(join(canvasFolder, 'boards'), oldBoards); utimesSync(oldBoards, new Date(), new Date()) } catch { /* there were none */ }
-  try { if (Date.now() - statSync(oldBoards).mtimeMs > 30 * 86_400_000) rmSync(oldBoards, { recursive: true, force: true }) } catch { /* none */ }
-  try { rmdirSync(join(canvasFolder, 'work')) } catch { /* there was none, or something is in it */ }
-  // A file of this computer that is to be drawn is read as link_files reads it: as the person, never as the service.
   const filesAsThePerson = createAsThePerson({ service: SERVICE, desktopSession, asPerson, nobody: () => new Error('那台电脑上还没有人登录 Windows，读不了它的文件') })
-  const canvasAssets = createAssets({ folder: join(canvasFolder, 'assets'), filesAllowed: () => settings.connectors?.computer?.files === true, file: request => filesAsThePerson('files', request, localFileOperation), log: line => console.log(line) })
-  /** What is drawn, said and kept here is the person's: on a service install theirs to write and nobody else's to read. */
-  const canvasForThePerson = async () => { const person = SERVICE && desktopSession()?.user; if (person) await privateFolder(canvasFolder, { service: true, person }).catch(error => console.warn(`canvas: ${error.message}`)) }
-  /** The rows of a window that can be named, as the HUD's own driver session reads them; most: nodes it goes through (a browser's or
-   *  an Electron app's window has thousands, the driver stops after a second by itself). */
-  const windowRows = async (window, query, most) => {
-    const answer = await desktopAction({ tool: 'get_window_state', args: { ...window, tree_format: 'elements', include_screenshot: false, max_elements: most, ...(query ? { query } : {}) },
-      sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' }).catch(() => undefined)
-    return Array.isArray(answer?.data?.elements) ? answer.data.elements : []
-  }
-  /** Whether an Agent may draw here; names: those who may not, as the person saw them, for when they change their mind. */
-  const mayDraw = (owner, may, name) => {
-    const names = { ...settings.canvas?.names, ...(name ? { [owner]: name } : {}) }, refused = [...new Set([...settings.canvas?.refused ?? [], owner])].filter(one => !may || one !== owner)
-    settings.canvas = { ...settings.canvas, refused, names: Object.fromEntries(refused.map(one => [one, names[one] ?? 'Agent'])) }
-    writeSettings(settings)
-  }
+  const canvasForThePerson = async () => {}
+  const mayDraw = () => {}
   /** What the person here is called by those they help, and by those who help them, until they say otherwise there. */
   const calledHere = () => settings.nickname || settings.name || defaultName()
-  // The discussions of those who help this computer, as their linxiq shows them here.
-  const mirrors = createMirrors({ pages, you: () => settings.name || defaultName() })
-  const canvas = pages.available() ? createCanvas({ pages, folder: canvasFolder, before: join(home, 'notes.json'), assets: canvasAssets, log: line => console.log(line), computer: () => settings.name,
-    locate: (op, place) => pointers.locate(op, place), shot: (op, window) => pointers.shot(op, window),
-    names: async (window, name) => alike(name, (await windowRows(window, undefined, 4_000)).map(row => row.label || row.value)),
-    colors: async (window, [x, y, w, h]) => {
-      const answer = await desktopAction({ tool: 'get_window_state', args: { ...window, include_accessibility_tree: false, display_only: true }, sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' })
-      const image = answer?.images?.[0], bounds = answer?.data?.window_bounds
-      if (!image || !bounds) return undefined
-      const shot = pixels(image), k = shot.width / bounds.width
-      return colorsAt(shot, [(x - bounds.x) * k, (y - bounds.y) * k, w * k, h * k])
-    },
-    picture: file => compactPicture(readFileSync(file)), deliver: tellAgent,
-    // What a board lies on, without linxiq's own windows: its window, or the primary display (the only one get_desktop_state has).
-    under: on => on.window || on.screen === 1 ? pages.unseen(async () => {
-      const answer = await desktopAction({ ...(on.window ? { tool: 'get_window_state', args: { ...on.window, include_accessibility_tree: false, display_only: true } } : { tool: 'get_desktop_state', args: { max_image_dimension: 1600 } }), sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' })
-      const image = answer?.images?.[0]
-      return image ? pixels(image) : undefined
-    }) : Promise.resolve(undefined),
-    compose: (png, beneath) => compactPicture(png, beneath), lay: laidOver,
-    // A board's export is the person's file: written as them (a service install runs as SYSTEM), in pieces.
-    mayWrite: () => settings.connectors?.computer?.files === true,
-    keep: async ({ name, bytes, to, replace }) => {
-      if (to === undefined) return (await asPerson('download', { name, folder: '灵栖白板', data: Buffer.from(bytes).toString('base64') }, saveDownload)).path
-      for (let at = 0; at === 0 || at < bytes.length; at += FILE_PIECE_BYTES) {
-        const answer = await filesAsThePerson('files', { action: 'write', path: to, encoding: 'base64', data: Buffer.from(bytes).subarray(at, at + FILE_PIECE_BYTES).toString('base64'), ...(at ? { append: true } : { overwrite: replace }) }, localFileOperation)
-        if (at === 0) to = answer?.path ?? to
-      }
-      return to
-    },
-    libraries: name => LIBRARIES.includes(name) ? libraryFile(name) : undefined,
-    refused: owner => settings.canvas?.refused?.includes(owner) === true, refuse: (owner, name) => mayDraw(owner, false, name),
-    helped: mirrors, you: calledHere, rename: name => { settings.nickname = name; writeSettings(settings) },
-    pinned: how => scheduleGadgetSync(how === 'tool' ? 4_000 : 3 * 60_000),
-    watch: (device, owner, frame) => watchScreen(device, owner, frame),
-  }) : undefined
+  const mirrors = undefined
+  const canvas = undefined
   /** The person's answer to the Agent itself, where linxiq runs it here (agent-runtime/): into its turn, or as a new one. */
   async function tellAgent(item, said) {
     if (!agentRuntime || !item.conversation) return false
@@ -907,81 +830,10 @@ async function start() {
     const desktop = async (tool, args) => desktopAction({ tool, args, sdk, session: 'linxiq-install' })
     return installExtension({ desktop, connected: (which, ms) => browsers.waitFor(which, ms), home, token: browsers.token(), port: loopbackPort, log: line => console.log(line), ...options })
   }
-  // The account notebook (conventions.js; the usage conventions merged into it): a copy here, synced with the account's
-  // other computers; changed by the person in linxiq's window, or by an Agent's proposal they allowed on the account.
-  let conventionsState, systemCache, conventionsTimer, conventionsSyncing, conventionsSyncedAt = 0
-  const conventions = () => {
-    const files = conventionsFiles(home, settings.server, settings.account)
-    if (conventionsState?.file !== files.file) {
-      conventionsState = new Conventions({ ...files, device: () => settings.name, log: line => console.log(line) })
-      conventionsState.onChange(() => { scheduleConventionsSync(); scheduleVaultSync() })
-    }
-    return conventionsState
-  }
-  // What the approval keys left (removed 2026-12-13): the keys pinned for the notebook, and this computer's own key
-  // (approval-*.se, a Mac's). The device's identity keys beside it stay.
-  for (const [dir, left] of [[join(home, 'conventions'), name => name.endsWith('.keys.json')], [join(home, 'device-keys'), name => /^approval-[\w-]+\.se$/.test(name)]]) {
-    try { for (const name of readdirSync(dir)) if (left(name)) rmSync(join(dir, name), { force: true }) } catch { /* none */ }
-  }
-  /** Proposals being asked on the account now (askProposal). */
-  const proposalAsks = new Map()
-  /** Which request on the Server each proposal of this computer is waiting on: asked again after a restart. */
-  const asksFile = join(home, 'notebook-asks.json')
-  const readAsks = () => { try { return JSON.parse(readFileSync(asksFile, 'utf8')) ?? {} } catch { return {} } }
-  const rememberAsk = (proposalId, id) => {
-    const asks = readAsks()
-    if (id) asks[proposalId] = id; else delete asks[proposalId]
-    try { writeFileAtomic(asksFile, JSON.stringify(asks) + '\n', 0o600) } catch (error) { console.warn(`notebook: ${error.message}`) }
-  }
-  /**
-   * An Agent's proposal: the person is asked on the account at once (confirm.js: the web's 权限 page, in their browser;
-   * a notification here) and it waits there until they get to it (a day). Allowed, it is applied here; refused, it is
-   * dropped. Asked before (a restart) it is waited for again; gone from the Server (it restarted), it is asked again.
-   */
-  function askProposal(proposal) {
-    if (proposalAsks.has(proposal.id)) return
-    const stop = new AbortController()
-    proposalAsks.set(proposal.id, stop)
-    const { kind, scope = '', text = '' } = proposal.change
-    const what = kind === 'add' ? '新增' : kind === 'edit' ? '修改' : '删除'
-    const where = SCOPE_NAMES[scope.split(':')[0]] ?? scope
-    const step = { kind: 'conventions.change', title: asks(proposal.by, `想在账号记事本里${what}一条`), signal: stop.signal, waitMs: 24 * 3600_000,
-      details: [`${where}${scope.includes(':') ? ` ${scope.slice(scope.indexOf(':') + 1)}` : ''}：${text}`, ...(proposal.reason ? [`为什么：${proposal.reason}（它自己说的）`] : []), '记事本你所有的 AI 都会看、都会照着做。'],
-      onAsked: id => rememberAsk(proposal.id, id) }
-    const earlier = readAsks()[proposal.id]
-    void confirmStep({ ...step, ...(earlier ? { asked: earlier } : {}) })
-      .catch(error => { if (error.code !== 'GONE') throw error; rememberAsk(proposal.id); return confirmStep(step) })
-      .then(() => conventions().decide(proposal.id, true), error => {
-        if (error.refused) return conventions().decide(proposal.id, false)
-        if (error.expired) rememberAsk(proposal.id)
-        return null
-      })
-      .then(decided => {
-        if (!decided) return
-        rememberAsk(proposal.id)
-        control.audit({ at: new Date().toISOString(), event: `convention-proposal-${decided.outcome}`, proposal: proposal.id, by: 'account' })
-      })
-      .catch(error => { if (error.code !== 'NOT_FOUND') console.warn(`notebook: proposal ${proposal.id}: ${error.message}`) })
-      .finally(() => proposalAsks.delete(proposal.id))
-  }
-  /** This computer's proposals still waiting (after a restart, or a day without an answer): asked on the account again. */
-  const askPendingProposals = () => {
-    if (!runtime || !settings.server) return
-    for (const proposal of Object.values(conventions().doc.proposals ?? {})) if (proposal.from === settings.name) askProposal(proposal)
-  }
-  setTimeout(askPendingProposals, 25_000).unref?.()
-  setInterval(askPendingProposals, 10 * 60_000).unref?.()
-  /** What Agents read first (link_devices): general preferences and tasks, the purposes, how many proposals wait. */
-  const conventionsBrief = () => {
-    const doc = conventions().doc
-    return { ...summaryFor(doc), purposes: purposes(doc), pending: Object.keys(doc.proposals).length, count: liveEntries(doc).length }
-  }
-  /**
-   * What this computer is, for its details on the web and in linxiq (PUT /api/v1/device/system): the system, the model,
-   * the processor and the memory, once linxiq knows them and each time it is online on a Server again.
-   */
+  // Standalone link_conventions is retired in 1.0 (§19.2: replaced by cloud drive AGENTS.md auto-inject).
+  let systemCache
+  const conventionsBrief = () => undefined
   async function reportSystem(current = runtime) {
-    // Signed in to an account only (a guest's computer has no details to show).
     if (LAB || !current || current !== runtime || !systemCache || !settings.server) return
     const { os: system, model, cpu, memoryGB, arch } = systemCache
     if (!system) return
@@ -990,31 +842,10 @@ async function start() {
         headers: { authorization: `Bearer ${await current.hostAccessToken()}`, 'content-type': 'application/json' },
         body: JSON.stringify({ os: system, ...(model ? { model } : {}), ...(cpu ? { cpu: cpu.slice(0, 120) } : {}),
           ...(Number.isInteger(memoryGB) ? { memoryGB } : {}), ...(arch ? { arch } : {}) }) })
-      // A Server from before this report answers 404: nothing to do there.
       if (!response.ok && response.status !== 404) console.warn(`device system: Remote answered ${response.status}`)
     } catch (error) { console.warn(`device system: ${error.message}`) }
   }
   void systemInfo().then(info => { systemCache = info; void reportSystem() }).catch(() => {})
-  const scheduleConventionsSync = (delayMs = 2_000) => { clearTimeout(conventionsTimer); conventionsTimer = setTimeout(() => void syncConventions(), delayMs); conventionsTimer.unref?.() }
-  /** Exchange copies of the notebook with each of the account's other online computers. */
-  const syncConventions = () => conventionsSyncing ??= (async () => {
-    if (!remoteServer() || !settings.account) return
-    let link
-    try { link = await desktopController() } catch { return }
-    const current = conventions()
-    // The other computers that keep conventions (an older linxiq describes none and has no link.conventions).
-    // Not with a computer let in with the least (授权接入: the Server marks it limited): what is the person's is not for it.
-    const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.limited !== true && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId && device.describe?.conventions)
-    for (const device of others) {
-      try {
-        const reply = await (await link.connect(device.deviceId)).client.rpc('link.conventions', { action: 'sync', doc: current.doc }, undefined, { timeoutMs: 20_000 })
-        if (reply?.doc) current.merge(reply.doc)
-      } catch (error) { console.warn(`conventions: sync with ${device.name}: ${error.message}`) }
-    }
-    conventionsSyncedAt = Date.now()
-  })().catch(error => console.warn(`conventions: ${error.message}`)).finally(() => { conventionsSyncing = null })
-  setTimeout(() => void syncConventions(), 20_000).unref?.()
-  setInterval(() => void syncConventions(), 15 * 60_000).unref?.()
   // The account's 做法库 (flows.js): the flows the person allowed in and the site memory; a copy here, synced with the
   // account's other computers like the notebook. A flow comes in when the person allows an Agent's proposal on the web.
   let flowsState, flowsTimer, flowsSyncing
@@ -1194,7 +1025,7 @@ async function start() {
     return guardState.vault
   }
   /** The vault's items and the copies here they mirror: the account notebook and the 做法库, each merged both ways. */
-  const VAULT_DOCS = [['notebook', () => conventions()], ['flows', () => flows()]]
+  const VAULT_DOCS = [['flows', () => flows()]]
   const scheduleVaultSync = (delayMs = 3_000) => { clearTimeout(vaultTimer); vaultTimer = setTimeout(() => void syncVault(), delayMs); vaultTimer.unref?.() }
   let rotationShown
   const handoffsShown = new Set()
@@ -1293,7 +1124,7 @@ async function start() {
   /** The vault as a KeePass file in the person's Downloads (vault-export.js), read back once to check it opens. */
   async function exportVault(password, accountPassword) {
     const source = vault(), scope = vaultScope(), account = settings.account
-    const notebook = liveEntries(conventions().doc), flowList = liveFlows(flows().doc).map(entry => entry.flow)
+    const notebook = [], flowList = liveFlows(flows().doc).map(entry => entry.flow)
     let bytes, secrets
     if (guarded()) {
       // Made by the guard (it checks the account password); the file comes back sealed by its own password.
@@ -1467,34 +1298,8 @@ async function start() {
     return readPeerKind(remoteServer(), await runtime.hostAccessToken(), { clientId: peerId, signal })
   }
   control.coordinator = coordinator
-  // 账号记事本 for linxiq's window (conventionsSave, conventionsDecide: the person's own), `linxiq conventions` and the
-  // Agents here (conventions.js). Over the control pipe (control.js) a change is only a proposal and nothing is decided:
-  // an Agent can call that pipe too.
-  control.conventions = {
-    conventions: () => {
-      const current = conventions(), doc = current.doc
-      return { entries: liveEntries(doc).map(({ id, scope, text, updatedAt, by, approval }) => ({ id, scope, text, updatedAt, by: by ?? approval?.device })),
-        proposals: Object.values(doc.proposals).sort((a, b) => b.at - a.at), canApprove: true, platform: process.platform, computer: settings.name }
-    },
-    conventionsSave: async ({ id, scope, text, remove } = {}) => {
-      const entry = await conventions().apply({ id, scope, text, remove: remove === true })
-      control.audit({ at: new Date().toISOString(), event: remove ? 'convention-removed' : 'convention-saved', id: entry.id })
-      return entry
-    },
-    conventionsDecide: async ({ id, approve } = {}) => {
-      proposalAsks.get(String(id ?? ''))?.abort()
-      const decided = await conventions().decide(String(id ?? ''), approve === true)
-      control.audit({ at: new Date().toISOString(), event: `convention-proposal-${decided.outcome}`, proposal: id })
-      return decided
-    },
-    /** An Agent on this computer (or `linxiq conventions add`) proposes: recorded, and the person is asked on the account now. */
-    conventionsPropose: async ({ change, reason, by } = {}) => {
-      const proposal = conventions().propose({ change, reason, by: `${settings.name} 上的 ${by || 'Agent'}`, from: settings.name })
-      control.audit({ at: new Date().toISOString(), event: 'convention-proposed', proposal: proposal.id, by: proposal.by })
-      askProposal(proposal)
-      return { outcome: 'pending', proposal, note: '已推给本人确认：本人在浏览器打开的网页「权限」里同意后生效' }
-    },
-  }
+  // Standalone conventions retired in 1.0 (§19.2).
+  control.conventions = undefined
   const ownerAllows = peer => {
     try { control.check(peer) } catch (error) {
       if (error.code === 'PAUSED') throw new RpcError('PAUSED', '本机已暂停设备接入。')
@@ -1672,8 +1477,6 @@ async function start() {
   const deafPages = pages.deaf
   pages.deaf = async run => { terminalWindow.deaf(true); try { return await deafPages(run) } finally { setTimeout(() => terminalWindow.deaf(false), 150) } }
   let accountPage, browsersPage, agentsPage
-  const conventionsPage = createConventionsPage({ view: () => control.conventions.conventions(), save: request => control.conventions.conventionsSave(request),
-    approvals: () => openAccessCenter(), log: line => console.log(line) })
   // 做法库 (flows-window.js): what is in it, for the person; removing a flow or a site note is theirs, at once.
   const flowsPage = createFlowsPage({
     view: () => {
@@ -1731,41 +1534,6 @@ async function start() {
     }, uses: secretUses, devices: vaultDevices, exportVault, guard: guardPage, confirm: step => confirmStep(step),
     ownCode: async () => deviceCode((await hostIdentities().loadOrCreate(settings.name || defaultName())).publicKey), openUrl: url => openInBrowser(url), synced: () => scheduleVaultSync(500), log: line => console.log(line) })
   const proxiesPage = createProxiesPage({ pool: proxyPool, gateway: proxyGateway, log: line => console.log(line) })
-  // SSH public keys (ssh-deploy.js): this computer's own key, deployed to a server with the password the person types
-  // in linxiq's 部署公钥 page, here or on another of their computers (it comes over the end-to-end link, link.ssh).
-  // As the person (the session host on a Windows service install): the key and ~/.ssh are theirs. linxiq is not in the
-  // way afterwards: the computer's own ssh reaches the server.
-  const sshHere = request => SERVICE && !desktopSession()
-    ? Promise.reject(Object.assign(new Error('这台电脑上现在没有人登录 Windows，部署要在本人的会话里做'), { code: 'NO_PERSON' }))
-    : asPerson('ssh', request, sshOperation)
-  const sshLocally = async ({ action, host, port, user, password, name } = {}) => {
-    if (action === 'publicKey') return sshHere({ op: 'publicKey', device: settings.name })
-    const done = await sshHere({ op: 'deploy', host, port, user, password, ...(name ? { name } : {}), device: settings.name })
-    control.audit({ at: new Date().toISOString(), event: 'ssh-key-deployed', target: `${user}@${host}:${port ?? 22}`, added: done.added === true })
-    return done
-  }
-  /** One of the account's computers (this one, or over its link): link.ssh there. */
-  const deviceSsh = async (deviceId, params) => {
-    if (deviceId === hostId) return sshLocally(params)
-    const link = await desktopController()
-    return (await link.connect(deviceId)).client.rpc('link.ssh', params, undefined, { timeoutMs: 90_000 })
-  }
-  /** What Agents asked to have deployed (sshDeployRequest): shown in the 部署公钥 page; settled once it is done. */
-  const sshRequests = new Map()
-  const sshSettle = (deviceId, target, done) => {
-    for (const [id, item] of sshRequests) {
-      if (item.prefill.device !== deviceId || item.prefill.host !== String(target.host ?? '').trim() || Number(item.prefill.port) !== Number(target.port ?? 22)
-        || item.prefill.user !== String(target.user ?? '').trim()) continue
-      clearTimeout(item.timer); sshRequests.delete(id); item.resolve({ deployed: true, ...done })
-    }
-  }
-  /** The account's computers with linxiq, for the page (this one first). */
-  const sshComputers = async () => {
-    const listed = await (await desktopController()).devices({ describe: true })
-    return listed.filter(device => device.describe?.product === 'linxiq' && device.online !== false)
-      .map(device => ({ deviceId: device.deviceId, name: device.name, platform: device.describe?.platform ?? device.platform, self: device.deviceId === hostId }))
-      .sort((a, b) => Number(b.self) - Number(a.self) || String(a.name).localeCompare(String(b.name)))
-  }
   /** 添加电脑 (add-window.js): a code for a computer to join the account by. */
   const addPage = createAddPage({ site: () => settings.server, log: line => console.log(line), computers: () => viewer.peers({ background: true }),
     make: async what => {
@@ -1791,33 +1559,6 @@ async function start() {
       }
       return answer
     } })
-  const sshPage = createSshPage({ computers: sshComputers, publicKey: device => deviceSsh(device, { action: 'publicKey' }),
-    deploy: async (device, request) => {
-      const { request: _asked, ...target } = request
-      const done = await deviceSsh(device, { action: 'deploy', ...target })
-      sshSettle(device, target, done)
-      return done
-    },
-    prefill: () => [...sshRequests.values()].at(-1)?.prefill ?? null, log: line => console.log(line) })
-  /**
-   * An Agent here asks for a computer's key to be deployed (link_ssh deploy, over the control pipe): the 部署公钥 page
-   * opens here filled in, with a notification; the person types the password (or closes it). Waits up to 3 minutes.
-   */
-  control.sshDeployRequest = async ({ device, host, port = 22, user, name, by, reason } = {}) => {
-    const computers = await sshComputers()
-    const computer = computers.find(item => item.deviceId === device || item.name === device) ?? (device ? null : computers.find(item => item.self))
-    if (!computer) throw Object.assign(new Error(`账号里没有在线的电脑 ${device ?? ''}`.trim()), { code: 'NOT_FOUND' })
-    const id = randomUUID()
-    const prefill = { request: id, device: computer.deviceId, deviceName: computer.name, host: String(host ?? '').trim(), port: Number(port) || 22, user: String(user ?? '').trim(),
-      ...(name ? { name: String(name).trim() } : {}), by: String(by ?? 'Agent').slice(0, 80), ...(reason ? { reason: String(reason).slice(0, 300) } : {}) }
-    const answer = new Promise(resolve => {
-      const timer = setTimeout(() => { sshRequests.delete(id); resolve({ deployed: false }) }, 180_000)
-      sshRequests.set(id, { prefill, resolve, timer })
-    })
-    showNotification('灵栖：请输入服务器密码', `${prefill.by} 想把 ${computer.name} 的公钥部署到 ${prefill.user}@${prefill.host}，在打开的「部署公钥」里输入密码`)
-    if (!LAB) void desktopWindow.show('ssh').catch(error => console.warn(`ssh: could not open 部署公钥: ${error.message}`))
-    return answer
-  }
   const serviceSharing = createServiceSharing({ server: () => settings.server,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')) })
   let toolPermissionRevision = -1, toolPermissionLease
@@ -2270,7 +2011,7 @@ async function start() {
   const showAssist = () => { const state = assistHost.status(); assistBanner.show({ ...state, ...(state.sessions ? { sessions: state.sessions.map(one => ({ ...one, helpers: guests.helpers(one) })) } : {}), asking: guests.asking() }) }
   // Who of an assistance may do what here, and what they ask for while it goes on (assist-guests.js).
   const guests = createAssistGuests({ file: join(home, 'assist', 'guests.json'), sessions: () => assistHost.status().sessions, widen: (grantId, add) => assistHost.actions.widen({ grantId, add }),
-    changed: () => showAssist(), ended: grantId => { canvas?.leave(grantId); mirrors.drop(grantId); talkPeers.delete(grantId) }, log: line => console.warn(line) })
+    changed: () => showAssist(), ended: grantId => { canvas?.leave(grantId); mirrors?.drop?.(grantId); talkPeers.delete(grantId) }, log: line => console.warn(line) })
   assistGuestsAre(guests)
   /** The connection a discussion is shown over: gone, its window here says so. */
   const talkPeers = new Map()
@@ -2281,7 +2022,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, storage: storage.show, viewer, control, service: SERVICE, lab: LAB, openAccessCenter,
-    pages: { account: () => accountPage, browsers: () => browsersPage, proxies: () => proxiesPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, add: () => addPage, services: () => servicesPage, workbench: () => servicesPage, storage: () => storagePage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, proxies: () => proxiesPage, agents: () => agentsPage, plugins: () => pluginsPage, flows: () => flowsPage, vault: () => vaultPage, add: () => addPage, services: () => servicesPage, workbench: () => servicesPage, storage: () => storagePage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // Folders are the person's: on a service install seen through their own session, never as SYSTEM.
@@ -2309,23 +2050,40 @@ async function start() {
     },
   })
   control.updates = autoUpdate
-  control.canvas = canvas
-  // For the tray: what went lately, the pinned tools; for the settings: who may not draw here.
-  control.canvasLook = () => ({ recent: canvas?.recent().slice(0, 8) ?? [], gadgets: canvas?.gadgets.names() ?? [],
-    refused: (settings.canvas?.refused ?? []).map(owner => ({ owner, name: settings.canvas.names?.[owner] ?? 'Agent' })) })
-  control.canvasAction = async params => {
-    if (params.ink === 'mine') return { shown: await canvas?.mine() === true }
-    if (typeof params.gadget === 'string' || typeof params.restore?.owner === 'string') return { shown: canvas?.restore(params.restore ?? { gadget: params.gadget }) === true }
-    if (typeof params.owner === 'string' && params.refuse === false) mayDraw(params.owner, true)
-    return {}
-  }
-  // The goal loop's calibration records (jev-stats.js): numbers and hosts only, on this computer; `linxiq jev stats`.
-  const jevStats = createJevStatsStore({ dir: join(home, 'jev-stats'), enabled: () => settings.jevStats !== false })
-  setJevRecorder(entry => jevStats.record(entry))
-  control.jevStats = ({ days, enabled } = {}) => {
-    if (typeof enabled === 'boolean') { settings.jevStats = enabled; writeSettings(settings) }
-    const span = Math.min(Math.max(Math.trunc(Number(days)) || 30, 1), 30)
-    return { enabled: settings.jevStats !== false, ...summarizeJevStats(jevStats.read(span), { days: span }) }
+  control.canvas = undefined
+  control.canvasLook = () => ({ recent: [], gadgets: [], refused: [] })
+  control.canvasAction = async () => ({})
+  control.jevStats = () => ({ enabled: false })
+  control.paths = { get: () => resolvePaths(), migrate: params => migrateDirectory(params) }
+  control.autostart = { get: () => getAutostart({ dataDir: home, mode: resolvedPaths.mode }), set: enabled => setAutostart(enabled, { dataDir: home, installDir: resolvedPaths.installDir, mode: resolvedPaths.mode }), cleanQuit: () => requestCleanQuit({ dataDir: home, mode: resolvedPaths.mode }) }
+  let mcpGateway = null
+  let pluginMcpBridge = null
+  const webviewDispatch = createWebViewIpcDispatcher({
+    settings,
+    writeSettings,
+    getStatus: () => control.status(),
+    getMcpPort: () => mcpGateway?.port ?? null,
+    getPluginHost: () => plugins,
+    getDriveEngine: () => storage,
+    openExternalUrl: async url => { openInBrowser(url) },
+    onCleanQuit: async () => { await stop(0) },
+  })
+  const webviewHost = createWebViewHost({
+    installDir: resolvedPaths.installDir,
+    dataDir: home,
+    dispatch: webviewDispatch,
+    fallbackOpen: async safePath => {
+      const base = defaultServer(settings)
+      if (base) openInBrowser(new URL(safePath, base).href)
+    },
+    log: line => console.warn(line),
+  })
+  control.openWebView = params => webviewHost.open(params)
+  control.webviewIpc = ({ command, payload } = {}) => webviewDispatch(command, payload)
+  const prevPluginsChanged = control.pluginsChanged
+  control.pluginsChanged = async () => {
+    await prevPluginsChanged?.()
+    await pluginMcpBridge?.sync?.().catch(() => {})
   }
   // Notes of before a restart come back; in a service install once the person's session host is there.
   void canvasForThePerson()
@@ -2425,13 +2183,13 @@ async function start() {
       describe: async peer => {
         await newAssist(peer)
         const grant = peerGrant(peer)
-        const result = describe(settings, connectors, grant, browsers, agentBrowsers, grant ? {} : { agents: !!agentRuntime, system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), canvas: !!canvas, vault: vaultState?.isOpen() ? { open: true } : undefined, services: services?.brief(), problems: localProblems.list() })
+        const result = describe(settings, connectors, grant, browsers, agentBrowsers, grant ? {} : { agents: !!agentRuntime, system: systemCache, flows: libraryBrief(flows().doc), canvas: !!canvas, vault: vaultState?.isOpen() ? { open: true } : undefined, services: services?.brief(), problems: localProblems.list() })
         if (!grant) result.connectors.push(...await plugins.describe(peer))
         return result
       },
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', WECHAT_WAKE_CAPABILITY, 'link.terminal.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
-      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); terminalSenders.delete(peer.connectionId); terminals.peerClosed(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) { void assistHost.refresh(true); if (talkPeers.get(peer.assist.grantId) === peer.connectionId) mirrors.away(peer.assist.grantId) } groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId) },
+      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); terminalSenders.delete(peer.connectionId); terminals.peerClosed(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) { void assistHost.refresh(true); if (talkPeers.get(peer.assist.grantId) === peer.connectionId) mirrors?.away?.(peer.assist.grantId) } groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId) },
       methods: {
         ...storage.methods,
         'link.browserVerification': async (params, peer) => {
@@ -2857,31 +2615,9 @@ async function start() {
           openBrowser(entry.brand, entry.profile, 'about:blank')
           return { opened: true, connected: await browsers.waitFor(entry.id, 30_000) }
         },
-        /**
-         * The account notebook (conventions.js): `{ action: 'get' }` (the document), `{ action: 'sync', doc }` (another
-         * computer's copy merged; this one back), `{ action: 'propose', change, reason, by? }` (an Agent's proposal: the
-         * person is asked on the account at once, askProposal).
-         */
-        'link.conventions': async (params, peer) => {
-          ownerAllows(peer)
-          const current = conventions(), action = params?.action ?? 'get'
-          if (action === 'get') return { doc: current.doc, device: settings.name, canApprove: true }
-          if (action === 'sync') {
-            const merged = current.merge(params?.doc)
-            // Changes approved by a key not pinned here yet: look at the other computers soon (their descriptions name it).
-            if (merged.rejected && Date.now() - conventionsSyncedAt > 60_000) scheduleConventionsSync(5_000)
-            return { doc: current.doc, ...merged }
-          }
-          if (action === 'propose') {
-            let proposal
-            const by = await proposer(peer.deviceId, typeof params?.by === 'string' ? params.by : undefined)
-            try { proposal = current.propose({ change: params?.change, reason: params?.reason, by, from: control.peerName(peer.deviceId) }) }
-            catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
-            control.audit({ at: new Date().toISOString(), event: 'convention-proposed', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), proposal: proposal.id })
-            askProposal(proposal)
-            return { outcome: 'pending', proposal }
-          }
-          throw new RpcError('INVALID_ARGUMENT', 'link.conventions takes action get, sync or propose')
+        /** Retired in Linxiq 1.0 (§19.2): replaced by cloud drive AGENTS.md auto-inject. */
+        'link.conventions': async () => {
+          throw new RpcError('METHOD_NOT_FOUND', 'link_conventions 已在 1.0 移除，请改用云盘 AGENTS.md 自动注入与 link_context / link_storage')
         },
         /**
          * The account's 做法库 (flows.js): `{ action: 'get' }` (the document), `{ action: 'sync', doc }` (another
@@ -3017,24 +2753,9 @@ async function start() {
           } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
           throw new RpcError('INVALID_ARGUMENT', 'link.secrets takes action list, propose, request or run')
         },
-        /**
-         * SSH public keys (ssh-deploy.js): `{ action: 'publicKey' }` (this computer's, made if there is none), or
-         * `{ action: 'deploy', host, port?, user, password, name? }` — the password the person typed in linxiq's
-         * 部署公钥 page on another of their computers; from an Agent this is refused (the person types it, not an Agent).
-         */
-        'link.ssh': async (params, peer) => {
-          ownerAllows(peer)
-          const action = params?.action
-          if (action === 'publicKey') return sshLocally({ action })
-          if (action !== 'deploy') throw new RpcError('INVALID_ARGUMENT', 'link.ssh takes action publicKey or deploy')
-          const kind = await peerKind(peer.deviceId, peer.signal).catch(() => ({ agent: true }))
-          if (kind.agent || peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '部署公钥要本人在灵栖的「部署公钥」里输入密码，Agent 不能代为部署')
-          const target = { host: params.host, port: params.port ?? 22, user: params.user }
-          try {
-            const done = await sshLocally({ action, ...target, password: params.password, ...(params.name ? { name: params.name } : {}) })
-            sshSettle(hostId, target, done)
-            return done
-          } catch (error) { throw new RpcError(error.code ?? 'SSH_DEPLOY_FAILED', error.message) }
+        /** Retired in Linxiq 1.0 (§2.2.B): SSH key deployment removed. */
+        'link.ssh': async () => {
+          throw new RpcError('METHOD_NOT_FOUND', 'link_ssh 已在 1.0 移除')
         },
         /** Account-wide proxy pool & local Mihomo multi-port gateway (proxy-pool.js + mihomo-gateway.js). */
         'link.proxies': async (params, peer) => {
@@ -3364,8 +3085,10 @@ async function start() {
     closeDesktopWorkers()
     agentScopes.close()
     autoUpdate.stop()
-    talks?.stop(); mirrors.close()
+    talks?.stop(); mirrors?.close?.()
     canvas?.close()
+    await mcpGateway?.close?.().catch(() => {})
+    webviewHost.close()
     pages.stop()
     desktopWindow.close()
     assistBanner?.close()
@@ -3381,6 +3104,24 @@ async function start() {
   try { await control.start() } catch (e) {
     if (e.code === 'EADDRINUSE') { console.error('This linxiq home is already running.'); process.exit(73) }
     throw e
+  }
+  try {
+    mcpGateway = await createLocalMcpGateway({
+      dataDir: home,
+      driveDir: settings.driveDir || resolvedPaths.driveDir,
+      getInjectPaths: () => Array.isArray(settings.contextInjectPaths) && settings.contextInjectPaths.length ? settings.contextInjectPaths : ['AGENTS.md'],
+      version: VERSION,
+      log: line => console.log(line),
+    })
+    pluginMcpBridge = bindPluginHostToMcpGateway({
+      pluginHost: plugins,
+      gateway: mcpGateway,
+      userId: () => settings.account,
+      deviceId: () => hostId,
+    })
+    void pluginMcpBridge.sync().catch(() => {})
+  } catch (error) {
+    console.warn(`local mcp gateway: ${error.message}`)
   }
   if (!LAB) {
     // The browser extension here learns which computer it is on (the account tags the browser with it). When none of the
@@ -4070,106 +3811,37 @@ function saveDownload({ name, data, folder } = {}) {
   return { path: file }
 }
 
-/** Jev for the person's Agents (agent-jev.js); run as the person like agentsOperation. */
-async function jevOperation({ op = 'status', key, mode, url } = {}) {
-  const jev = createJevControl({ home: personHome(), dshFile: dshJevFile() })
-  const withHelp = state => ({ ...state, help: jevKeyHelp({ keyFile: state.files?.key }) })
-  if (op === 'status') return withHelp(jev.status())
-  if (op === 'on') return withHelp(jev.setEnabled(true))
-  if (op === 'off') return withHelp(jev.setEnabled(false))
-  if (op === 'auto') { jev.resetChoice(); return withHelp(await jev.check()) }
-  if (op === 'check') return withHelp(await jev.check())
-  if (op === 'test') return withHelp(await jev.check({ force: true }))
-  if (op === 'key') { jev.saveKey(key); return withHelp(await jev.check({ force: true })) }
-  if (op === 'clearKey') return withHelp(jev.clearKey())
-  if (op === 'proxy') { jev.setProxy(mode, url); return withHelp(await jev.check()) }
-  throw new Error(`Unknown Jev operation ${op}`)
+/** Retired in 1.0: Jev enhancement removed (§2.2.B). */
+async function jevOperation() {
+  return { enabled: false, reason: 'retired' }
 }
 
 /**
- * `linxiq mcp` without --as: the Agent says who it is in its first message (MCP initialize, clientInfo), which names
- * its own sign-in (agent-names.js). The MCP server then runs as `linxiq mcp --as <name>` in a child process: the
- * Agent's home, settings and caches are chosen when this module loads. The first message goes to it as it came.
+ * `linxiq mcp` (1.0 §4.1): pure stdio <-> local Streamable HTTP MCP gateway bridge (zero --as flags).
  */
-function launchAgentMcp() {
-  return new Promise((resolve, reject) => {
-    const chunks = []
-    let launched = false
-    const launch = () => {
-      launched = true
-      process.stdin.off('data', onData)
-      const buffered = Buffer.concat(chunks)
-      const end = buffered.indexOf(10)
-      let clientInfo
-      try { clientInfo = JSON.parse(buffered.subarray(0, end < 0 ? buffered.length : end).toString('utf8'))?.params?.clientInfo } catch {}
-      const agent = agentFromClient(clientInfo)
-      const child = spawn(process.execPath, [process.argv[1], 'mcp', '--as', agent.name], { stdio: ['pipe', 'inherit', 'inherit'], windowsHide: true })
-      child.stdin.on('error', () => {})
-      child.once('error', reject)
-      child.once('exit', (code, signal) => resolve(code ?? (signal ? 1 : 0)))
-      child.stdin.write(buffered)
-      process.stdin.pipe(child.stdin)
-    }
-    const onData = chunk => {
-      chunks.push(chunk)
-      if (chunk.includes(10) || chunks.reduce((size, part) => size + part.length, 0) > 1 << 20) launch()
-    }
-    process.stdin.on('data', onData)
-    process.stdin.once('end', () => { if (!launched) chunks.length ? launch() : resolve(0) })
-  })
+async function launchAgentMcp() {
+  await runStdioBridge({ dataDir: baseHome })
+  return 0
 }
 
-const USAGE = `linxiq — 灵栖
+const USAGE = `linxiq — 灵栖 1.0
 
-  login [--code <加入码>] | logout | join   登录、退出、加入账号（本机设备）；加入码在灵栖设备窗口的「添加电脑」里
-  status | start | daemon | drivers     运行状态、启动、后台运行、桌面驱动
-  plugin ui | status                     在灵栖主窗口中管理本机插件和它们的设置
-  plugin install <文件或目录> | installCatalog <id> | enable <id> | disable <id> | rollback <id> | remove <id>
-  plugin logs <id> | revoke <id> --agent <设备ID>         看插件的运行日志；收回某个 Agent 的写操作授权
-  plugin trust <密钥ID> --key <公钥.pem>                  信任一个插件发布者，之后能安装它签名的插件
-  plugin wait --device <电脑> --plugin <插件> --as <名称> [--event <事件名>] [--once] [--timeout-ms <毫秒>]
-                                                  复用已有 Agent 连接，收到一条获准事件后输出 JSON 并退出
-  plugin listen <deviceId> --config <file> --as <name>    将指定设备的新事件交给本机主控
-  plugin identity --as <name>          查询主控 ID
-  systemd-unit [--system]               打印让 systemd 常驻运行灵栖的 unit（不含代理凭据，代理由 Agent 在内存里交给它）
-  assist [<设备码> [<临时密码>]]          连接别人的电脑做远程协助
-  connect --as <名称> --name <名称> [--enroll-token <入职码>] [--server <地址>]  也可用 LINXIQ_ENROLL_TOKEN，权限由签发模板决定
-  connect [--as <名称>] [--auth url]
-                                         主控登录（--as：某个 Agent 自己的身份）。url：打印链接和确认码，在任意设备的
-                                         浏览器里登录并允许；password：在这里输入账号和密码。不写时先借本机灵栖的登录，再用 url
-  devices | tools | call | screen | view | update | reload    以主控身份操作设备
-  files send <本机文件> <电脑> <那台电脑上的路径> [--overwrite]
-  files get <电脑> <那台电脑上的文件> <本机路径> [--overwrite]
-                                         复制一个文件，核对 SHA-256；已有同名文件时不覆盖（除非 --overwrite），失败不留半个文件
-  mcp [--as <名称>]                      给 Agent 用的 MCP 服务（不带 --as 时按 Agent 自报的名字区分身份）
-
-  agent list [--json]                    这台电脑上的 Agent，以及灵栖在其中的接入状态
-  agent setup [--agent <id>]... [--mcp-only | --skills-only] [--share-with mine|devices|off --access read|folder|full]
-  agent policy [--share-with mine|devices|off] [--access read|folder|full]   无头设备查看或调整默认使用范围
-                                         为 Agent 写入灵栖的 MCP 服务和 linxiq skill（默认：检测到的全部）
-  agent remove <id> | --shared           移除灵栖的 MCP 服务和 skill（--shared：~/.agents/skills 里的通用 skill）
-  agent config                           其他 Agent 手动添加用的 MCP 配置和 skill 位置
-${AGENT_RUNTIME_USAGE}
-
-  jev [status]                           Jev 增强的状态：开或关、key 从哪来、上次检查
-  jev on | off | auto                    打开、关闭、恢复默认（有可用的 key 就开）
-  jev test                               立即用 key 检查决策服务
-  jev key [--clear]                      保存 key 到本机密钥文件（在提示处粘贴，或从标准输入传入）
-  jev proxy [system | none | <地址>]      请求决策服务走的代理：跟随系统（默认）、不使用、指定地址（http://主机:端口）
-
+  login | logout | status                登录、退出、查看本机在线与账号状态
+  autostart [status | on | off]          查看或开关开机自启（关掉时同时切 Windows 服务为 Manual，干净退出不拉起）
+  mcp                                    纯 stdio 桥接本机唯一 MCP 网关（http://127.0.0.1:<port>/mcp）
+  storage [status | ls | get | put | rm | restore | pin | unpin | sync | conflicts]
+                                         共享云盘本地同步目录、按需常驻与 409 冲突处理
+  update                                 检查并更新本机灵栖客户端
+  start | daemon | drivers               启动、守护进程、安装/更新桌面驱动
+  systemd-unit [--system]                打印让 systemd 常驻运行灵栖的 unit
+  assist [<设备码> [<临时密码>]]           连接对方的电脑做远程协助
+  plugin ui | status | install <文件或目录> | installCatalog <id> | enable <id> | disable <id> | rollback <id> | remove <id>
+  plugin logs <id> | revoke <id> --agent <设备ID> | trust <密钥ID> --key <公钥.pem>
+  agent list [--json] | setup [--agent <id>]... [--mcp-only | --skills-only] | remove <id> | config
   browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]
-  browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]
-  conventions [list | add <scope> <文字> | remove <id>]   账号记事本：add、remove 是提议，要你在「权限」或「账号记事本」里同意
-  feedback [list | send --kind problem|suggestion|other --title <一句话> [--details <说明>] [--area <工具>]] [--as <名称>]
-                                         给灵栖团队的反馈：发一条、看本账号的反馈和回复（Agent 用 link_feedback）
-  feedback all [--status new|seen|planned|done|declined] | answer <id> [--status <状态>] [--reply <回复>]
-                                         管理员：看所有账号的反馈、标状态、写回复（账号看得到回复）；--json、--limit N
-  service [list | publish|update <名称> --url http://127.0.0.1:<端口> [--slug <前缀>] [--authorization -] | publish|update <名称> --command "<命令>" [--cwd <目录>] [--slug <前缀>]
-          | pause|resume|remove <名称> | connect <服务> [--port N] | disconnect <服务> | connections | mcp <服务>]   --command：只支持 stdio 的 MCP 服务，每个会话在这台电脑上运行一份命令
-                                         账号记事本：scope 是 general、task、server、computer:<电脑>、browser:<电脑>/<浏览器>；不记密码和钥匙
-                                         Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
-  control <method> [<json>]              灵栖窗口和托盘用的控制管道；没有窗口的电脑（Linux）用它开关远程命令和文件：
-                                         control switches '{"exec":true,"files":true}'（false 是关）`
+  browsers agent [list | create <名称> | open <名称> | remove <名称>]   指纹浏览器（Agent 独立实例）
+  service [list | publish|update <名称> --url http://127.0.0.1:<端口> [--slug <前缀>] | pause|resume|remove <名称> | connect | disconnect | connections]
+  control <method> [<json>]              灵栖本地控制管道`
 
 /** An Agent as a whole: it needs the MCP server and the skill. */
 const SETUP_STATES = { ready: '已接入', partial: '没接全', none: '未接入', stale: '需要更新', foreign: '有同名的其他条目，没动', invalid: '配置文件读不出' }
@@ -4271,46 +3943,7 @@ function proxyText(proxy) {
 const readStdin = async () => { let text = ''; for await (const chunk of process.stdin) text += chunk; return text }
 
 async function jevCommand() {
-  const [sub = 'status', extra] = positional
-  const json = process.argv.includes('--json')
-  const show = state => {
-    if (json) return console.log(JSON.stringify(state, null, 2))
-    const problem = state.check && !state.check.ok ? checkProblem(state.check) : undefined
-    const why = { 'no-key': '还没有 API key', off: '你关闭了它', 'check-failed': problem?.label, 'not-checked': '还没检查 key' }[state.reason]
-    const from = { env: `环境变量 ${state.key?.detail}`, 'env-file': `JEV_API_KEY_FILE 指向的 ${state.key?.detail}`, file: `密钥文件 ${state.key?.detail}`, dsh: `DSH 的设置 ${state.key?.detail}` }[state.key?.source]
-    console.log(`Jev 增强：${state.enabled ? '已开启' : `未开启${why ? `（${why}）` : ''}`}${state.choice === null ? '，默认' : state.choice ? '，你打开的' : ''}`)
-    console.log(`key：${from ?? '没有'}`)
-    if (state.check) console.log(`上次检查：${state.check.ok ? '可用' : `不可用（${state.check.error}）`}，${state.check.at}`)
-    if (problem) console.log(`怎么办：${problem.hint}`)
-    console.log(`决策服务：${state.endpoint}（${state.model}）`)
-    console.log(`代理：${proxyText(state.proxy)}`)
-    if (!state.key) console.log(`添加 key（二选一）：\n  ${state.help.env}\n  ${state.help.file}\n  或 ${state.help.fileVariable}`)
-  }
-  try {
-    if (sub === 'key') {
-      if (process.argv.includes('--clear')) return show(await jevOperation({ op: 'clearKey' }))
-      if (extra) fail('不要把 key 写在命令行里（会留在命令历史中）：运行 linxiq jev key 后在提示处粘贴，或从标准输入传入')
-      const key = process.stdin.isTTY ? await ask('Jev API key（粘贴后回车，不会显示）：', { hidden: true }) : (await readStdin()).trim()
-      return show(await jevOperation({ op: 'key', key }))
-    }
-    if (sub === 'proxy') {
-      if (!extra) return show(await jevOperation({ op: 'status' }))
-      const mode = ['system', 'none'].includes(extra) ? extra : 'custom'
-      return show(await jevOperation({ op: 'proxy', mode, url: mode === 'custom' ? extra : undefined }))
-    }
-    if (sub === 'stats') {
-      // The calibration records' summary, from the running linxiq (it keeps them; the service's are not the person's to read).
-      const at = process.argv.indexOf('--days'), days = at > 0 ? Number(process.argv[at + 1]) : undefined
-      const enabled = process.argv.includes('--off') ? false : process.argv.includes('--on') ? true : undefined
-      const reply = await requestControl('jevStats', { ...(days ? { days } : {}), ...(enabled !== undefined ? { enabled } : {}) }, home, 30_000)
-      if (reply === null) fail('linxiq is not running on this computer')
-      if (json) return console.log(JSON.stringify(reply, null, 2))
-      if (enabled !== undefined) console.log(enabled ? '已开启 Jev 记录（只在这台电脑上，只记数字和网站主机名）' : '已关闭 Jev 记录')
-      return console.log(`${jevStatsText(reply)}${reply.enabled ? '' : '\n（记录已关闭：linxiq jev stats --on 打开）'}`)
-    }
-    if (!['status', 'on', 'off', 'auto', 'test'].includes(sub)) fail('Usage: linxiq jev [status | on | off | auto | test | stats [--days N] [--on | --off] | key [--clear] | proxy [system | none | <地址>]]')
-    show(await jevOperation({ op: sub }))
-  } catch (error) { fail(error.message) }
+  fail('Jev 增强已在灵栖 1.0 中移除。')
 }
 
 const command = process.argv[2]
@@ -4428,6 +4061,23 @@ else if (command === 'plugin') {
 }
 else if (command === 'session-host') await sessionHost()
 else if (command === 'status') await status()
+else if (command === 'autostart') {
+  const [sub = 'status'] = positional
+  try {
+    if (sub === 'on' || sub === 'enable') {
+      const res = setAutostart(true, { dataDir: baseHome, installDir: resolvedPaths.installDir, mode: resolvedPaths.mode })
+      console.log(JSON.stringify(res, null, 2))
+    } else if (sub === 'off' || sub === 'disable') {
+      const res = setAutostart(false, { dataDir: baseHome, installDir: resolvedPaths.installDir, mode: resolvedPaths.mode })
+      console.log(JSON.stringify(res, null, 2))
+    } else if (sub === 'status') {
+      const res = getAutostart({ dataDir: baseHome, mode: resolvedPaths.mode })
+      console.log(JSON.stringify(res, null, 2))
+    } else {
+      fail('用法：linxiq autostart [on | off | status]')
+    }
+  } catch (error) { fail(error.message) }
+}
 else if (command === 'daemon') await supervise({ home, args: process.argv.slice(3) })
 else if (command === 'systemd-unit') {
   // For a computer whose background processes are reaped (a sandbox VM) but whose systemd keeps services: linxiq as one.
@@ -4457,38 +4107,11 @@ else if (command === 'control') {
   socket.write(JSON.stringify({ id: 1, method: request[0], params: request[1] }) + '\n')
   eachLine(socket, line => { const reply = JSON.parse(line); console.log(JSON.stringify(reply.result ?? { error: reply.error }, null, 2)); process.exit(reply.error ? 1 : 0) })
 }
-else if (command === 'connect') await connect()
-// Remote assistance through the running linxiq: `assist` shows this computer's device code; `assist <code> [password]`
-// helps someone (their device code and password, or the one-time code they sent) and opens their screen.
-else if (command === 'assist') {
-  const [code, secret] = positional
-  try {
-    if (!code || code === 'status') {
-      const state = await requestControl('assist', { refresh: true })
-      if (!state) throw new Error('linxiq is not running on this computer')
-      console.log(state.available ? `设备码 ${state.codeText}${state.enabled === false ? '（已关闭设备码连接）' : ''}，正在协助的人 ${state.sessions?.length ?? 0} 个。临时密码在灵栖「远程协助」里查看。`
-        : state.unsupported ? '当前的 Remote 服务还不支持远程协助。' : '远程协助还在准备，请稍后再试。')
-    } else {
-      const opened = await requestControl('assistConnect', { code, password: secret, control: !process.argv.includes('--view-only') }, home, 120_000)
-      if (!opened) throw new Error('linxiq is not running on this computer')
-      console.log(`已连接 ${opened.device?.name ?? opened.name}，${new Date(opened.endsAt).toLocaleTimeString('zh-CN', { hour12: false })} 前有效。`)
-    }
-  } catch (error) { console.error(`远程协助：${error.message}`); process.exitCode = 1 }
+else if (command === 'connect' || command === 'call' || command === 'mcp-hub') {
+  fail(`灵栖 1.0 已移除 \`linxiq ${command}\` 旁路命令；所有 Agent 请通过本机唯一 MCP 网关（linxiq mcp 或 http://127.0.0.1:<port>/mcp）接入。`)
 }
 else if (command === 'conventions') {
-  // The account notebook here (the running runtime answers). From here a change is a proposal: the person allows it on
-  // the account, or in linxiq's 账号记事本; it is not approved from a command line (an Agent can run one).
-  const [what = 'list', first, ...rest] = positional
-  if (what === 'approve' || what === 'reject') fail('批准或拒绝提议请在灵栖的「账号记事本」或「权限」里做，网页的「权限」也可以；命令行不能批准')
-  const request = what === 'list' ? ['conventions', {}, 10_000]
-    : what === 'add' ? ['conventionsPropose', { change: { kind: 'add', scope: first, text: rest.join(' ') }, by: '命令行' }, 20_000]
-    : what === 'remove' ? ['conventionsPropose', { change: { kind: 'remove', id: first }, by: '命令行' }, 20_000] : null
-  if (!request) fail('Usage: linxiq conventions [list | add <scope> <文字> | remove <id>]   （add、remove 是提议，要你在「权限」或「账号记事本」里同意）')
-  try {
-    const reply = await requestControl(request[0], request[1], home, request[2])
-    if (reply === null) fail('linxiq is not running on this computer')
-    console.log(JSON.stringify(reply, null, 2))
-  } catch (error) { fail(error.message) }
+  fail('灵栖 1.0 已移除独立账号记事本（conventions）；请在云盘维护 AGENTS.md（或自定义路径），本地 MCP 网关将自动注入。')
 }
 else if (command === 'token') {
   // A token to one of the account's services for a script (service-access.js): stdout has the token alone.
@@ -4502,24 +4125,7 @@ else if (command === 'token') {
   } catch (error) { fail(error.message) }
 }
 else if ((command === 'service' || command === 'services') && positional[0] === 'mcp') {
-  // An MCP server over stdio for clients that only start commands (service-mcp-bridge.js): stdout is the protocol's.
-  const target = positional[1]
-  if (!target) fail('用法：linxiq service mcp <服务名或 https 地址> [--path /mcp]')
-  let address
-  try { address = new URL(target) } catch { address = undefined }
-  const path = option('--path') ?? (address && address.pathname !== '/' ? address.pathname + address.search : '/mcp')
-  let kept
-  const token = async () => {
-    if (kept && kept.expiresAt - 60_000 > Date.now()) return kept.token
-    const reply = await requestControl('serviceToken', { target }, home, 60_000)
-    if (reply === null) throw new Error('linxiq is not running on this computer')
-    kept = reply
-    return reply.token
-  }
-  try {
-    await token()
-    await runMcpBridge({ endpoint: `https://${kept.host}${path}`, token, log: line => console.error(line) })
-  } catch (error) { fail(error.message) }
+  fail('灵栖 1.0 已移除共享服务的 MCP 发布与 `linxiq service mcp` 桥（§11.2）；请使用本机唯一 MCP 网关。')
 }
 else if (command === 'service' || command === 'services') {
   // The service workbench (services.js): publish a web service of this computer, list them, remove one; and local
@@ -4612,10 +4218,24 @@ else if (command === 'browsers') {
     }
   } catch (error) { fail(error.message) }
 }
-else if (command === 'mcp' && !agentName) process.exit(await launchAgentMcp())
-else if (command === 'mcp' || command === 'mcp-hub') {
-  // One Agent session, over stdio (`mcp`) or one of those mcp-hub.js serves in one process for every window of an Agent.
-  // `caller` is the process the Agent started for it, whichever process this is.
+else if (command === 'mcp') process.exit(await launchAgentMcp())
+else if (command === 'assist') {
+  const [code, secret] = positional
+  try {
+    if (!code || code === 'status') {
+      const state = await requestControl('assist', { refresh: true })
+      if (!state) throw new Error('linxiq is not running on this computer')
+      console.log(state.available ? `设备码 ${state.codeText}${state.enabled === false ? '（已关闭设备码连接）' : ''}，正在协助的人 ${state.sessions?.length ?? 0} 个。`
+        : state.unsupported ? '当前的 Remote 服务还不支持远程协助。' : '远程协助还在准备，请稍后再试。')
+    } else {
+      const opened = await requestControl('assistConnect', { code, password: secret, control: !process.argv.includes('--view-only') }, home, 120_000)
+      if (!opened) throw new Error('linxiq is not running on this computer')
+      console.log(`已连接 ${opened.device?.name ?? opened.name}，${new Date(opened.endsAt).toLocaleTimeString('zh-CN', { hour12: false })} 前有效。`)
+    }
+  } catch (error) { console.error(`远程协助：${error.message}`); process.exitCode = 1 }
+}
+else if (false) {
+  // Retired legacy --as MCP hub block removed in 1.0 (replaced by mcp-gateway.js)
   const mcpSession = async ({ input, output, caller = process.pid } = {}) => {
   // This Agent's own controller identity (--as), one connection per device for this process. Devices keep
   // several connections of one identity, so the Agent's other sessions (other processes) do not knock it off.
@@ -4776,8 +4396,8 @@ else if (command === 'mcp' || command === 'mcp-hub') {
     closeDesktop: device => requestControl('viewEnd', { deviceId: device.deviceId }, baseHome, 5_000),
     log: line => { if (process.env.LINXIQ_VERBOSE === '1') console.error(line) },
   })
-  // Jev for this Agent's intent and goal calls: the person's choice on this computer, or on with a key that works.
-  const jev = createJevControl({ home: baseHome, dshFile: dshJevFile() })
+  // Jev retired in 1.0 (§2.2.B)
+  const jev = null
   try {
     const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
     const localSettings = readSettings(join(baseHome, 'settings.json'))
@@ -4805,23 +4425,12 @@ else if (command === 'mcp' || command === 'mcp-hub') {
         { reads: ['status', 'sources', 'nodes'].includes(params?.action), look: 'inspect the proxy pool' })),
       browserEvents: healed(async (link, deviceId, params, signal) =>
         (await link.connect(deviceId)).client.rpc('link.events', params, signal, { timeoutMs: 30_000 })),
-      // The usage conventions on a computer of the account (link.conventions), and a proposal to the person's linxiq
-      // here (asked at once where this computer can approve; null when no linxiq runs here).
-      conventions: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 }),
-        { reads: params?.action === 'get', look: 'read the notebook' })),
       // The 做法库 on a computer of the account (link.flows): read it, propose a flow, remember a site.
       flows: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.flows', params, undefined, { timeoutMs: 30_000 }),
         { reads: params?.action === 'get', look: 'list the flows' })),
-      // Whether the person is at a computer of the account (link.canvas): where what is drawn for them goes.
-      canvas: healed((link, deviceId, params, signal) => askOver(link, deviceId, remote => remote.client.rpc('link.canvas', params, signal, { timeoutMs: 5_000 }), { reads: params?.op !== 'news' })),
       // Secrets of the vault on a computer of the account (link.secrets): the first use waits for the person (up to 10 minutes).
       secrets: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 660_000 }),
         { reads: params?.action === 'list', look: 'check what the request or command was to change' })),
-      proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
-      // SSH public keys on a computer of the account (link.ssh), and asking the person here to deploy one (null when no
-      // linxiq runs here: the person deploys it in linxiq's 部署公钥 elsewhere).
-      ssh: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.ssh', params, undefined, { timeoutMs: 60_000 }), { reads: true })),
-      sshDeployHere: params => requestControl('sshDeployRequest', params, baseHome, 200_000),
       // Feedback to the linxiq team (feedback-tool.js), sent and read as this Agent.
       // Other Agents on this computer, run by linxiq here (agent-tool.js).
       ...(local?.agentRuntime ? { agents: (params, signal) => pipeCall('agentRuntime', params, signal) } : {}),

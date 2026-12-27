@@ -31,8 +31,7 @@
 //! 更多, 断开), out while the pointer is at the top edge there, folded into a small handle otherwise. Its choices are
 //! remembered (prefs.rs).
 //!
-//!   linxiq-view signin     the account window: sign in, sign up, reset a password, sign out (signin.rs)
-//!   linxiq-view browsers   the browsers window: the extension in each browser here (browsers.rs)
+//!   linxiq-view desktop    the native device list & remote-desktop launcher (desktop.rs)
 //!   linxiq-view banner     remote assistance above the other windows: a request to allow, who assists (banner.rs)
 mod bar;
 mod capture;
@@ -44,20 +43,6 @@ mod keymap;
 mod keys;
 mod local;
 mod prefs;
-mod signin;
-mod browsers;
-mod proxies;
-mod conventions;
-mod flows;
-mod vault;
-mod ssh;
-mod services;
-mod storage;
-mod plugins;
-mod add;
-mod agents;
-mod manage;
-mod assist;
 mod banner;
 mod desktop;
 mod panel_style;

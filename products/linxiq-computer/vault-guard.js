@@ -46,7 +46,7 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
   const pinned = () => { try { return JSON.parse(readFileSync(pins, 'utf8')) } catch { return {} } }
   const engines = new Map()
   const context = new AsyncLocalStorage()
-  const ownerActions = new Set(['enable', 'relock', 'newRescueCode', 'rotate', 'close', 'export', 'approveHandoff', 'changePassword'])
+  const ownerActions = new Set(['initVault', 'requestHandoff', 'fulfillPendingHandoffs', 'receiveHandoff', 'export', 'forget'])
 
   /** The vault of one Server and device: kept in the guard's own folder (root only). */
   function engine(origin, deviceId, ownerId, account, name) {
@@ -78,40 +78,18 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
 
   /** The methods a session may call, on its own vault. */
   const methods = {
-    status: ({ vault }) => vault.status(),
-    directory: ({ vault }) => vault.api('GET', '/api/v1/device/vault/directory'),
+    status: ({ vault }) => vault.syncStatus(),
+    directory: ({ vault }) => vault.api('GET', '/api/v1/devices'),
     read: ({ vault }, { id }) => { if (withheld(id)) throw fail('The secrets stay in the guard', 'SECRET_WITHHELD'); return vault.read(id) },
-    write: async ({ vault }, { id, baseVersion, value }) => {
+    write: async ({ vault }, { id, baseVersion, baseRev, value }) => {
       if (withheld(id)) throw fail('The secrets stay in the guard', 'SECRET_WITHHELD')
-      return vault.put(id, baseVersion, value)
+      return vault.put(id, baseRev ?? baseVersion ?? 0, value)
     },
-    enable: ({ vault }, { password }) => vault.enable(password),
-    unlock: ({ vault }, { password }) => vault.unlock(password),
-    unlockWithRescue: ({ vault }, { code }) => vault.unlockWithRescue(code),
-    relock: ({ vault }, { password }) => vault.relock(password),
-    newRescueCode: ({ vault }, { password }) => vault.newRescueCode(password),
-    changePassword: ({ vault }, { current, next }) => vault.changePassword(current, next),
-    rotate: ({ vault }, { password }) => vault.rotate(password),
-    rotationPlan: ({ vault }) => vault.rotationPlan(),
-    askHandoff: ({ vault }) => vault.askHandoff(),
-    approveHandoff: ({ vault }, { id, password }) => vault.approveHandoff(id, { password }),
-    refuseHandoff: ({ vault }, { id }) => vault.refuseHandoff(id),
-    close: ({ vault }, { password }) => vault.close(password),
-    forgetClosed: ({ vault }) => vault.forgetClosed(),
+    initVault: ({ vault }) => vault.initVault(),
+    requestHandoff: ({ vault }) => vault.requestHandoff(),
+    receiveHandoff: ({ vault }, { handoffId }) => vault.receiveHandoff(handoffId),
+    fulfillPendingHandoffs: ({ vault }) => vault.fulfillPendingHandoffs(),
     forget: ({ vault }) => vault.forget(),
-    /** A key linxiq kept before the guard came (moved here once): only one that opens the vault's items. */
-    adopt: async ({ vault }, { key, keyVersion }) => {
-      await vault.ready()
-      if (vault.isOpen()) return { adopted: false }
-      const bytes = fromB64u(String(key ?? ''))
-      const server = await vault.api('GET', '/api/v1/device/vault')
-      if (bytes.length !== 32 || !server.enabled || server.keyVersion !== keyVersion) throw fail('Not this vault\'s key', 'VAULT_TAMPERED')
-      const live = (await vault.api('GET', '/api/v1/device/vault/items?since=0')).items.filter(item => !item.deleted && item.box)
-      if (!live.length) throw fail('Nothing to check the key against: open it here with the password', 'VAULT_TAMPERED')
-      for (const item of live) openItem(bytes, { id: item.id }, item.box)
-      await vault.keepHere(bytes, keyVersion)
-      return { adopted: true }
-    },
     'secrets.list': ({ secrets }) => secrets.list(),
     'secrets.find': async ({ secrets }, { name }) => { const { value: _value, ...shown } = await secrets.find(name); return shown },
     'secrets.save': ({ secrets }, input) => secrets.save(input),

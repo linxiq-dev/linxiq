@@ -30,11 +30,9 @@ const NAMES = { control: '操作桌面', command: '执行命令', files: '读写
 export function abilityOf(method, params) {
   if (method.startsWith('storage.')) return 'files'
   if (method === 'service.direct') return 'services'
-  if (method === 'link.end' || method === 'link.conventions' || method === 'link.flows') return null
+  if (method === 'link.end' || method === 'link.flows') return null
   // Personal WeChat wake RPC is owner-desktop-only (verified inside wechat-wake.js) and requires plugins ability.
   if (method === 'link.wechat.wake') return 'plugins'
-  // A picture of this screen; where the person is, and their pinned tools, are no use of this computer.
-  if (method === 'link.canvas') return params?.op === 'frame' ? 'control' : null
   // A secret in a command needs the command ability; a request with one is the person's to allow on first use.
   if (method === 'link.secrets') return params?.action === 'run' ? 'command' : null
   if (method === 'link.update' || method === 'link.agents' || method === 'link.terminal') return 'command'
