@@ -88,7 +88,7 @@ import { createAssistGuests } from './assist-guests.js'
 import { createAssistTalks } from './assist-talks.js'
 import { compactPicture, laidOver } from './images.js'
 import { createPages } from './pages.js'
-import { resolvePaths, migrateDirectory, gatewayFile } from './paths.js'
+import { defaultDataDir, resolvePaths, migrateDirectory, gatewayFile } from './paths.js'
 import { getAutostart, setAutostart, requestCleanQuit } from './autostart.js'
 import { createLocalMcpGateway, runStdioBridge } from './mcp-gateway.js'
 import { createWebViewHost, createWebViewIpcDispatcher } from './webview-bridge.js'
@@ -988,7 +988,7 @@ async function start() {
    * secrets, as root; linxiq answers its requests' authorization (this process's token and DPoP proof). It is the installed
    * linxiq's: one running beside it from a home of its own (a test, a development run) leaves it alone.
    */
-  const guarded = () => process.platform === 'darwin' && resolve(home) === resolve(usualHome) && existsSync(GUARD_SOCKET)
+  const guarded = () => process.platform === 'darwin' && resolve(home) === resolve(defaultDataDir()) && existsSync(GUARD_SOCKET)
   let guardState
   const localVault = () => {
     const file = vaultFile(home, settings.server, settings.account)
@@ -1021,7 +1021,7 @@ async function start() {
       if (bound.current && settings.account) void (async () => {
         try {
           const source = localVault()
-          await source.ready()
+          await source.syncStatus()
           if (!source.isOpen() || guardState?.vault !== target) return
           const kept = source.readLocal(), key = await source.vaultKey()
           bound.check()
@@ -1041,39 +1041,25 @@ async function start() {
   let rotationShown
   const handoffsShown = new Set()
   const syncVault = () => vaultSyncing ??= (async () => {
-    if (!runtime || !settings.server || !settings.account) return
-    // Not open here: only when this computer asked another for the key (askHandoff), whether it was handed over (with
-    // the guard, it says).
-    if (settings.vaultPolicy === 'none' || !settings.vaultPolicy && settings.role === 'worker') return
-    const source = vault(), { check } = vaultScope()
-    const current = () => { check(); if (source !== vault()) throw new Error('保险箱实例已切换') }
-    // A computer that had the vault was removed: the person is told once, here, where it is open (the page makes the new key).
     try {
-      await source.ready()
+      if (!runtime || !settings.server || !settings.account) return
+      if (settings.vaultPolicy === 'none' || !settings.vaultPolicy && settings.role === 'worker') return
+      const source = vault(), { check } = vaultScope()
+      // P0-4: Honor AccountVault.shouldPoll() — stop background polling immediately when disabled / awaiting_handoff / account_switched.
+      if (typeof source.shouldPoll === 'function' && !source.shouldPoll()) return
+      const current = () => { check(); if (source !== vault()) throw new Error('保险箱实例已切换') }
+      const status = typeof source.syncStatus === 'function' ? await source.syncStatus() : await source.status()
       current()
-      if (!guarded() && !source.isOpen() && !source.readLocal()?.asked) return
-      const status = await source.status()
-      current()
-      if (!status.open) return
-      if (status.rotation && rotationShown !== status.rotation.requestedAt) {
-        rotationShown = status.rotation.requestedAt
-        showNotification('灵栖：保险箱要换一把新钥匙', '有打开过保险箱的电脑从账号里移除了。在灵栖设备窗口的「保险箱」页输一次账号密码，换一把新钥匙。')
+      if (!status?.open) return
+      if (typeof source.fulfillPendingHandoffs === 'function') {
+        await source.fulfillPendingHandoffs().catch(err => {
+          if (err?.code !== 'METHOD_NOT_FOUND') console.warn(`vault: handoff fulfill: ${err?.code ?? err?.message}`)
+        })
       }
-      for (const ask of status.handoffs ?? []) {
-        if (handoffsShown.has(`${ask.id}:${ask.at}`)) continue
-        handoffsShown.add(`${ask.id}:${ask.at}`)
-        showNotification(`灵栖：${ask.name} 想打开保险箱`, `在灵栖设备窗口的「保险箱」页核对数字 ${ask.code}，和那台电脑上显示的一样再允许。`)
+    } catch (error) {
+      if (error?.code && !['METHOD_NOT_FOUND', 'VAULT_AWAITING_HANDOFF', 'VAULT_DISABLED_ON_DEVICE', 'VAULT_ACCOUNT_SWITCHED'].includes(error.code)) {
+        console.warn(`vault: ${error.code ?? error.message}`)
       }
-      await vaultDevices.review()
-      current()
-    } catch (error) { if (error.code !== 'METHOD_NOT_FOUND') console.warn(`vault: ${error.code ?? error.message}`); return }
-    for (const [id, local] of VAULT_DOCS) {
-      try {
-        current()
-        const copy = local()
-        // What the vault has merged into the copy here, and the copy here (merged) written back when it differs.
-        await source.update(id, found => { current(); if (found) copy.merge(found); return copy.doc })
-      } catch (error) { if (error.code !== 'VAULT_LOCKED') console.warn(`vault: ${id}: ${error.code ?? error.message}`) }
     }
   })().finally(() => { vaultSyncing = null })
   const firstVaultSync = setTimeout(() => void syncVault(), 30_000).unref()
