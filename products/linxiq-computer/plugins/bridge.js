@@ -263,6 +263,14 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       if (message?.method !== 'resources/unsubscribe' || !subscribed.delete(subscriptionKey(peer, connector, message.params?.uri)) || !scope()) return
       letGo(peer, connector, message.params.uri)
     },
+    async localRpc(connector, message, { connectionId = 'local-mcp' } = {}) {
+      const key = scope()
+      if (!key || !connector?.startsWith('plugin:')) throw forbidden()
+      const pluginKey = connector.slice('plugin:'.length)
+      if (!active(pluginKey)) throw forbidden()
+      const reply = await send({ kind: 'rpc', peer: deviceId() || 'local-mcp', connectionId, connector, message })
+      return reply?.pluginPolicyStamp ? reply.message : reply
+    },
     async rpc(peer, connector, message) {
       try { return await this.answer(peer, connector, message) }
       catch (error) {

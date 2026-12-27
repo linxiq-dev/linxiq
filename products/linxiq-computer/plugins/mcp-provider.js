@@ -101,11 +101,13 @@ export function bindPluginHostToMcpGateway({
           }
           const response = typeof pluginHost.call === 'function'
             ? await pluginHost.call(plugin.id, rpcMsg, { signal: ctx?.signal })
-            : await pluginHost.rpc(
-              { deviceId: deviceId() || 'local-mcp', connectionId: ctx?.sessionId || 'local-mcp', signal: ctx?.signal },
-              `plugin:${plugin.id}`,
-              rpcMsg,
-            )
+            : typeof pluginHost.localRpc === 'function'
+              ? await pluginHost.localRpc(`plugin:${plugin.id}`, rpcMsg, { connectionId: ctx?.sessionId || 'local-mcp' })
+              : await pluginHost.rpc(
+                { deviceId: deviceId() || 'local-mcp', connectionId: ctx?.sessionId || 'local-mcp', signal: ctx?.signal },
+                `plugin:${plugin.id}`,
+                rpcMsg,
+              )
           if (response?.error) {
             throw Object.assign(
               new Error(response.error.message || 'Plugin tool call failed'),
