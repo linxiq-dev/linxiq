@@ -98,9 +98,10 @@ export function verifyPluginLease(ticket, {
   }
 
   const currentMs = now()
-  const expired = currentMs > payload.exp
+  const expMs = payload.exp < 1e12 ? payload.exp * 1000 : payload.exp
+  const expired = currentMs > expMs
   if (expired) {
-    const withinOfflineGrace = offline && currentMs <= payload.exp + PLUGIN_LEASE_OFFLINE_GRACE_MS
+    const withinOfflineGrace = offline && currentMs <= expMs + PLUGIN_LEASE_OFFLINE_GRACE_MS
     if (!withinOfflineGrace) {
       throw fail('PLUGIN_LEASE_EXPIRED', 'Plugin entitlement lease has expired')
     }

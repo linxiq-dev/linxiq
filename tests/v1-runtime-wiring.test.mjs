@@ -148,8 +148,9 @@ test('Plugin Market client + bindPluginHostToMcpGateway: Ed25519 signature, 24h 
 
     assert.equal(verifyMarketSignature({ pluginId: 'wechat', version: '1.8.0', packageSha256: lxpSha, signatureB64: marketSig, publicKeys: [pubPem] }), true)
 
-    // Mint a valid 24h Ed25519 lease
-    const leasePayload = { v: 1, leaseId: 'lease-1', userId: 'u-1', deviceId: 'dev-1', pluginId: 'wechat', tier: 'pro', iat: Date.now() - 1000, exp: Date.now() + 86_400_000 }
+    // Mint a valid 24h Ed25519 lease using Control Plane's exact Unix-seconds iat/exp format
+    const nowSec = Math.floor(Date.now() / 1000)
+    const leasePayload = { v: 1, leaseId: 'lease-1', userId: 'u-1', deviceId: 'dev-1', pluginId: 'wechat', tier: 'pro', iat: nowSec - 10, exp: nowSec + 86_400 }
     const payloadB64u = Buffer.from(JSON.stringify(leasePayload), 'utf8').toString('base64url')
     const sigB64u = sign(null, Buffer.from(payloadB64u, 'ascii'), leaseKeyPair.privateKey).toString('base64url')
     const ticket = `${payloadB64u}.${sigB64u}`
