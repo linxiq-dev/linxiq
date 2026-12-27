@@ -38,6 +38,7 @@ BrandingText "linxiq ${VERSION}"
 Var DATA_DIR
 Var DRIVE_DIR
 Var AUTOSTART_OPT
+!define HOME "$DATA_DIR"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -94,8 +95,7 @@ Section "linxiq"
   Delete "$INSTDIR\linxiq-card.exe"
   !insertmacro NewAgentProgram
   File "${STAGE}\linxiq-pages.exe"
-  File /nonfatal "${STAGE}\linxiq-webview-shell.exe"
-  File /nonfatal "${STAGE}\linxiq-webview.exe"
+  File "${STAGE}\linxiq-webview-shell.exe"
   File "${STAGE}\linxiq-storage.exe"
   File "${STAGE}\linxiq-storage-user.mjs"
   File "${STAGE}\linxiq.mjs"
