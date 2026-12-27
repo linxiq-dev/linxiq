@@ -145,9 +145,8 @@ Section "linxiq"
   WriteRegStr HKLM "${POINTER_KEY}" "DriveDir" "$DRIVE_DIR"
   WriteRegStr HKLM "${POINTER_KEY}" "Mode" "service"
   SetRegView 32
-  FileOpen $0 "$INSTDIR\install.json" w
-  FileWrite $0 `{"version":1,"installDir":"$INSTDIR","dataDir":"$DATA_DIR","driveDir":"$DRIVE_DIR","mode":"service","versionTag":"${VERSION}"}`
-  FileClose $0
+  nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$j=[ordered]@{version=1;installDir='$INSTDIR';dataDir='$DATA_DIR';driveDir='$DRIVE_DIR';mode='service';versionTag='${VERSION}'}|ConvertTo-Json -Compress;[System.IO.File]::WriteAllText('$INSTDIR\install.json',$$j,[System.Text.UTF8Encoding]::new($$false))"`
+  Pop $0
 
   ; Whose computer this is: the person running the first install (an update, run by the service as SYSTEM, keeps it).
   IfFileExists "$DATA_DIR\service\owner.json" owned 0
