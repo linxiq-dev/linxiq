@@ -600,8 +600,9 @@ export class AccountVault {
       ? JSON.parse(Buffer.from(res.ciphertextB64, 'base64').toString('utf8'))
       : res.box
     return {
+      id: res.id ?? id,
       version: res.rev ?? res.version ?? 1,
-      value: openItem(key, { id, epoch: this.identity.vaultEpoch }, box),
+      value: openItem(key, { id: box?.aadId ?? res.id ?? id, epoch: this.identity.vaultEpoch }, box),
       meta: res.meta ?? {},
       kind: res.kind ?? 'other',
       name: res.name ?? id,
@@ -637,25 +638,30 @@ export class AccountVault {
         name: item.name,
         rev: item.rev,
         meta: item.meta ?? {},
-        value: openItem(key, { id: item.id, epoch: this.identity.vaultEpoch }, box),
+        value: openItem(key, { id: box?.aadId ?? item.id, epoch: this.identity.vaultEpoch }, box),
       })
     }
     return out
   }
 
-  /** Encrypt and write one vault item with optimistic revision check. */
+  /** Encrypt and write one vault item with optimistic revision check (`baseRev === 0` creates via POST; `>= 1` updates via PUT). */
   async put(id, baseRev, value, { kind = 'other', name = id, meta = {} } = {}) {
     const key = await this.vaultKey()
-    const box = sealItem(key, { id, epoch: this.identity.vaultEpoch }, value)
+    const aadId = id || name
+    const box = { ...sealItem(key, { id: aadId, epoch: this.identity.vaultEpoch }, value), aadId }
     const ciphertextB64 = Buffer.from(JSON.stringify(box), 'utf8').toString('base64')
-    return this.api('PUT', `/api/v1/vault/items/${encodeURIComponent(id)}`, {
+    const payload = {
       epoch: this.identity.vaultEpoch,
       baseRev,
       kind,
       name,
       ciphertextB64,
       meta,
-    })
+    }
+    const res = baseRev === 0
+      ? await this.api('POST', '/api/v1/vault/items', payload)
+      : await this.api('PUT', `/api/v1/vault/items/${encodeURIComponent(id)}`, payload)
+    return res?.item ?? res
   }
 
   async update(id, merge, metaOptions) {

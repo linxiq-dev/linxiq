@@ -75,7 +75,7 @@ export function validateCloudFlow(flow) {
   }
   // Ensure no raw secret plaintext leaked anywhere in flow JSON (only {{secret:NAME}} references allowed)
   const serialized = JSON.stringify({ name, description: flow.description ?? '', steps: flow.steps, params: flow.params ?? [] })
-  if (looksSecret(serialized)) {
+  if (looksSecret(serialized.replace(SECRET_REF_PATTERN, ''))) {
     throw Object.assign(new Error('流程不得包含密钥明文，请使用 {{secret:NAME}} 引用'), { code: 'SECRET_LIKE' })
   }
   for (const step of flow.steps) {
