@@ -187,6 +187,7 @@ import { createAgentPreview } from './agent-preview.js'
 import { createAccountPage, pairHostInBrowser } from './account-window.js'
 import { createAccountManage } from './account-manage.js'
 import { createAssistHost } from './assist.js'
+import { createAssistWebBridgeManager } from './assist-web-bridge.js'
 import { createAssistBanner } from './assist-banner.js'
 import { assistCredentials, assistMessage, endAssist, incomingInvites, redeemAssist } from './assist-client.js'
 import { bindDeviceContinuity, createRefreshProver } from './device-continuity.js'
@@ -2097,8 +2098,23 @@ async function start() {
   const assistChanged = () => { guests.follow(); showAssist() }
   const assistHost = createAssistHost({ home, server: () => runtime ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
+    deviceId: () => hostId,
     log: line => console.log(line), onChange: () => assistChanged() })
   control.assist = assistHost
+  // Web E2EE assist (1.0 §10.2): keeps one host bridge on /ws/v1/assist per active target grant.
+  const assistWebBridges = createAssistWebBridgeManager({
+    assistHost,
+    server: () => runtime ? remoteServer() : undefined,
+    deviceId: () => hostId,
+    deviceToken: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
+    signTranscript: async bytes => {
+      const identity = await ensureHostIdentityLoaded()
+      if (!identity?.privateKey) throw new Error('本机身份密钥尚未就绪')
+      return remoteCrypto.signWithIdentity(identity.privateKey, Buffer.isBuffer(bytes) ? bytes.toString('utf8') : String(bytes))
+    },
+    widen: (grantId, add) => assistHost.actions.widen({ grantId, add }),
+    log: line => console.log(line),
+  })
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, storage: storage.show, viewer, control, service: SERVICE, lab: LAB, openAccessCenter,
     pages: { account: () => accountPage, browsers: () => browsersPage, proxies: () => proxiesPage, agents: () => agentsPage, plugins: () => pluginsPage, flows: () => flowsPage, vault: () => vaultPage, add: () => addPage, services: () => servicesPage, workbench: () => servicesPage, storage: () => storagePage, clients: () => accountManage.clients,
@@ -3153,6 +3169,7 @@ async function start() {
       void reportSystem(current)
     }
     void assistHost.start()
+    assistWebBridges.start()
     // Assistances this computer gives already: their discussions go on.
     void talks?.resume().catch(error => console.warn(`assist: ${error.message}`))
   }
@@ -3554,10 +3571,11 @@ async function start() {
       pluginEvents: withAccountLink((link, deviceId, method, params, options) => askPlugin(link, deviceId, 'plugin:events', method, params, options)),
       here: async () => ({ machineId: settings.machineId, started: false }),
       feedback: withAccountLink((link, method, path, body) => serverRequest(link, method, path, body)),
-      assist: async ({ code, password, end } = {}) => {
+      assist: async ({ code, password, end, action, grantId, controllerKind, controllerName } = {}) => {
         const link = await desktopController()
-        if (end) return endAssist(link, end)
-        try { return await redeemAssist(link, assistCredentials(code, password)) }
+        const endGrantId = end || (grantId && action !== 'connect' ? grantId : undefined)
+        if (endGrantId) { await endAssist(link, endGrantId); return { ended: true, grantId: endGrantId } }
+        try { return await redeemAssist(link, assistCredentials(code, password), { controllerKind: controllerKind ?? 'agent', controllerName: controllerName || 'Agent' }) }
         catch (error) { throw new Error(assistMessage(error)) }
       },
       assistAsk: withAccountLink((link, deviceId, params, signal) => askOver(link, deviceId,
@@ -3909,7 +3927,7 @@ async function start() {
     assistConnect: async ({ code, password, inviteId, control: wantControl, onWaiting } = {}) => {
       const link = await desktopController()
       let redeemed
-      try { redeemed = await redeemAssist(link, inviteId ? { inviteId } : assistCredentials(code, password), { onWaiting }) }
+      try { redeemed = await redeemAssist(link, inviteId ? { token: inviteId } : assistCredentials(code, password), { onWaiting, controllerKind: 'person', controllerName: settings.name || defaultName() }) }
       catch (error) { throw Object.assign(new Error(assistMessage(error)), { code: error?.code }) }
       void talks?.begin({ grantId: redeemed.grantId, deviceId: redeemed.device.deviceId, name: redeemed.device.name })
       const { session: _session, ...opened } = await viewer.open(redeemed.device.deviceId, { control: wantControl !== false && redeemed.permissions?.mode === 'control' })
@@ -4987,10 +5005,11 @@ else if (false) {
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
       here: async () => { const found = await hereComputer(await ownLink()); keepHere(); return found },
       // Not healed: a code that does not work is the user's to fix, not a lost sign-in of this Agent.
-      assist: async ({ code, password, end }) => {
+      assist: async ({ code, password, end, action, grantId, controllerName } = {}) => {
         const current = await ownLink()
-        if (end) return endAssist(current, end)
-        try { return await redeemAssist(current, assistCredentials(code, password)) }
+        const endGrantId = end || (grantId && action !== 'connect' ? grantId : undefined)
+        if (endGrantId) { await endAssist(current, endGrantId); return { ended: true, grantId: endGrantId } }
+        try { return await redeemAssist(current, assistCredentials(code, password), { controllerKind: 'agent', controllerName: controllerName || agentName || 'Agent' }) }
         catch (error) { throw new Error(assistMessage(error)) }
       },
       // More than the code allowed: asked of the person there (link.assist), who is told whose Agent this is.

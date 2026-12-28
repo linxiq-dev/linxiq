@@ -184,6 +184,13 @@ export async function createAssistE2eeSession({
       }
     },
 
+    /** Reset cipher state when a peer leaves/joins so old-key frames can never be sent into a new peer's room. */
+    reset() {
+      keys = null
+      sendSeq = 0
+      recvSeq = 0
+    },
+
     /** Host step 2: process helper init, derive keys, return assist.e2ee ack envelope. */
     async acceptInit(envelope) {
       if (role !== 'host') throw new Error('Only host accepts init')
@@ -194,10 +201,14 @@ export async function createAssistE2eeSession({
       const peerPub = await subtle.importKey('jwk', p.clientEphemeralPubJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, [])
       const sharedBits = await subtle.deriveBits({ name: 'ECDH', public: peerPub }, keyPair.privateKey, 256)
       const salt = randomBytes(32)
-      keys = deriveAssistKeys({ sharedSecretBytes: new Uint8Array(sharedBits), saltBytes: salt, grantId })
+      const nextKeys = deriveAssistKeys({ sharedSecretBytes: new Uint8Array(sharedBits), saltBytes: salt, grantId })
       const saltB64 = salt.toString('base64')
       const transcript = JSON.stringify({ grantId, nonceB64: p.nonceB64, saltB64, hostPub: publicJwk, clientPub: p.clientEphemeralPubJwk })
       const hostIdentitySigB64 = signTranscript ? await signTranscript(Buffer.from(transcript, 'utf8')) : ''
+      // Publish new keys atomically only once ack is ready to be written (never expose half-established keys via isReady()).
+      keys = nextKeys
+      sendSeq = 0
+      recvSeq = 0
       return {
         type: 'assist.e2ee',
         payload: {
@@ -296,6 +307,10 @@ export async function connectAssistHostRelay({
   const session = await createAssistE2eeSession({ role: 'host', grantId, displays, signTranscript })
   const ws = new WebSocketImpl(wsUrl)
   ws.binaryType = 'arraybuffer'
+  let closedByUs = false, endedNotified = false, handshakeReady = false, initEpoch = 0
+  let initChain = Promise.resolve()
+  const fireEnded = reason => { if (!endedNotified) { endedNotified = true; onEnded(reason) } }
+  const clearCipher = () => { handshakeReady = false; session.reset() }
 
   const sendJson = obj => { if (ws.readyState === 1) ws.send(JSON.stringify(obj)) }
   const sendBinary = buf => { if (ws.readyState === 1) ws.send(buf) }
@@ -303,7 +318,8 @@ export async function connectAssistHostRelay({
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('Assist relay hello timed out')), 10_000)
     ws.onopen = () => {
-      sendJson({ type: 'assist.hello', role: 'host', grantId, deviceId, deviceToken })
+      // deviceToken must be a string (JSON.stringify drops functions).
+      sendJson({ type: 'assist.hello', role: 'host', grantId, deviceId, deviceToken: String(deviceToken) })
     }
     ws.onerror = err => {
       clearTimeout(timer)
@@ -319,41 +335,77 @@ export async function connectAssistHostRelay({
           resolve()
           return
         }
-        if (msg.type === 'assist.peer_joined') { onPeerState({ peerOnline: true }); return }
-        if (msg.type === 'assist.peer_left') { onPeerState({ peerOnline: false }); return }
+        if (msg.type === 'assist.peer_joined') {
+          // A (new) helper socket joined the room: old cipher keys belong to a previous page/tab and must never be sent to it.
+          clearCipher()
+          onPeerState({ peerOnline: true })
+          return
+        }
+        if (msg.type === 'assist.peer_left') {
+          clearCipher()
+          onPeerState({ peerOnline: false })
+          return
+        }
+        if (msg.type === 'assist.error') {
+          fireEnded(msg.code ?? 'assist.error')
+          try { ws.close() } catch { /* ignore */ }
+          return
+        }
         if (msg.type === 'assist.ended') {
-          onEnded(msg.reason ?? 'ended')
+          fireEnded(msg.reason ?? 'ended')
           try { ws.close() } catch { /* ignore */ }
           return
         }
         if (msg.type === 'assist.e2ee' && msg.payload?.kind === 'init') {
-          try {
-            const ack = await session.acceptInit(msg)
-            sendJson(ack)
-            onPeerState({ e2eeReady: true })
-          } catch (error) {
-            onEnded(error.code ?? error.message)
-            try { ws.close(4003, 'e2ee handshake failed') } catch { /* ignore */ }
-          }
+          // Serialize handshakes and skip superseded ones so session.keys never interleaves across in-flight acceptInit calls.
+          clearCipher()
+          const epoch = ++initEpoch
+          initChain = initChain.then(async () => {
+            if (closedByUs || epoch !== initEpoch || ws.readyState !== 1) return
+            try {
+              const ack = await session.acceptInit(msg)
+              if (closedByUs || epoch !== initEpoch || ws.readyState !== 1) return
+              sendJson(ack)
+              handshakeReady = true
+              onPeerState({ e2eeReady: true })
+            } catch (error) {
+              clearCipher()
+              onPeerState({ handshakeError: error.code ?? error.message })
+            }
+          }).catch(() => {})
         }
         return
       }
-      // Binary frame -> E2EE decrypt
+      // Binary frame -> E2EE decrypt (drop and report bad frames, same policy as WebAssistPage.tsx; never kill the session on one late frame)
       try {
         const frame = event.data instanceof ArrayBuffer ? Buffer.from(event.data) : Buffer.from(event.data)
         const decoded = session.decryptFrame(frame)
         if (decoded.kind === 'control') onControl(decoded.message)
       } catch (error) {
-        onEnded(error.code ?? error.message)
+        onPeerState({ decryptError: error.code ?? error.message })
       }
     }
-    ws.onclose = () => onEnded('closed')
+    ws.onclose = event => {
+      clearTimeout(timer)
+      fireEnded(closedByUs ? 'closed-by-host' : `closed${event?.code ? ` (${event.code})` : ''}`)
+    }
   })
 
   return {
     session,
-    sendVideo: videoSpec => sendBinary(session.encryptVideo(videoSpec)),
-    sendControl: message => sendBinary(session.encryptControl(message)),
-    close: () => { try { ws.close() } catch { /* ignore */ } },
+    isOpen: () => !closedByUs && ws.readyState === 1,
+    isReady: () => handshakeReady && session.isReady(),
+    bufferedAmount: () => Number(ws.bufferedAmount ?? 0),
+    sendVideo: videoSpec => {
+      if (!handshakeReady || !session.isReady()) return false
+      sendBinary(session.encryptVideo(videoSpec))
+      return true
+    },
+    sendControl: message => {
+      if (!handshakeReady || !session.isReady()) return false
+      sendBinary(session.encryptControl(message))
+      return true
+    },
+    close: () => { closedByUs = true; clearCipher(); try { ws.close() } catch { /* ignore */ } },
   }
 }

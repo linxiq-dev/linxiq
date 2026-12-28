@@ -27,6 +27,7 @@
 //! Pipeline: native capture -> NV12 / I420 -> low-latency H.264 (hardware first, encoders.rs) -> rtph264pay (+TWCC) -> webrtcbin, with
 //! rtpgccbwe (Google Congestion Control) driving the encoder bitrate from the viewer's feedback.
 mod bench;
+mod assist_web;
 mod encoders;
 mod frames;
 mod focus;
@@ -1348,6 +1349,13 @@ fn main() {
     }
     if std::env::args().any(|arg| arg == "--version") { println!("dsh-screen {}", env!("CARGO_PKG_VERSION")); return }
     if std::env::args().any(|arg| arg == "--clipboard") { clipboard_only(); return }
+    if std::env::args().any(|arg| arg == "--assist-web") {
+        if let Err(error) = assist_web::run() {
+            emit(json!({ "type": "error", "message": format!("{error:#}") }));
+            std::process::exit(1);
+        }
+        return
+    }
     #[cfg(windows)]
     if std::env::args().any(|arg| arg == "--desktop") { desktop::run(); return }
     if std::env::args().any(|arg| arg == "--bench") {
