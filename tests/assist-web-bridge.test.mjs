@@ -487,3 +487,64 @@ test('真实 dsh-screen --assist-web 编码 H.264 Annex B → 桥接器 E2EE →
   await bridge.close('done')
   void CHANNEL_VIDEO; void CHANNEL_CONTROL
 })
+
+test('Web E2EE 提权：被控 widen 失败时本地权限与输入闸门不放大，成功后才放开', async t => {
+  const relay = new FakeAssistRelay()
+  const identity = generateKeyPair()
+  const GRANT = 'grant-elevate-guard'
+  let failWiden = true
+  const widens = []
+  const taps = []
+  const drainBinary = () => {
+    const out = []
+    for (let i = helper.ws.inbox.length - 1; i >= 0; i--) {
+      const d = helper.ws.inbox[i]
+      if (typeof d !== 'string') { helper.ws.inbox.splice(i, 1); out.unshift(new Uint8Array(d.buffer, d.byteOffset, d.byteLength)) }
+    }
+    return out
+  }
+  const bridge = createAssistWebBridge({
+    grantId: GRANT,
+    deviceId: 'dev-target',
+    wsUrl: 'ws://relay.test/ws/v1/assist',
+    deviceToken: 'device-token-secret',
+    permissions: { mode: 'view', files: false, commands: false, agents: false, clipboard: false },
+    signTranscript: bytes => signWithIdentity(identity.privateKey, Buffer.from(bytes).toString('utf8')),
+    widen: async keys => { widens.push(keys); if (failWiden) throw new Error('server refused elevate') },
+    videoTapFactory: () => { const t = makeFakeTap(); taps.push(t); return t },
+    WebSocketImpl: relay.WebSocketClass(),
+    metaDelayMs: 5,
+  })
+  t.after(() => bridge.close('test-end'))
+  await bridge.start()
+  const helper = await helperConnect({ relay, grantId: GRANT, identityPub: identity.publicKey })
+  await sleep(40)
+  drainBinary()
+  const tap = taps.at(-1)
+
+  // Failed widen: no widened meta, and local input gate stays closed.
+  helper.ws.send(await helper.session.encryptControl({ t: 'elevate', request: 'full' }))
+  helper.ws.send(await helper.session.encryptControl({ t: 'm', x: 0.5, y: 0.5 }))
+  await sleep(60)
+  assert.deepEqual(widens, [['files', 'commands', 'agents']])
+  assert.deepEqual(tap.state.inputs, [], 'input gate must not open after failed widen')
+  for (const raw of drainBinary()) {
+    const pkt = await helper.session.decryptFrame(raw)
+    if (pkt.message?.t === 'meta') assert.notEqual(pkt.message.permissions?.control, true, 'no widened meta after failed widen')
+  }
+
+  // Successful widen: meta reports control:true and input reaches the tap.
+  failWiden = false
+  helper.ws.send(await helper.session.encryptControl({ t: 'elevate', request: 'full' }))
+  await sleep(60)
+  let sawControlMeta = false
+  for (const raw of drainBinary()) {
+    const pkt = await helper.session.decryptFrame(raw)
+    if (pkt.message?.t === 'meta' && pkt.message.permissions?.control === true) sawControlMeta = true
+  }
+  assert.equal(sawControlMeta, true, 'successful widen broadcasts control:true meta')
+  helper.ws.send(await helper.session.encryptControl({ t: 'm', x: 0.6, y: 0.6 }))
+  await sleep(40)
+  assert.deepEqual(tap.state.inputs, [{ t: 'm', x: 0.6, y: 0.6 }])
+  assert.equal(widens.length, 2)
+})

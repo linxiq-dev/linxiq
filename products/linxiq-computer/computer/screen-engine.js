@@ -431,7 +431,7 @@ export const SCREEN_QUALITY = {
 const officeBalanced = { fps: 30, maxWidth: 2560, startKbps: 4000, maxKbps: 12000 }
 const encoderPreference = environment => (environment.DSH_SCREEN_ENCODER ?? process.env.DSH_SCREEN_ENCODER)?.trim() || undefined
 
-export async function openScreenStream({ offer, iceServers = [], environment = {}, fps: askedFps, maxWidth: askedWidth, startKbps: askedStart, minKbps = 300, maxKbps: askedMax, sourceKind = 'desktop', trickle = false, inlineCandidates = false, officeProfile = false, quality, display, organization = false, exchangeFiles = true, iceTcp = true, lan = false, keepaliveMs } = {}, binary = screenEngineBinary()) {
+export async function openScreenStream({ offer, iceServers = [], environment = {}, fps: askedFps, maxWidth: askedWidth, startKbps: askedStart, minKbps = 300, maxKbps: askedMax, sourceKind = 'desktop', trickle = false, inlineCandidates = false, officeProfile = false, quality, display, organization = false, exchangeFiles = true, iceTcp = true, lan = false, preferRelay = false, keepaliveMs } = {}, binary = screenEngineBinary()) {
   if (!binary) throw new Error('The screen streaming driver (dsh-screen) is not installed')
   if (!offer || offer.type !== 'offer' || typeof offer.sdp !== 'string' || offer.sdp.length > 100_000) throw new Error('Invalid WebRTC offer')
   if (streams.size >= LIMIT) throw new Error('Too many video streams')
@@ -469,11 +469,12 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
       const timer = setTimeout(() => reject(new Error(`The screen streaming driver did not answer in time${proc.stderr?.trim() ? ` (${proc.stderr.trim().split('\n').slice(-3).join(' ')})` : ''}`)), OPEN_TIMEOUT_MS)
       proc.pending.set(id, { resolve: value => { clearTimeout(timer); resolve(value) }, reject: error => { clearTimeout(timer); reject(error) } })
       // iceTcp false: the viewer reached this computer over UDP (its link is on the LAN), so no ICE-TCP candidates.
-      const tcp = iceTcp === false ? { iceTcp: false } : {}
-      if (join) write(proc, { type: 'peer', peer: id, offer: { sdp: offer.sdp }, iceServers, trickle, ...tcp })
+      const tcp = iceTcp === false && !preferRelay ? { iceTcp: false } : {}
+      const relayPolicy = preferRelay === true ? { preferRelay: true } : {}
+      if (join) write(proc, { type: 'peer', peer: id, offer: { sdp: offer.sdp }, iceServers, trickle, ...tcp, ...relayPolicy })
       // Encoder: hardware first (NVENC, Quick Sync, AMF, VA-API, VideoToolbox), then x264;
       // DSH_SCREEN_ENCODER=software|hardware|nvenc|qsv|amf|va|vtenc|x264|openh264 narrows the choice.
-      else write(proc, { offer: { sdp: offer.sdp }, source, fps, maxWidth, startKbps, minKbps, maxKbps, iceServers, peer: id, trickle, ...tcp, ...(localAddresses.length ? { localAddresses } : {}), ...(office ? { softwareMaxWidth: 1920 } : {}), ...(proc.onScreenHost ? { clipboard: false } : {}), ...(encoderPreference(environment) ? { encoder: encoderPreference(environment) } : {}) })
+      else write(proc, { offer: { sdp: offer.sdp }, source, fps, maxWidth, startKbps, minKbps, maxKbps, iceServers, peer: id, trickle, ...tcp, ...relayPolicy, ...(localAddresses.length ? { localAddresses } : {}), ...(office ? { softwareMaxWidth: 1920 } : {}), ...(proc.onScreenHost ? { clipboard: false } : {}), ...(encoderPreference(environment) ? { encoder: encoderPreference(environment) } : {}) })
     })
     steps.answered = since()
     if (!join) {

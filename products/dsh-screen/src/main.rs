@@ -84,6 +84,10 @@ struct Request {
     encoder: Option<String>,
     #[serde(default)]
     relay_only: bool,
+    /// This viewer asks for TURN relay candidates only (its direct path dropped; TURN recovery). Per-peer: does not
+    /// change the process-wide `relay_only` mode or other viewers sharing this stream.
+    #[serde(default)]
+    prefer_relay: bool,
     #[serde(default = "default_true")]
     congestion_control: bool,
     /// Restrict ICE to these local addresses (benchmarks and pinned interfaces); empty = all.
@@ -468,6 +472,28 @@ mod bitrate_tests {
 }
 
 #[cfg(test)]
+mod hot_path_tests {
+    use super::Request;
+
+    #[test]
+    fn prefer_relay_maps_from_camel_case_and_defaults_off() {
+        let base = serde_json::json!({ "offer": { "sdp": "v=0\r\n" } });
+        let plain: Request = serde_json::from_value(base.clone()).expect("minimal request");
+        assert!(!plain.prefer_relay);
+        assert!(!plain.relay_only);
+        assert!(plain.ice_tcp);
+
+        let mut relay = base;
+        relay["preferRelay"] = serde_json::json!(true);
+        relay["iceTcp"] = serde_json::json!(false);
+        let parsed: Request = serde_json::from_value(relay).expect("preferRelay request");
+        assert!(parsed.prefer_relay, "camelCase preferRelay maps to prefer_relay");
+        assert!(!parsed.ice_tcp);
+        assert!(!parsed.relay_only, "per-peer preferRelay must not turn on process-wide relay_only");
+    }
+}
+
+#[cfg(test)]
 mod gate_tests {
     use super::Gate;
 
@@ -591,7 +617,7 @@ impl Stream {
     fn peer_id(&self, message: &serde_json::Value) -> String { message["peer"].as_str().map(str::to_string).unwrap_or_else(|| self.first.clone()) }
 
     /// Add a viewer: its webrtcbin answers the offer; the shared H.264 is payloaded for it.
-    fn add_peer(self: &Arc<Self>, id: String, offer_sdp: &str, ice_servers: &[IceServer], trickle: bool, ice_tcp: bool) -> Result<()> {
+    fn add_peer(self: &Arc<Self>, id: String, offer_sdp: &str, ice_servers: &[IceServer], trickle: bool, ice_tcp: bool, prefer_relay: bool) -> Result<()> {
         let offer = read_offer(offer_sdp)?;
         let (pt, twcc_id, ssrc) = (offer.payload_type, offer.twcc_id, new_ssrc());
         let with_audio = offer.audio.is_some() && audio_source_available();
@@ -637,7 +663,7 @@ impl Stream {
                 if !agent.emit_by_name::<bool>("add-local-ip-address", &[address]) { emit(json!({ "type": "debug", "message": format!("ICE address {address} not used") })) }
             }
         }
-        if self.relay_only { webrtc.set_property_from_str("ice-transport-policy", "relay") }
+        if self.relay_only || prefer_relay { webrtc.set_property_from_str("ice-transport-policy", "relay") }
         // Congestion control per viewer (GCC from its TWCC feedback); the encoder takes the lowest.
         {
             let stream = Arc::downgrade(self);
@@ -1199,7 +1225,7 @@ fn run() -> Result<()> {
     #[cfg(windows)]
     shud::start();
     let clipboard = request.clipboard.then(|| clip::Clip::start(stream.input.clone()));
-    stream.add_peer(first, &request.offer.sdp, &request.ice_servers, request.trickle, request.ice_tcp)?;
+    stream.add_peer(first, &request.offer.sdp, &request.ice_servers, request.trickle, request.ice_tcp, request.prefer_relay)?;
 
     // Stats every 2 s; stdin closing ends the stream.
     {
@@ -1267,9 +1293,9 @@ fn run() -> Result<()> {
                             let stream = stream.clone();
                             let offer = message["offer"]["sdp"].as_str().unwrap_or("").to_string();
                             let servers: Vec<IceServer> = serde_json::from_value(message["iceServers"].clone()).unwrap_or_default();
-                            let (trickle, ice_tcp) = (message["trickle"] == true, message["iceTcp"] != false);
+                            let (trickle, ice_tcp, prefer_relay) = (message["trickle"] == true, message["iceTcp"] != false && message["preferRelay"] != true, message["preferRelay"] == true);
                             glib::MainContext::default().invoke(move || {
-                                if let Err(error) = stream.add_peer(peer.clone(), &offer, &servers, trickle, ice_tcp) { emit(json!({ "type": "error", "peer": peer, "message": format!("{error:#}") })) }
+                                if let Err(error) = stream.add_peer(peer.clone(), &offer, &servers, trickle, ice_tcp, prefer_relay) { emit(json!({ "type": "error", "peer": peer, "message": format!("{error:#}") })) }
                             });
                         }
                         Some("peer-close") => { let stream = stream.clone(); glib::MainContext::default().invoke(move || stream.remove_peer(&peer)); }

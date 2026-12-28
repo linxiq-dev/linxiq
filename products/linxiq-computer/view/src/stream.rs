@@ -282,7 +282,11 @@ impl Receiver {
                 None
             });
         }
-        configure_ice(&webrtc, ice_servers, init["iceTcp"] != false);
+        configure_ice(&webrtc, ice_servers, init["iceTcp"] != false && init["preferRelay"].as_bool() != Some(true));
+        // Relay-first recovery (direct path dropped): only gather TURN relay candidates on the receiver side too.
+        if init["preferRelay"].as_bool() == Some(true) {
+            webrtc.set_property_from_str("ice-transport-policy", "relay");
+        }
         // Only these local addresses (the physical interfaces the runtime picked), when given: not every tunnel and
         // IPv6 address paired with the remote ones and checked in turn.
         let addresses: Vec<&str> = local_addresses.as_array().into_iter().flatten().filter_map(Value::as_str).collect();

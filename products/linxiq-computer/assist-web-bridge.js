@@ -205,7 +205,7 @@ export function createAssistWebBridge({
   let relay = null, tap = null, tapStarting = null, tapUnsubs = []
   let closed = false, closeReason, endNotified = false
   let e2eeReadyAt = 0, metaSent = false, peerOnline = false, needKeyframe = false
-  let notBefore = Infinity, expireTimer = null
+  let notBefore = Infinity, expireTimer = null, metaTimer = null, metaDeadline = 0
   const statsState = { grantId, status: 'idle', peerOnline: false, e2eeReady: false, videoFrames: 0, droppedFrames: 0, inputs: 0, startedAt: now(), lastError: undefined }
 
   function syncInput() {
@@ -222,8 +222,7 @@ export function createAssistWebBridge({
     const displays = tap ? (tap.displays?.() ?? []) : []
     const activeDisplay = tap?.activeDisplay?.() ?? displays.find(d => d.primary)?.id ?? displays[0]?.id
     try {
-      relay.sendControl({ t: 'meta', ...(displays.length ? { displays, activeDisplay } : {}), permissions: projectWebPermissions(perms) })
-      metaSent = true
+      if (relay.sendControl({ t: 'meta', ...(displays.length ? { displays, activeDisplay } : {}), permissions: projectWebPermissions(perms) }) !== false) metaSent = true
     } catch (error) { statsState.lastError = error.message }
   }
 
@@ -294,24 +293,35 @@ export function createAssistWebBridge({
     return tapStarting
   }
 
+  function clearMetaTimer() {
+    if (metaTimer !== null) { clearTimeout(metaTimer); metaTimer = null }
+  }
+
   function maybeAnnounceVideo() {
-    if (closed || !tap || !canSendBinary()) return
-    if (metaSent) return
+    clearMetaTimer()
+    if (closed || !peerOnline || metaSent) return
+    if (!tap || !canSendBinary()) {
+      // setTimeout can fire a hair before notBefore (ms truncation) or before the relay is ready; retry until meta is out.
+      if (now() < metaDeadline) {
+        metaTimer = setTimeout(() => { metaTimer = null; maybeAnnounceVideo() }, 20)
+        metaTimer.unref?.()
+      }
+      return
+    }
     sendMeta(true)
-    try { tap.requestKeyframe?.() } catch { /* ignore */ }
+    if (metaSent) { try { tap.requestKeyframe?.() } catch { /* ignore */ } }
   }
 
   function schedulePostHandshake() {
+    clearMetaTimer()
     metaSent = false
     notBefore = now() + metaDelayMs
+    metaDeadline = now() + Math.max(2_000, metaDelayMs * 4)
     statsState.e2eeReady = true
     statsState.status = 'running'
     const waitMs = Math.max(0, notBefore - now())
-    const timer = setTimeout(() => {
-      if (closed) return
-      maybeAnnounceVideo()
-    }, waitMs)
-    timer.unref?.()
+    metaTimer = setTimeout(() => { metaTimer = null; maybeAnnounceVideo() }, waitMs)
+    metaTimer.unref?.()
     // Also start capture right away when a helper is in the room so the first frame is ready.
     if (peerOnline) void ensureTap()
   }
@@ -326,6 +336,7 @@ export function createAssistWebBridge({
       if (peerOnline && !wasOnline) void ensureTap()
       if (!peerOnline) {
         // Helper left the room (closed tab or reload): stop capturing & release keys, stay on the relay for its return.
+        clearMetaTimer()
         needKeyframe = true
         metaSent = false
         void stopTap()
@@ -369,7 +380,15 @@ export function createAssistWebBridge({
     }
     if (m.t === 'elevate') {
       void (async () => {
-        try { await widen?.(['files', 'commands', 'agents']) } catch (error) { log(`assist-web bridge ${grantId}: widen failed: ${error.message}`) }
+        try {
+          // Only widen locally once the authoritative server-side grant update succeeded; otherwise
+          // local input gates and server grant permissions would diverge.
+          if (typeof widen !== 'function') throw new Error('widen handler unavailable')
+          await widen(['files', 'commands', 'agents'])
+        } catch (error) {
+          log(`assist-web bridge ${grantId}: widen failed: ${error.message}`)
+          return
+        }
         perms = { ...perms, mode: 'control', files: true, commands: true, agents: true }
         syncInput()
         sendMeta(true)
@@ -387,6 +406,7 @@ export function createAssistWebBridge({
     closeReason = reason
     statsState.status = 'closed'
     clearTimeout(expireTimer)
+    clearMetaTimer()
     perms = { ...perms, mode: 'view', files: false, commands: false, agents: false }
     try { tap?.setAllowed?.(false) } catch { /* ignore */ }
     try { relay?.close?.() } catch { /* ignore */ }

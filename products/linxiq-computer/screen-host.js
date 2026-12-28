@@ -203,9 +203,11 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
         const opened = await send({ action: 'open', offer, iceServers, trickle: trickle === true, inlineCandidates: request.inlineCandidates === true, officeProfile: request.officeProfile === true, source: 'desktop', environment: {},
           // How often this viewer says it is there (viewers since 0.10.22-rc.33): its stream ends after three missed.
           ...(Number.isFinite(request.keepaliveMs) ? { keepaliveMs: request.keepaliveMs } : {}),
-          ...(request.iceTcp === false ? { iceTcp: false } : {}),
+          ...(request.iceTcp === false && request.preferRelay !== true ? { iceTcp: false } : {}),
           // On the LAN (viewers before lan said so with iceTcp: false alone): the stream starts at its ceiling.
-          ...(request.lan === true || request.iceTcp === false ? { lan: true } : {}),
+          ...(request.preferRelay !== true && (request.lan === true || request.iceTcp === false) ? { lan: true } : {}),
+          // Relay-first video recovery (viewer ICE degraded): gather only TURN relay candidates on this side too.
+          ...(request.preferRelay === true ? { preferRelay: true } : {}),
           ...(permissions ? { organization: true, exchangeFiles } : {}), ...(typeof display === 'string' ? { display: display.slice(0, 64) } : {}), ...(typeof quality === 'string' ? { quality: quality.slice(0, 16) } : {}) })
         if (!previews.views.has(viewId) || owners.get(viewId) !== owner) { await send({ action: 'close', id: opened.id }).catch(() => {}); throw new Error('The view was closed') }
         // The input channel: control for whoever may control; for someone only watching it carries just the pointer to

@@ -1,9 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {
-  AdaptiveRaceTransport,
-  scoreTransportPath,
-} from '../products/linxiq-computer/adaptive-transport.js'
+import { loadCore, makeSimBroker, startLocalHub, createHotLink, until } from './helpers/hot-failover-harness.mjs'
 import {
   ASSIST_CHANNELS,
   ASSIST_CODECS,
@@ -17,98 +14,63 @@ import {
 import { createPayments, paymentIdempotencyKey } from '../products/linxiq-computer/payments.js'
 import { AGENT_BRANDS } from '../products/linxiq-computer/agent-browsers.js'
 
-test('M3.4 AdaptiveRaceTransport: relay-instant, parallel race, sticky anti-flap, circuit breaker, <1s hot relay fallback', async () => {
-  const sent = []
-  let lanAlive = true
-  let turnAlive = true
-  let clock = 1_000_000
 
-  const relayCarrier = {
-    async connect() {},
-    async send(data) { sent.push({ path: 'relay', payload: Buffer.from(data).toString('utf8') }) },
-    async close() {},
-    onMessage() { return () => {} },
-    onClose() { return () => {} },
-    metrics: () => ({ rttMs: 120, lossRate: 0, bandwidthKbps: 2000 }),
-  }
+const productionCore = await loadCore()
+const { scoreTransportPath, AdaptiveTransport } = productionCore.rtc
 
-  let lanProbeCount = 0
-  const transport = new AdaptiveRaceTransport({
-    relay: relayCarrier,
-    stickyWindowMs: 100,
-    switchMarginRatio: 0.15,
-    initialBackoffMs: 500,
-    probeIntervalMs: 0,
-    now: () => clock,
-    probes: {
-      lan: async () => {
-        lanProbeCount++
-        if (!lanAlive) throw new Error('lan unreachable')
-        return {
-          async verifyEcho() { return { rttMs: 2, lossRate: 0, bandwidthKbps: 100_000 } },
-          async send(data) {
-            if (!lanAlive) throw new Error('lan socket reset')
-            sent.push({ path: 'lan', payload: Buffer.from(data).toString('utf8') })
-          },
-          async close() {},
-          onMessage() { return () => {} },
-          onClose() { return () => {} },
-          metrics: () => ({ rttMs: 2, lossRate: 0, bandwidthKbps: 100_000 }),
-        }
-      },
-      turn: async () => ({
-        async verifyEcho() { return { rttMs: 70, lossRate: 0, bandwidthKbps: 5000 } },
-        async send(data) {
-          if (!turnAlive) throw new Error('turn socket reset')
-          sent.push({ path: 'turn', payload: Buffer.from(data).toString('utf8') })
-        },
-        async close() {},
-        onMessage() { return () => {} },
-        onClose() { return () => {} },
-        metrics: () => ({ rttMs: 70, lossRate: 0, bandwidthKbps: 5000 }),
-      }),
-    },
+test('production AdaptiveTransport: <200ms close fallback, ICE disconnected switch, sticky return, breaker cooldown, scoring', { timeout: 30_000 }, async t => {
+  const broker = makeSimBroker()
+  const hub = await startLocalHub(productionCore)
+  const link = await createHotLink(productionCore, hub, broker, {
+    transportOptions: { stickyWindowMs: 500, initialBackoffMs: 500, maxBackoffMs: 3_000, probeConfirmMs: 80 },
   })
+  t.after(async () => {
+    await link.close()
+    broker.dispose()
+    await hub.close()
+  })
+  await link.connect()
+  assert.ok(link.transport instanceof AdaptiveTransport, 'must drive the production AdaptiveTransport, not a prototype module')
+  assert.notEqual(link.transport.getStats().mode, 'Relay')
 
-  try {
-    // 1. Instant start on relay (zero blocking wait for ICE/LAN)
-    await transport.connect()
-    assert.equal(transport.activePath, 'relay')
-    await transport.send(Buffer.from('hello-0'))
-    assert.equal(sent[0].path, 'relay')
+  // 1. RTC close mid-session: <200ms in-place switch to relay, never fires onClose / disconnect.
+  const closeAt = performance.now()
+  broker.closeActive()
+  await until(() => link.transport.getStats().mode === 'Relay', 1_000, 'close hot fallback')
+  const closeMs = performance.now() - closeAt
+  assert.ok(closeMs < 200, `close hot fallback took ${Math.round(closeMs)} ms (expected <200 ms)`)
+  assert.equal(link.transport.hotRelayActive(), true)
+  assert.equal(link.disconnects.length, 0)
+  assert.equal(link.secureCloses.length, 0)
+  assert.equal(link.accepted.length, 1)
 
-    // 2. Parallel race verifies encrypted echo; sticky window requires sustained advantage before switching
-    await transport.raceDirectPaths()
-    clock += 150
-    await transport.raceDirectPaths()
-    assert.equal(transport.activePath, 'lan')
-    await transport.send(Buffer.from('hello-lan'))
-    assert.equal(sent.at(-1).path, 'lan')
+  // 2. Direct heals behind relay: sticky window + verified probes switch back in place to WebRTC.
+  await until(() => link.transport.getStats().mode !== 'Relay', 8_000, 'automatic switch back to direct')
+  assert.ok(link.changes.some(c => c.mode === 'webrtc' && c.reason === 'direct-restored'))
+  for (let i = 0; i < 4; i++) { await link.sendClient(); await link.sendHost() }
+  await until(() => link.clientMsgs.length === 4 && link.hostMsgs.length === 4, 2_000, 'restored traffic')
+  link.assertCleanSequences()
+  assert.equal(link.accepted.length, 1)
 
-    // 3. Hot fallback in < 1s when LAN & TURN fail mid-flight (packet still delivered over hot relay!)
-    lanAlive = false
-    turnAlive = false
-    const t0 = Date.now()
-    await transport.send(Buffer.from('hot-fallback-msg'))
-    await transport.send(Buffer.from('hot-fallback-msg-2'))
-    const elapsed = Date.now() - t0
-    assert.ok(elapsed < 1000, `fallback took ${elapsed}ms, expected <1000ms`)
-    assert.equal(transport.activePath, 'relay')
-    assert.equal(sent.at(-1).path, 'relay')
-    assert.equal(sent.at(-1).payload, 'hot-fallback-msg-2')
-    assert.ok(transport.fallbacks >= 1)
+  // 3. ICE disconnected sustained >=300 ms switches to relay hot standby without closing Noise.
+  broker.setIceOnActive('disconnected')
+  await until(() => link.transport.getStats().mode === 'Relay', 1_000, 'ice-disconnected fallback')
+  assert.equal(link.changes.at(-1).reason, 'ice-disconnected')
+  assert.equal(link.disconnects.length, 0)
 
-    // 4. Circuit breaker backs off failed LAN path (skips immediate re-probe while open)
-    const probesBefore = lanProbeCount
-    await transport.raceDirectPaths()
-    assert.equal(lanProbeCount, probesBefore, 'circuit breaker must suppress probe during cooldown')
+  // 4. Circuit breaker cooldown bounds direct probe attempts while direct is still unreachable.
+  broker.blackhole()
+  await delayMs(200)
+  const probesBefore = broker.factoryCreations
+  await delayMs(1_200)
+  assert.ok(broker.factoryCreations - probesBefore <= 2, 'circuit breaker must suppress probe storm during cooldown')
 
-    // 5. Scoring monotonicity check
-    assert.ok(scoreTransportPath('lan', { rttMs: 2 }) > scoreTransportPath('relay', { rttMs: 80 }))
-  } finally {
-    await transport.close()
-  }
+  // 5. Path scoring monotonicity shared by AdaptiveTransport switch decisions.
+  assert.ok(scoreTransportPath('lan', { rttMs: 2 }) > scoreTransportPath('relay', { rttMs: 80 }))
+  assert.ok(scoreTransportPath('p2p', { rttMs: 15 }) > scoreTransportPath('p2p', { rttMs: 180 }))
 })
+
+const delayMs = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 test('M3.5 assist-web-e2ee.js: #26 ECDH+HKDF+AES-256-GCM handshake, video+control roundtrip, AAD & replay rejection', async () => {
   const grantId = 'grant-assist-42'

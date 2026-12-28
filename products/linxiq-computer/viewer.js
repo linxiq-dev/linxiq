@@ -64,6 +64,10 @@ const READY_AHEAD_MS = 60_000
 const KEEPALIVE_MS = 3_000
 /** How long the video's candidates other than the control link's direct address wait (remoteCandidate). */
 const PREFER_MS = 300
+// Video path recovery: native ICE failure/disconnected does not mean the socket closed at once; on a relay-capable
+// path switch first (TURN relay candidates only), then probe back to direct in the background. TURN over UDP or TCP
+// 3478 must be reachable for preferRelay to restore the picture (a TURN-less network falls back to a non-preferRelay retry).
+export const VIDEO_PATH_TIMING = { iceDisconnectedMs: 350, iceFailedMs: 0, directProbeMs: 5_000, directProbeHits: 2, retryMs: 1_200 }
 
 /**
  * Whether a remote video candidate waits a moment (remoteCandidate): one at another address than `preferred` (the
@@ -399,6 +403,10 @@ class Session {
     this.stats = undefined
     this.closed = false
     this.timers = []
+    this.videoPreferRelay = false
+    this.videoViaRelay = false
+    this.iceDegraded = false
+    this.directVideoHits = 0
   }
 
   get videoOwner() { return `${this.owner}:${this.generation}` }
@@ -581,13 +589,14 @@ class Session {
     // On the LAN too a picture's packets come paced over some 10 ms or more (congestion control's leaky bucket, a
     // Retina picture of 60 KB and up): with 10 ms the tail of many came after its deadline, the picture was lost and
     // the window stalled. 25 ms kept a 3024-wide stream at 60 fps (10 ms: 48 with drops to 38).
-    const jitterMs = mode === 'LAN' ? 25 : 30
+    const jitterMs = mode === 'LAN' && !this.videoPreferRelay ? 25 : 30
     // That link reached the other computer over UDP on the LAN: the video gathers no ICE-TCP candidates, here or there
     // (screenRtcOpen), where each cost a Windows host an adapter listing before its first candidate went out.
-    this.videoUdp = mode === 'LAN'
+    this.videoUdp = mode === 'LAN' && !this.videoPreferRelay
     return { type: 'init', generation: this.generation, title: this.device.assistGrant ? `协助 · ${this.device.name}` : this.device.name, deviceId: this.device.deviceId, platform: this.device.platform, iceServers: this.iceServers,
       trickle: this.trickle, power: this.power ?? [], canControl: this.canControl, fileExchange: this.fileExchange, jitterMs, ...(localAddresses.length ? { localAddresses } : {}),
       ...(this.pointer ? { pointer: true } : {}),
+      ...(this.videoPreferRelay ? { preferRelay: true } : {}),
       ...(this.videoUdp ? { iceTcp: false } : {}) }
   }
 
@@ -678,12 +687,18 @@ class Session {
    * The window offers again and the video and input are set up anew, the window and the view staying open: the
    * screen host is back a few seconds after the screen moved sessions, so this tries every 3 s for two minutes.
    */
-  async restartVideo(reason, since = Date.now(), text = '画面中断（对方切换了会话），正在重新连接…', keepInput = false) {
+  async restartVideo(reason, since = Date.now(), text = '画面中断（对方切换了会话），正在重新连接…', keepInput = false, options = {}) {
     // One at a time: not while the video is being opened (its own failure decides), nor twice.
     if (this.closed || this.opening || this.restarting) return
     if (Date.now() - since > 120_000) { this.send({ type: 'error', message: '远程画面中断，重新连接没有成功' }); this.close('restart gave up'); return }
+    const preferRelay = options.preferRelay === true
     this.previousOwner = keepInput && this.retainInput && this.channel?.readyState === 'open' ? this.videoOwner : undefined
-    this.restarting = { since }
+    this.restarting = { since, keepInput: keepInput === true, preferRelay, fromDirectProbe: options.fromDirectProbe === true, recovery: options.recovery === true }
+    this.iceDegraded = false
+    clearTimeout(this.iceRecovery)
+    clearTimeout(this.recoverRetry)
+    this.stopDirectVideoProbe()
+    this.videoPreferRelay = preferRelay
     this.generation++
     this.generationStart = performance.now()
     this.stages = {}
@@ -705,8 +720,10 @@ class Session {
   /** The window's offer answered by the remote dsh-screen, then its input channel and who holds the screen. */
   async openVideo(sdp, generation, { display, quality } = {}) {
     const stale = () => generation !== (this.generation ?? 0) || this.closed
+    const preferRelay = this.videoPreferRelay === true
     const opened = await this.rpc('screenRtcOpen', { viewId: this.viewId, offer: { type: 'offer', sdp }, owner: this.videoOwner, previousOwner: this.previousOwner, iceServers: this.iceServers, trickle: this.trickle, inlineCandidates: true, officeProfile: process.env.LINXIQ_OFFICE_PROFILE === '1', keepaliveMs: KEEPALIVE_MS,
-      ...(this.videoUdp ? { iceTcp: false, lan: true } : {}),
+      ...(this.videoUdp && !preferRelay ? { iceTcp: false, lan: true } : {}),
+      ...(preferRelay ? { preferRelay: true } : {}),
       ...(typeof display === 'string' ? { display } : {}), ...(typeof quality === 'string' ? { quality } : {}) })
     if (stale()) return
     if (this.previousOwner) {
@@ -742,9 +759,69 @@ class Session {
       else if (this.pointer && (opened.input || opened.watch)) void this.ensureInput().catch(error => this.log(`view ${this.device.name}: pointer channel: ${error.message}`))
     }
     if (stale()) return
+    this.videoViaRelay = preferRelay
+    if (this.videoViaRelay) this.startDirectVideoProbe()
+    else this.stopDirectVideoProbe()
     if (this.restarting) this.log(`view ${this.device.name}: video back after ${Date.now() - this.restarting.since} ms`)
     this.restarting = null
     if (!this.following) { this.following = true; void this.follow() }
+  }
+
+  /**
+   * Video ICE degraded on the current path: renegotiate onto TURN relay candidates first (keeping the window and, where
+   * its channel is still open, the input session), then probe back to direct once relay video is up.
+   */
+  async recoverVideoPath(reason) {
+    if (this.closed || this.recoveringNow) return
+    if (this.restarting || this.opening) {
+      // A renegotiation is already in flight; look again shortly if ICE has not come back by then.
+      clearTimeout(this.recoverRetry)
+      this.recoverRetry = setTimeout(() => {
+        this.recoverRetry = undefined
+        if (this.closed || !this.iceDegraded) return
+        void this.recoverVideoPath(reason)
+      }, 500)
+      this.recoverRetry.unref?.()
+      return
+    }
+    this.recoveringNow = true
+    this.iceDegraded = false
+    try {
+      await this.restartVideo(reason, Date.now(), '正在通过中继恢复画面…', true, { preferRelay: true, recovery: true })
+    } finally {
+      this.recoveringNow = false
+    }
+  }
+
+  /** Direct path health for video probing: the shared link's live carrier (LAN/P2P means direct traffic is flowing). */
+  checkDirectVideoPath() {
+    try {
+      if (!this.remote || this.remote.client.isClosed) return false
+      const mode = this.remote.client.getStats().mode
+      return mode === 'LAN' || mode === 'P2P'
+    } catch { return false }
+  }
+
+  startDirectVideoProbe() {
+    if (this.closed || this.directVideoProbe || !this.videoViaRelay) return
+    this.directVideoHits = 0
+    this.directVideoProbe = setInterval(() => {
+      if (this.closed || !this.videoViaRelay || !this.videoOpen || this.opening || this.restarting || this.iceDegraded) return
+      const ok = this.checkDirectVideoPath()
+      this.directVideoHits = ok ? this.directVideoHits + 1 : 0
+      if (this.directVideoHits < VIDEO_PATH_TIMING.directProbeHits) return
+      this.directVideoHits = 0
+      this.stopDirectVideoProbe()
+      // Switch back in the background without preferRelay; if it fails, the offer retry keeps the relay path.
+      void this.restartVideo('video direct restored', Date.now(), '正在切回直连画面…', true, { preferRelay: false, fromDirectProbe: true })
+    }, VIDEO_PATH_TIMING.directProbeMs)
+    this.directVideoProbe.unref?.()
+  }
+
+  stopDirectVideoProbe() {
+    if (this.directVideoProbe) clearInterval(this.directVideoProbe)
+    this.directVideoProbe = undefined
+    this.directVideoHits = 0
   }
 
   ended(error) {
@@ -763,13 +840,23 @@ class Session {
       }
     } else if (message.type === 'ice-state') {
       if (message.state === 'connected' || message.state === 'completed') {
-        clearTimeout(this.iceRecovery); this.mark('videoIce'); this.releaseCandidates()
+        clearTimeout(this.iceRecovery)
+        clearTimeout(this.recoverRetry)
+        this.iceDegraded = false
+        this.mark('videoIce')
+        this.releaseCandidates()
+        if (!this.videoViaRelay) this.stopDirectVideoProbe()
+        else this.startDirectVideoProbe()
       } else if (['disconnected', 'failed'].includes(message.state)) {
         clearTimeout(this.iceRecovery)
+        this.iceDegraded = true
         const generation = this.generation
         this.iceRecovery = setTimeout(() => {
-          if (generation === this.generation) void this.restartVideo('video ICE ' + message.state)
-        }, message.state === 'failed' ? 500 : 3000)
+          this.iceRecovery = undefined
+          if (generation !== this.generation || this.closed || !this.iceDegraded) return
+          void this.recoverVideoPath('video ICE ' + message.state)
+        }, message.state === 'failed' ? VIDEO_PATH_TIMING.iceFailedMs : VIDEO_PATH_TIMING.iceDisconnectedMs)
+        this.iceRecovery.unref?.()
       }
     } else if (message.type === 'offer') {
       this.mark('offer')
@@ -782,10 +869,30 @@ class Session {
         if (generation !== (this.generation ?? 0)) return
         // While restarting, the remote screen may not be back yet, or may have moved again meanwhile: try again.
         if (!this.restarting) throw error
-        const since = this.restarting.since
+        const restarting = this.restarting
         this.restarting = null
         this.opening = false
-        setTimeout(() => void this.restartVideo(error.message, since), 3000)
+        let nextPreferRelay = false
+        let options = { preferRelay: false }
+        if (restarting.fromDirectProbe) {
+          // Switching back to direct failed: stay on relay and keep the relay background probe.
+          nextPreferRelay = true
+          this.videoViaRelay = true
+          options = { preferRelay: true, recovery: true }
+        } else if (restarting.recovery || restarting.preferRelay) {
+          // Recovery retries: alternate preferRelay and unconstrained ICE (a TURN-unreachable network then still
+          // recovers over host/srflx candidates, and a later try still re-tests TURN).
+          nextPreferRelay = !restarting.preferRelay
+          this.videoViaRelay = nextPreferRelay
+          options = { preferRelay: nextPreferRelay, recovery: true }
+        }
+        this.videoPreferRelay = nextPreferRelay
+        const retryDelay = restarting.recovery || restarting.preferRelay || restarting.fromDirectProbe ? VIDEO_PATH_TIMING.retryMs : 3000
+        const retryTimer = setTimeout(() => {
+          if (this.closed) return
+          void this.restartVideo(error.message, restarting.since, undefined, restarting.keepInput, options)
+        }, retryDelay)
+        retryTimer.unref?.()
       } finally {
         if (generation === this.generation) {
           this.opening = false
@@ -1068,6 +1175,8 @@ class Session {
     for (const timer of this.timers) clearInterval(timer)
     try { this.child?.stdin.end() } catch {}
     clearTimeout(this.iceRecovery)
+    clearTimeout(this.recoverRetry)
+    this.stopDirectVideoProbe()
     this.discardInput()
     if (this.viewId && this.remote) {
       // The host clears the holder and closes the media together. A stalled encoder must not hide
