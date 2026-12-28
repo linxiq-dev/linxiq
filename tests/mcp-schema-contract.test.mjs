@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { existsSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { BUILTIN_MCP_TOOLS } from '../../linxiq-remote/products/remote-server/src/contracts/mcp-manifest.ts'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createLocalMcpGateway } from '../products/linxiq-computer/mcp-gateway.js'
 import { createMcpDeviceTools } from '../products/linxiq-computer/mcp-device-tools.js'
 import {
@@ -12,6 +13,15 @@ import {
   createLinkServicesCoreTool, createLinkStorageCoreTool,
 } from '../products/linxiq-computer/mcp-core-tools.js'
 import { SERVICES_TOOL } from '../products/linxiq-computer/services-tool.js'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const manifestPath = [
+  process.env.LINXIQ_REMOTE_DIR && resolve(process.env.LINXIQ_REMOTE_DIR, 'products/remote-server/src/contracts/mcp-manifest.ts'),
+  resolve(here, '../../linxiq-remote/products/remote-server/src/contracts/mcp-manifest.ts'),
+  resolve(here, '../../linxiq-remote-full/products/remote-server/src/contracts/mcp-manifest.ts'),
+].find(p => p && existsSync(p))
+if (!manifestPath) throw new Error('Cannot locate linxiq-remote mcp-manifest.ts; set LINXIQ_REMOTE_DIR')
+const { BUILTIN_MCP_TOOLS } = await import(pathToFileURL(manifestPath).href)
 
 const manifestByName = name => {
   const found = BUILTIN_MCP_TOOLS.find(t => t.name === name)

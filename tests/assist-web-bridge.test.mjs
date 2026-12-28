@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { AssistE2eeSession, CHANNEL_CONTROL, CHANNEL_VIDEO, CODEC_H264, parseH264CodecFromAnnexB } from '../../linxiq-remote/products/remote-server/web/src/webAssistCrypto.ts'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { generateKeyPair, signWithIdentity } from '../core/sdk/remote-crypto/dist/index.js'
 import { createAssistWebBridge, createAssistWebBridgeManager, createDshScreenTap } from '../products/linxiq-computer/assist-web-bridge.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
+const remoteCryptoPath = [
+  process.env.LINXIQ_REMOTE_DIR && resolve(process.env.LINXIQ_REMOTE_DIR, 'products/remote-server/web/src/webAssistCrypto.ts'),
+  resolve(here, '../../linxiq-remote/products/remote-server/web/src/webAssistCrypto.ts'),
+  resolve(here, '../../linxiq-remote-full/products/remote-server/web/src/webAssistCrypto.ts'),
+].find(p => p && existsSync(p))
+if (!remoteCryptoPath) throw new Error('Cannot locate linxiq-remote webAssistCrypto.ts; set LINXIQ_REMOTE_DIR')
+const { AssistE2eeSession, CHANNEL_CONTROL, CHANNEL_VIDEO, CODEC_H264, parseH264CodecFromAnnexB } = await import(pathToFileURL(remoteCryptoPath).href)
 const DEFAULT_SCREEN = join(here, '..', 'products', 'dsh-screen', 'target', 'release', process.platform === 'win32' ? 'dsh-screen.exe' : 'dsh-screen')
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
