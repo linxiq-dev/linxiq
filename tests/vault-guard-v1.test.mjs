@@ -58,7 +58,9 @@ function fakeV1Backend() {
   return { as, items, collide: () => { conflicts++ } }
 }
 
-test('1.0 vault guard binds status, adopts only a working key, and encrypts local edits', async () => {
+const macOnly = { skip: process.platform !== 'darwin' && 'macOS Unix-socket vault-guard only' }
+
+test('1.0 vault guard binds status, adopts only a working key, and encrypts local edits', macOnly, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'linxiq-vault-guard-v1-'))
   const backend = fakeV1Backend()
   const socket = join(dir, 'guard.sock')

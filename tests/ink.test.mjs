@@ -116,8 +116,14 @@ test('boards are kept for the person alone, read again after a restart, and draw
   const again = ink.add('dev-a', '猫', 'agent', batch, { from: 'dev-a' })
   assert.deepEqual([again.drawn, again.same], [[], [1, 2, 3, 4]], 'a retry draws nothing twice')
   const dir = join(folder, readdirSync(folder)[0])
-  for (const file of ['board.json', 'log.jsonl']) assert.equal(statSync(join(dir, file)).mode & 0o777, 0o600)
-  assert.equal(statSync(dir).mode & 0o777, 0o700)
+  if (process.platform !== 'win32') {
+    for (const file of ['board.json', 'log.jsonl']) assert.equal(statSync(join(dir, file)).mode & 0o777, 0o600)
+    assert.equal(statSync(dir).mode & 0o777, 0o700)
+  } else {
+    // Windows NTFS uses ACLs rather than POSIX mode bits; verify files exist and are non-empty.
+    for (const file of ['board.json', 'log.jsonl']) assert.ok(statSync(join(dir, file)).size > 0)
+    assert.ok(statSync(dir).isDirectory())
+  }
   const later = createInkBoards({ folder, clock: () => 2_000 })
   assert.deepEqual(later.items('dev-a', '猫').map(item => [item.n, item.by, item.owner]), [[1, 'agent', 'dev-a'], [2, 'agent', 'dev-a'], [3, 'agent', 'dev-a'], [4, 'agent', 'dev-a']])
   assert.equal(later.get('dev-a', '猫').who, 'Claude Code')

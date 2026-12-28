@@ -23,3 +23,21 @@ test('Windows upgrade preserves registered data and drive directories before app
   assert.match(init, /StrCmp \$DATA_DIR "" 0 \+2\r?\n\s+StrCpy \$DATA_DIR "\$R9\\linxiq"/)
   assert.match(init, /StrCmp \$DRIVE_DIR "" 0 \+2\r?\n\s+StrCpy \$DRIVE_DIR "\$PROFILE\\LinxiqDrive"/)
 })
+
+test('Windows installer exposes interactive DataDir/DriveDir/Autostart page while bypassing silent installs', () => {
+  assert.match(source, /!include "nsDialogs\.nsh"/)
+  assert.match(source, /!include "LogicLib\.nsh"/)
+  const dirPageIdx = source.indexOf('!insertmacro MUI_PAGE_DIRECTORY')
+  const customPageIdx = source.indexOf('Page custom dataDirsPage dataDirsPageLeave')
+  const instFilesIdx = source.indexOf('!insertmacro MUI_PAGE_INSTFILES')
+  assert.ok(dirPageIdx > 0 && customPageIdx > dirPageIdx && instFilesIdx > customPageIdx, 'custom page must sit between directory and install pages')
+  const customPageFn = source.match(/Function dataDirsPage\r?\n([\s\S]*?)\r?\nFunctionEnd/)?.[1] ?? ''
+  assert.match(customPageFn, /\$\{If\} \$\{Silent\}\r?\n\s+Abort/, 'silent installs must skip custom GUI page')
+  assert.match(customPageFn, /NSD_CreateBrowseButton/, 'browse buttons for directories must exist')
+  assert.match(customPageFn, /NSD_CreateCheckbox/, 'autostart toggle checkbox must exist')
+  const leaveFn = source.match(/Function dataDirsPageLeave\r?\n([\s\S]*?)\r?\nFunctionEnd/)?.[1] ?? ''
+  assert.match(leaveFn, /StrCpy \$DATA_DIR/)
+  assert.match(leaveFn, /StrCpy \$DRIVE_DIR/)
+  assert.match(leaveFn, /StrCpy \$AUTOSTART_OPT "auto"/)
+  assert.match(leaveFn, /StrCpy \$AUTOSTART_OPT "demand"/)
+})

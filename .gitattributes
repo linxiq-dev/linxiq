@@ -1,0 +1,17 @@
+# Keep source text fixtures on LF across macOS, Linux, and Windows checkouts
+* text=auto eol=lf
+
+# Windows batch/cmd scripts require CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.icns binary
+*.woff2 binary
+*.exe binary
+*.dll binary
+*.lxp binary

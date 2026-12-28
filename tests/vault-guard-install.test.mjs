@@ -4,7 +4,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test('the guard install script checks a copied app before taking its guard and keeps the certificate', async () => {
+const macOnly = { skip: process.platform !== 'darwin' && 'macOS LaunchDaemon vault-guard install only' }
+
+test('the guard install script checks a copied app before taking its guard and keeps the certificate', macOnly, async () => {
   const { installScript, removeScript, asAdministrator } = await import('../products/linxiq-computer/vault-guard-install.js')
   const script = installScript({ app: '/Users/Alex/Applications/linxiq.app', uid: 501 })
   const copy = script.indexOf('/usr/bin/ditto'), check = script.indexOf('codesign --verify'), take = script.indexOf('cp "$S/linxiq.app/Contents/Resources/linxiq-vault-guard.mjs"')
@@ -22,7 +24,7 @@ test('the guard install script checks a copied app before taking its guard and k
   await assert.rejects(asAdministrator('x', 'p', { exec: async () => { throw Object.assign(new Error('x'), { stderr: 'execution error: User canceled. (-128)' }) } }), { code: 'GUARD_CANCELLED' })
 })
 
-test('the guard takes a newly signed app, retries a bad copy after an hour, and never reverts', async () => {
+test('the guard takes a newly signed app, retries a bad copy after an hour, and never reverts', macOnly, async () => {
   const { updateFromApp } = await import('../products/linxiq-computer/vault-guard-install.js')
   const home = mkdtempSync(join(tmpdir(), 'guard-home-'))
   try {

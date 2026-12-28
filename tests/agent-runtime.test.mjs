@@ -37,7 +37,18 @@ function after(t, step) {
   }
   undone.get(t).push(step)
 }
-const folder = t => { const dir = mkdtempSync(join(tmpdir(), 'lxa-')); after(t, () => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })); return dir }
+async function removeTempDir(dir) {
+  for (let attempt = 0; attempt < 25; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      return
+    } catch (error) {
+      if (process.platform !== 'win32' || !['EPERM', 'EBUSY', 'ENOTEMPTY'].includes(error?.code) || attempt === 24) throw error
+      await delay(150)
+    }
+  }
+}
+const folder = t => { const dir = mkdtempSync(join(tmpdir(), 'lxa-')); after(t, () => removeTempDir(dir)); return dir }
 
 const posix = { skip: process.platform === 'win32' && 'the fake Agent is a script' }
 
