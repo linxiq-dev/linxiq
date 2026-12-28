@@ -36,13 +36,15 @@ const USER_ID = '22222222-2222-4222-8222-222222222222'
 const HOST = 'xiaoshuo.app.linxiq.cn:20444'
 
 function signAssertion(claims = {}) {
+  const now = Math.floor(Date.now() / 1000)
   const body = Buffer.from(JSON.stringify({
-    s: SERVICE_ID,
-    h: HOST,
-    u: USER_ID,
     v: 1,
-    e: Math.floor(Date.now() / 1000) + 60,
-    r: 'x',
+    sub: USER_ID,
+    svc: SERVICE_ID,
+    host: HOST,
+    via: 'session',
+    iat: now,
+    exp: now + 30,
     ...claims,
   })).toString('base64url')
   return `${body}.${sign(null, Buffer.from(body), privateKey).toString('base64url')}`
@@ -196,11 +198,14 @@ async function setupHarness(t, appHandler, { onUpgrade } = {}) {
 test('线协议编解码与边界校验：hello/ready/open/head/ack/end/cancel 与二进制 DATA 帧', () => {
   const hello = parseWorkbenchMessage(JSON.stringify({ t: 'hello', v: 1, ticket: 'x'.repeat(43) }))
   assert.equal(hello.t, 'hello')
-  const open = parseWorkbenchMessage(JSON.stringify({ t: 'open', id: 7, method: 'GET', path: '/ws', headers: [['upgrade', 'websocket']], upgrade: 'websocket' }))
+  const open = parseWorkbenchMessage(JSON.stringify({ t: 'open', id: 7, method: 'GET', path: '/ws', headers: [['upgrade', 'websocket']], upgrade: 'websocket', localPort: 3000 }))
   assert.equal(open.upgrade, 'websocket')
+  assert.equal(open.localPort, 3000)
+  assert.throws(() => parseWorkbenchMessage(JSON.stringify({ t: 'open', id: 1, method: 'GET', path: '/', headers: [], localPort: 0 })))
   assert.throws(() => parseWorkbenchMessage(JSON.stringify({ t: 'open', id: 1, method: 'GET', path: '//evil', headers: [] })))
   assert.throws(() => parseWorkbenchMessage(JSON.stringify({ t: 'ack', id: 1, n: WORKBENCH_WINDOW + 1 })))
   assert.throws(() => parseWorkbenchMessage(JSON.stringify({ t: 'hello', v: 1, ticket: 'short' })))
+  assert.equal(parseWorkbenchMessage(JSON.stringify({ t: 'hello', v: 1, ticket: 'lxq_dev_' + 'a'.repeat(43) })).t, 'hello')
 
   const payload = Buffer.from('hello workbench')
   const wire = encodeWorkbenchData(42, payload)
@@ -253,13 +258,14 @@ test('普通 HTTP GET/POST（含多值 Set-Cookie）、Range 206/416 与 HEAD �
   const conn = await h.waitConn(0)
   await h.handshake(conn)
 
-  // 1. POST /echo with body + multi-value Set-Cookie + inbound ack
+  // 1. POST /echo with body + multi-value Set-Cookie + inbound ack (with 1.0 open.localPort extension present)
   conn.sendJson({
     t: 'open',
     id: 1,
     method: 'POST',
     path: '/echo',
     headers: [['linxiq-assertion', signAssertion()], ['content-type', 'text/plain'], ['x-forwarded-for', '192.0.2.55']],
+    localPort: h.appPort,
   })
   const reqBody = Buffer.from('hello from visitor')
   conn.sendBinary(encodeWorkbenchData(1, reqBody))

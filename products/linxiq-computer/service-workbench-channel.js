@@ -18,7 +18,7 @@ import { connect as netConnect } from 'node:net'
 
 export const WORKBENCH_VERSION = 1
 export const WORKBENCH_PUBLISHER_PATH = '/_linxiq/publisher'
-export const WORKBENCH_PUBLISHER_HOST = 'publisher.app.linxiq.cn:20444'
+export const WORKBENCH_PUBLISHER_HOST = 'publisher.app.linxiq.com'
 export const WORKBENCH_CHUNK = 16 * 1024
 export const WORKBENCH_WINDOW = 64 * 1024
 export const WORKBENCH_QUEUE = 8 * 1024 * 1024
@@ -29,7 +29,8 @@ const AUTH_CLOSE_CODES = new Set([1008, 4001, 4003])
 const MAX_WS_HEAD_BYTES = 32 * 1024
 const HOP_HTTP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host'])
 const HOP_UPGRADE_DROP = new Set(['host', 'keep-alive', 'proxy-connection', 'te', 'trailer', 'transfer-encoding'])
-const TICKET_RE = /^[A-Za-z0-9_-]{43}$/
+/** 1.0 accepts the device token (`lxq_dev_…`, ~51 chars) as publisher hello.ticket; legacy 43-char tickets also parse. */
+const TICKET_RE = /^(?:[A-Za-z0-9_-]{43}|lxq_dev_[A-Za-z0-9_-]{16,120})$/
 const RTC_ID_RE = /^[A-Za-z0-9_-]{16,64}$/
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const METHOD_RE = /^[A-Z]{1,20}$/
@@ -79,9 +80,10 @@ export function parseWorkbenchMessage(bytes) {
       if (!onlyKeys(msg, ['t', 'v']) || msg.v !== WORKBENCH_VERSION) throw new TypeError('Invalid ready frame')
       return msg
     case 'open':
-      if (!onlyKeys(msg, ['t', 'id', 'method', 'path', 'headers', 'upgrade']) || !isUint32(msg.id) ||
+      if (!onlyKeys(msg, ['t', 'id', 'method', 'path', 'headers', 'upgrade', 'localPort']) || !isUint32(msg.id) ||
           typeof msg.method !== 'string' || !METHOD_RE.test(msg.method) || !workbenchPath(msg.path) ||
-          !validHeaders(msg.headers) || (msg.upgrade !== undefined && msg.upgrade !== 'websocket'))
+          !validHeaders(msg.headers) || (msg.upgrade !== undefined && msg.upgrade !== 'websocket') ||
+          (msg.localPort !== undefined && (!Number.isInteger(msg.localPort) || msg.localPort < 1 || msg.localPort > 65535)))
         throw new TypeError('Invalid open frame')
       return msg
     case 'head':

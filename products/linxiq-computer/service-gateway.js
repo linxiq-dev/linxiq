@@ -17,7 +17,9 @@ import { connect as tlsConnect } from 'node:tls'
 export const GATEWAY_PORTS = [47831, 47832, 47833]
 const HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade'])
 const SPKI_ED25519 = Buffer.from('302a300506032b6570032100', 'hex')
-const MAX_AHEAD_S = 120
+/** 1.0 assertions have a 30-second lifetime (services.ts ASSERTION_TTL_SECONDS); allow small clock skew. */
+const ASSERTION_TTL_S = 30
+const CLOCK_SKEW_S = 15
 
 /** The Worker's public key from its raw form (base64url, 32 bytes). */
 export function edgePublicKey(raw) {
@@ -32,23 +34,25 @@ export function edgePublicKey(raw) {
  */
 const refusedHeader = reason => ['unknown service', 'paused', 'revoked', 'wrong host'].includes(reason) ? { 'Linxiq-Refused': reason } : {}
 
-/** The claims of a valid assertion for a service this gateway serves, or the reason it is refused. */
+/** The claims of a valid 1.0 assertion for a service this gateway serves, or the reason it is refused. */
 export function checkAssertion(header, key, route, now = Date.now() / 1000) {
   const [body, signature] = String(header ?? '').split('.')
-  if (!body || !signature) return { refused: 'no assertion' }
+  if (!body || !signature || !key) return { refused: 'no assertion' }
   let claims
   try {
     if (!verify(null, Buffer.from(body), key, Buffer.from(signature, 'base64url'))) return { refused: 'bad signature' }
     claims = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'))
   } catch { return { refused: 'bad assertion' } }
-  if (typeof claims?.e !== 'number' || claims.e <= now || claims.e > now + MAX_AHEAD_S) return { refused: 'expired' }
-  const service = route(String(claims.s ?? ''))
-  if (!service) return { refused: 'unknown service' }
-  if (claims.h !== service.host) return { refused: 'wrong host' }
+  // 1.0 LinxiqAssertionClaims: { v:1, sub, svc, host, via, iat, exp } (seconds). `v` is the protocol version, not service.version.
+  if (claims?.v !== 1) return { refused: 'bad assertion' }
+  if (typeof claims.exp !== 'number' || typeof claims.iat !== 'number') return { refused: 'expired' }
+  if (claims.exp <= now - CLOCK_SKEW_S || claims.exp > now + ASSERTION_TTL_S + CLOCK_SKEW_S || claims.iat > now + CLOCK_SKEW_S) return { refused: 'expired' }
+  const service = route(String(claims.svc ?? ''))
+  if (!service || (service.id && service.id !== claims.svc)) return { refused: 'unknown service' }
+  const normHost = value => String(value ?? '').toLowerCase().replace(/:443$/, '')
+  if (service.host && normHost(claims.host) !== normHost(service.host)) return { refused: 'wrong host' }
   if (!service.active) return { refused: 'paused' }
-  if (typeof claims.v !== 'number' || claims.v < service.version) return { refused: 'revoked' }
-  if (service.userIds && !service.userIds.includes(claims.u)) return { refused: 'revoked' }
-  return { claims, service }
+  return { claims: { ...claims, u: claims.sub, g: claims.sub, k: claims.via === 'bearer' ? 'device' : claims.via === 'share_token' ? 'connector' : 'browser' }, service }
 }
 
 function page(res, status, title, text, headers = {}) {
@@ -101,10 +105,10 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     if (raw !== keyRaw) { key = raw ? edgePublicKey(raw) : undefined; keyRaw = raw }
     return key
   }
-  const track = (id, { v: version, u: userId }, closable) => {
+  const track = (id, { v: version, u: userId }, closable, serviceVersion) => {
     let set = open.get(id)
     if (!set) open.set(id, set = new Set())
-    const entry = { version, userId, closable }
+    const entry = { version: Number.isInteger(serviceVersion) ? serviceVersion : (Number.isInteger(version) ? version : 1), userId, closable }
     set.add(entry)
     return () => { set.delete(entry); if (!set.size) open.delete(id) }
   }
@@ -136,7 +140,7 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     try { onCall(service, claims) } catch { /* the record never breaks a request */ }
     // A service this computer answers itself (a stdio MCP server: service-stdio.js), not an address to forward to.
     if (service.handle) {
-      const untrack = track(service.id, claims, () => res.destroy())
+      const untrack = track(service.id, claims, () => res.destroy(), service.version)
       res.on('close', untrack)
       service.handle(req, res, claims)
       return
@@ -150,7 +154,7 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
       if (answer.headers['content-length'] === undefined) res.flushHeaders()
       answer.pipe(res)
     })
-    const untrack = track(service.id, claims, () => { upstream.destroy(); res.destroy() })
+    const untrack = track(service.id, claims, () => { upstream.destroy(); res.destroy() }, service.version)
     res.on('close', () => { untrack(); upstream.destroy() })
     upstream.on('error', error => page(res, 502, '应用没有响应', `电脑上的服务（${target.host}）没有响应：${error.code ?? error.message}`))
     req.pipe(upstream)
@@ -164,7 +168,7 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     if (service.handle) { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); return }
     const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80))
     const upstream = target.protocol === 'https:' ? tlsConnect({ host: target.hostname, port, servername: target.hostname, rejectUnauthorized: false }) : netConnect(port, target.hostname)
-    const untrack = track(service.id, claims, () => { upstream.destroy(); socket.destroy() })
+    const untrack = track(service.id, claims, () => { upstream.destroy(); socket.destroy() }, service.version)
     const close = () => { untrack(); upstream.destroy(); socket.destroy() }
     upstream.once(target.protocol === 'https:' ? 'secureConnect' : 'connect', () => {
       const headers = forwardHeaders(req, service, true)

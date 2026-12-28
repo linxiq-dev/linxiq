@@ -1,18 +1,17 @@
 /**
- * The service workbench on this computer: web services of this computer the person publishes (a name and a local
- * address), opened at `https://<slug>.app.linxiq.cn:20444/` after signing in to linxiq, shared from the workbench.
+ * The shared services on this computer (Linxiq 1.0 §11): HTTP/WS services of this computer published at
+ * `https://<slug><serviceHostSuffix>/` behind the Go data plane. MCP stdio publish and browser WebRTC direct are removed.
  *
- *   the list    <home>/services/<account>.json: each service's key, name, optional slug and target (only this computer
- *               sets targets), or the command of a stdio MCP server (service-stdio.js)
- *   the gateway service-gateway.js on 127.0.0.1: forwards a request only with a signed Ed25519 assertion for it
- *   the channel service-workbench-channel.js: outbound WSS to `wss://publisher.app.linxiq.cn:20444/_linxiq/publisher`
- *               with 16 KiB binary DATA frames, 64 KiB credit window, WS 101 tunneling and `rtc.*` WebRTC bridge
- *   direct      service-browser-direct.js (browser WebRTC DataChannel) + storage/service-peer.js (desktop LAN/P2P)
- *   the Server  PUT publisher / items, a long poll for changes (a visitor removed, paused), a heartbeat every 30 s
+ *   the list    <home>/services/<account>.json: key, name, target, localPort, slug, id, host and local-only options
+ *   the gateway service-gateway.js on 127.0.0.1: forwards a request only with a signed 1.0 Ed25519 assertion
+ *   the channel service-workbench-channel.js: outbound WSS to `wss://<publisherHost>/_linxiq/publisher`, where
+ *               `hello.ticket` is this computer's DeviceToken (`lxq_dev_…`, verified by data plane AuthDevice)
+ *   the Server  GET /api/v1/site (publisherHost, serviceHostSuffix, pluginLeasePublicKey); REST /api/v1/services;
+ *               a light poll of GET /api/v1/services every 15 s (paused/removed services close open streams here too)
  *
- * A target is this computer (127.0.0.1, localhost, ::1) or an address of its local network, never linxiq's own ports.
+ * A local `authorization` header for the upstream app is kept only on this computer and never sent to the Server.
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
@@ -22,9 +21,8 @@ import { createGateway } from './service-gateway.js'
 import { createWorkbenchChannel, WORKBENCH_PUBLISHER_HOST, WORKBENCH_PUBLISHER_PATH } from './service-workbench-channel.js'
 
 const BEAT_MS = 30_000
-const POLL_MS = 25_000
-const MEMBERSHIP_LEASE_MS = 60_000
-/** Services one computer publishes (the Server's limit too, besides the account's 20). */
+const SYNC_MS = 15_000
+/** Services one computer publishes locally (1.0 plan quota is enforced by the Server). */
 const MAX_SERVICES = 10
 /** How long the account's service hostnames are kept for the Agents' browser (agentOpenLink). */
 const HOSTS_TTL_MS = 60_000
@@ -39,15 +37,22 @@ const RESERVED_SLUGS = new Set([
   'colab', 'wsl-test', 'hub', 'dev', 'test', 'staging', 'd', 'publisher', 'ws',
 ])
 const MESSAGES = {
-  METHOD_NOT_FOUND: '这个灵栖服务器还没有开通服务工作台',
+  METHOD_NOT_FOUND: '这个灵栖服务器还没有开通共享服务',
   SERVICE_UNSUPPORTED: '只有登录了灵栖账号的电脑能发布服务',
-  SERVICE_LIMIT_REACHED: '已达到上限（每个账号最多 20 个服务、10 台发布的电脑）',
-  SERVICE_DEVICE_LIMIT_REACHED: '这台电脑已经发布了 10 个服务，先移除不用的再发布',
+  SERVICE_LIMIT_REACHED: '已达到套餐允许的服务数量上限',
+  SERVICE_LIMIT_EXCEEDED: '已达到套餐允许的服务数量上限',
+  SERVICE_DEVICE_LIMIT_REACHED: '这台电脑在本机最多登记 10 个服务，先移除不用的再发布',
   SERVICE_NOT_FOUND: '没有这个服务',
-  SERVICE_LOCAL_TARGET_REQUIRED: '这台服务器只能发布本机回环地址上的服务',
+  DEVICE_NOT_FOUND: '这台电脑的设备记录未找到，请重新登录灵栖',
+  SERVICE_LOCAL_TARGET_REQUIRED: '这里只能发布本机回环地址上的服务',
   SERVICE_TARGET_NOT_ALLOWED: '灵栖不允许发布这个转发目标',
-  SERVICE_SLUG_TAKEN: '这个域名前缀已被占用，请换一个',
+  SERVICE_SLUG_TAKEN: '这个域名前缀已被占用或已永久退役，请换一个',
+  SERVICE_SLUG_RESERVED: '这个域名前缀是系统保留字，请换一个',
   SERVICE_SLUG_INVALID: '域名前缀只能使用小写字母、数字和短横线（1-63 位）',
+  SERVICE_PAUSED: '这个服务已暂停',
+  SERVICE_PAUSED_BY_PLAN: '这个服务因套餐限制已暂停',
+  PRO_PLAN_REQUIRED: '外部分享链接需要 Pro 套餐',
+  INVALID_REQUEST: '发布参数不符合服务器要求',
   RATE_LIMITED: '操作太频繁，请稍后再试',
 }
 const fail = (message, code) => Object.assign(new Error(message), { code })
@@ -78,16 +83,37 @@ export function serviceAddress(text, { localOnly = false } = {}) {
   if (OWN_PORTS.has(port) && /^(?:127\.|localhost|\[::1\])/.test(url.hostname)) throw fail('这是灵栖自己用的端口，不能发布', 'INVALID_ARGUMENT')
   const entry = url.pathname + url.search + url.hash
   if (entry.length > 512 || /^\/_linxiq(?:\/|$)/i.test(url.pathname)) throw fail('这个页面地址太长，或者用了灵栖保留的路径', 'INVALID_ARGUMENT')
+  if (!entry.startsWith('/') || entry.startsWith('//') || /[\s\\\x00-\x1f\x7f]/.test(entry)) throw fail('入口路径格式不对（需以 / 开头且不含空白或反斜杠）', 'INVALID_ARGUMENT')
   return { target: `${url.protocol}//${url.host}`, ...(entry !== '/' ? { entry } : {}) }
 }
 
-/** A key the Server knows the service by: from its name, or a new one. */
+/** A local list key (kept for CLI / tray compatibility; the Server knows a service by its uuid `id`). */
 function keyFor(name, taken) {
   const base = String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'svc'
   for (let i = 1; ; i++) { const key = i === 1 ? base : `${base}-${i}`; if (!taken.has(key)) return key }
 }
 
-export function createServices({ home, direct, server, account, token, log = () => {}, fetch: request = globalThis.fetch,
+/** A subdomain slug valid for 1.0 (<=63 chars, not reserved); generated slugs carry a random tail to avoid retired-slug clashes. */
+function slugCandidate(label, explicit) {
+  if (explicit) return explicit
+  const ascii = String(label).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)
+  const prefix = ascii && !RESERVED_SLUGS.has(ascii) ? ascii : 'svc'
+  const value = `${prefix}-${randomBytes(2).toString('hex')}`
+  return value.length <= 63 && SERVICE_SLUG.test(value) ? value : `svc-${randomBytes(3).toString('hex')}`
+}
+
+function portOf(target) {
+  const url = new URL(target)
+  return Number(url.port || (url.protocol === 'https:' ? 443 : 80))
+}
+
+function dtoUrl(dto) {
+  if (!dto?.host) return undefined
+  const entry = typeof dto.entry === 'string' && dto.entry ? dto.entry : '/'
+  return `https://${dto.host}${entry}`
+}
+
+export function createServices({ home, direct, server, account, token, deviceId: deviceIdOf, log = () => {}, fetch: request = globalThis.fetch,
   WebSocketImpl, timing = {},
   /** Each visitor's request let in: the service's name and who called (the assertion), for the activity. */
   onCall = () => {},
@@ -95,24 +121,27 @@ export function createServices({ home, direct, server, account, token, log = () 
   onTurn = async () => ({ told: [] }),
   /** Why there is no Server to ask now (not signed in, signed out there, still connecting), in the person's words. */
   notReady = () => '这台电脑还没有登录灵栖账号' }) {
-  let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting, publishing = false
-  let membershipUntil = 0, membershipTimer
+  let items = [], publisher, loadedFrom, remote = new Map(), polling = false, beat, syncTimer, closed = false, starting, publishing = false
+  /** Server-known services missing from one sync so far (a single missed snapshot never deletes local state). */
+  const missingSince = new Map()
   /** The account's service hosts (agentOpenLink): { at, hosts }. */
   let accountHosts
   const health = new Map()
   /** Services that did not answer just now, by key: how often in a row, since when. And those whose turn is being told, or could not be. */
   const silent = new Map(), telling = new Set(), untold = new Set()
-  const times = { beat: BEAT_MS, ...timing }
-  let channel, publisherTicket
+  const times = { beat: BEAT_MS, sync: SYNC_MS, ...timing }
+  let channel
+  const currentDeviceId = () => {
+    try { return deviceIdOf?.() || undefined } catch { return undefined }
+  }
   const gateway = createGateway({
     edgeKey: () => publisher?.assertionPublicKey ?? publisher?.edgeKey,
     route: id => {
       for (const item of items) {
         const found = remote.get(item.key)
-        if (found?.id !== id) continue
-        return { id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), target: new URL(item.target), host: found.host, version: found.version,
-          userIds: found.userIds && (Date.now() < membershipUntil ? found.userIds : []),
-          active: !found.paused && !found.disabled && (found.target === undefined || found.target === item.target) }
+        if (!found || (found.id !== id && item.id !== id)) continue
+        return { id: found.id ?? id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), target: new URL(item.target), host: found.host, version: found.version,
+          active: found.status === 'active' && (found.localPort === undefined || item.localPort === undefined || found.localPort === item.localPort) }
       }
       return undefined
     },
@@ -129,8 +158,7 @@ export function createServices({ home, direct, server, account, token, log = () 
   function load() {
     const { list } = files()
     if (loadedFrom === list) return
-    loadedFrom = list; remote = new Map(); remoteVersion = -1
-    clearTimeout(membershipTimer); membershipUntil = 0
+    loadedFrom = list; remote = new Map(); missingSince.clear()
     try {
       const saved = JSON.parse(readFileSync(list, 'utf8'))
       items = Array.isArray(saved.items) ? saved.items.filter(item => typeof item?.key === 'string' && typeof item.target === 'string' && !item.command) : []
@@ -150,81 +178,59 @@ export function createServices({ home, direct, server, account, token, log = () 
     let response
     try {
       response = await request(new URL(path, base), {
-        method, headers: { authorization: `Bearer ${access}`, ...(body ? { 'content-type': 'application/json' } : {}) },
-        ...(body ? { body: JSON.stringify(body) } : {}), ...(signal && { redirect: 'error' }), signal: AbortSignal.any([AbortSignal.timeout(wait ? wait + 15_000 : 30_000), ...(signal ? [signal] : [])]),
+        method, headers: { authorization: `Bearer ${access}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}), ...(signal && { redirect: 'error' }), signal: AbortSignal.any([AbortSignal.timeout(wait ?? 30_000), ...(signal ? [signal] : [])]),
       })
     } catch (error) { throw fail(`连不上灵栖服务器（${error.cause?.code ?? error.name}）`, 'UNAVAILABLE') }
     const data = await response.json().catch(() => ({}))
-    if (!response.ok) { const code = data?.error?.code ?? `HTTP_${response.status}`; throw fail(MESSAGES[code] ?? `灵栖服务器拒绝了请求（${code}）`, code) }
+    if (!response.ok) {
+      const code = data?.error?.code ?? (response.status === 404 ? 'SERVICE_NOT_FOUND' : `HTTP_${response.status}`)
+      throw fail(MESSAGES[code] ?? `灵栖服务器拒绝了请求（${data?.error?.message ? `${data.error.message} ` : ''}${code}）`, code)
+    }
     return data
   }
 
-  function extractPublisherAuth(answer) {
-    const publisherHost = answer.publisherHost ?? WORKBENCH_PUBLISHER_HOST
-    const publisherUrl = answer.publisherUrl ?? `wss://${publisherHost}${WORKBENCH_PUBLISHER_PATH}`
-    const rawTicket = typeof answer.ticket === 'string' ? answer.ticket : undefined
-    const expiresAt = Number(answer.expiresAt ?? (Date.now() + 60_000))
-    const assertionPublicKey = answer.assertionPublicKey ?? answer.edgeKey
-    return {
-      publisherUrl,
+  /** Reads publisher coordinates & the Ed25519 assertion public key from 1.0 GET /api/v1/site. No ticket is minted or stored. */
+  async function refreshSite() {
+    const answer = await call('GET', '/api/v1/site')
+    let publisherHost = answer.publisherHost || publisher?.publisherHost
+    if (!publisherHost) {
+      const host = (() => { try { return new URL(server()).hostname.toLowerCase() } catch { return '' } })()
+      publisherHost = host.startsWith('dev.') ? 'publisher.dev-app.linxiq.com' : WORKBENCH_PUBLISHER_HOST
+    }
+    const hostSuffix = answer.serviceHostSuffix || answer.hostSuffix || publisher?.hostSuffix
+    const assertionPublicKey = answer.pluginLeasePublicKey || answer.assertionPublicKey || publisher?.assertionPublicKey
+    const nextPub = {
       publisherHost,
-      hostSuffix: answer.hostSuffix,
-      assertionPublicKey,
-      ticket: rawTicket,
-      expiresAt,
+      publisherUrl: answer.publisherUrl || `wss://${publisherHost}${WORKBENCH_PUBLISHER_PATH}`,
+      ...(hostSuffix ? { hostSuffix } : {}),
+      ...(assertionPublicKey ? { assertionPublicKey } : {}),
     }
+    if (JSON.stringify(nextPub) !== JSON.stringify(publisher)) { publisher = nextPub; save() }
+    return publisher
   }
 
-  function applyPublisherAuth(answer) {
-    const auth = extractPublisherAuth(answer)
-    publisher = {
-      ...(auth.assertionPublicKey ? { assertionPublicKey: auth.assertionPublicKey } : publisher?.assertionPublicKey ? { assertionPublicKey: publisher.assertionPublicKey } : {}),
-      ...(auth.hostSuffix ? { hostSuffix: auth.hostSuffix } : publisher?.hostSuffix ? { hostSuffix: publisher.hostSuffix } : {}),
-      publisherHost: auth.publisherHost,
-      publisherUrl: auth.publisherUrl,
-    }
-    publisherTicket = auth.ticket ? { ticket: auth.ticket, expiresAt: auth.expiresAt, url: auth.publisherUrl } : undefined
-    save()
-    return auth
-  }
-
-  async function refreshPublisher(port) {
-    const answer = await call('PUT', '/api/v1/services/publisher?memberSessions=1', { gatewayPort: port })
-    return applyPublisherAuth(answer)
-  }
-
-  async function fetchWorkbenchTicket() {
-    const answer = await call('POST', '/api/v1/services/workbench-ticket', {})
-    return applyPublisherAuth(answer)
-  }
-
-  /** Gateway, outbound workbench publisher channel, and the Server's record of this computer. */
+  /** Local gateway, then the outbound publisher WSS channel authenticated by the DeviceToken. */
   function ensure() {
     return starting ??= (async () => {
-      const port = await gateway.listen()
-      await refreshPublisher(port)
+      await gateway.listen()
+      if (!publisher?.publisherUrl || !publisher?.assertionPublicKey) await refreshSite()
+      else await refreshSite().catch(error => log(`services: site refresh: ${error.message}`))
       openChannel()
       startLoops()
     })().finally(() => { starting = undefined })
   }
 
   function openChannel() {
-    if (channel || !publisherTicket) return
+    if (channel || !publisher?.publisherUrl) return
     channel = createWorkbenchChannel({
       url: () => publisher?.publisherUrl,
       gatewayPort: () => gateway.port,
       ...(WebSocketImpl ? { WebSocketImpl } : {}),
       log,
       timing,
-      ticket: async fresh => {
-        const current = publisherTicket
-        publisherTicket = undefined
-        if (!fresh && current && current.expiresAt - Date.now() > 5_000) return current
-        await fetchWorkbenchTicket()
-        const next = publisherTicket
-        publisherTicket = undefined
-        return next
-      },
+      // Go data plane verifies hello.ticket via AuthDevice(DeviceToken): always hand it the current DeviceToken.
+      ticket: async () => ({ ticket: await token(), url: publisher?.publisherUrl }),
     })
     channel.start()
   }
@@ -232,55 +238,82 @@ export function createServices({ home, direct, server, account, token, log = () 
     channel?.stop(); channel = undefined
   }
 
-  function applyRemote(view) {
-    if (view?.assertionPublicKey || view?.publisherUrl || view?.hostSuffix || view?.publisherHost) {
-      const nextPub = {
-        ...(publisher ?? {}),
-        ...(view.assertionPublicKey ? { assertionPublicKey: view.assertionPublicKey } : {}),
-        ...(view.hostSuffix ? { hostSuffix: view.hostSuffix } : {}),
-        ...(view.publisherHost ? { publisherHost: view.publisherHost } : {}),
-        ...(view.publisherUrl ? { publisherUrl: view.publisherUrl } : {}),
-      }
-      if (JSON.stringify(nextPub) !== JSON.stringify(publisher)) {
-        publisher = nextPub
-        save()
-      }
-    }
-    const next = new Map((view.items ?? []).map(item => [item.key, item]))
-    clearTimeout(membershipTimer)
-    membershipUntil = Date.now() + MEMBERSHIP_LEASE_MS
-    if ([...next.values()].some(item => item.userIds)) {
-      membershipTimer = setTimeout(() => {
-        for (const item of remote.values()) if (item.userIds) gateway.keepUsers(item.id, [])
-      }, MEMBERSHIP_LEASE_MS).unref()
-    }
-    for (const [key, before] of remote) {
-      const after = next.get(key)
-      // Access taken away there (a visitor removed, paused, stopped): connections let in before end now.
-      if (!after || after.version > before.version || after.paused || after.disabled) if (before.id) gateway.revoke(before.id, after && !after.paused && !after.disabled ? after.version : Infinity)
-      if (after?.userIds) gateway.keepUsers(after.id, after.userIds)
-    }
-    remote = next; remoteVersion = view.version ?? remoteVersion
-    // Removed in the workbench: gone here too (not one just published, which an answer from before may not list yet).
-    const kept = items.filter(item => !item.id || next.has(item.key) || Date.now() - (item.at ?? 0) < 60_000)
-    if (kept.length !== items.length) {
-      for (const item of items) if (!kept.includes(item)) log(`services: ${item.name} was removed in the workbench`)
-      items = kept; save()
+  function toRemote(dto, key) {
+    return {
+      id: dto.id,
+      key,
+      slug: dto.slug,
+      host: dto.host,
+      localPort: dto.localPort,
+      url: dtoUrl(dto),
+      version: dto.version,
+      status: dto.status ?? 'active',
+      paused: dto.status === 'paused',
+      disabled: dto.status === 'paused_by_plan' || (dto.status !== undefined && dto.status !== 'active' && dto.status !== 'paused'),
     }
   }
 
-  async function poll() {
-    if (polling) return
-    polling = true
-    while (!closed && items.length) {
-      try {
-        const accountFile = loadedFrom
-        const view = await call('GET', `/api/v1/services/device?wait=${POLL_MS}&version=${remoteVersion}`, undefined, { wait: POLL_MS })
-        if (accountFile === files().list) applyRemote(view)
+  function applyRemote(dtos) {
+    const beforeJson = JSON.stringify(items)
+    const next = new Map()
+    const usedKeys = new Set(items.map(item => item.key))
+    const me = currentDeviceId()
+    const mine = (dtos ?? []).filter(dto => dto?.id && (me ? dto.deviceId === me || items.some(it => it.id === dto.id) : items.some(it => it.id === dto.id)))
+    for (const dto of mine) {
+      const existing = items.find(it => it.id === dto.id) ?? items.find(it => dto.slug && it.slug === dto.slug)
+      const key = existing?.key ?? keyFor(dto.name || dto.slug || 'svc', usedKeys)
+      usedKeys.add(key)
+      next.set(key, toRemote(dto, key))
+      if (!existing) {
+        // Published on the web console for this device (or restored): know its local port so this gateway can serve it.
+        items.push({ key, name: dto.name ?? dto.slug ?? key, target: `http://127.0.0.1:${dto.localPort}`, localPort: dto.localPort, id: dto.id, slug: dto.slug, host: dto.host, url: dtoUrl(dto), at: Date.now() })
+      } else {
+        if (existing.localPort !== dto.localPort) {
+          // Upstream port changed on the Server: follow it when we forwarded to loopback already.
+          try { if (new URL(existing.target).hostname === '127.0.0.1' || new URL(existing.target).hostname === 'localhost') existing.target = `http://127.0.0.1:${dto.localPort}` } catch { /* keep */ }
+          existing.localPort = dto.localPort
+        }
+        existing.host = dto.host
+        existing.slug = dto.slug
+        existing.url = dtoUrl(dto)
+        existing.version = dto.version
+        existing.paused = dto.status !== 'active'
       }
-      catch (error) { log(`services: ${error.message}`); await new Promise(resolve => setTimeout(resolve, 10_000).unref?.()) }
     }
-    polling = false
+    for (const [key, before] of remote) {
+      const after = next.get(key)
+      // Paused, removed, or version changed (config edited): connections let in before end now.
+      if (!after || after.status !== 'active') { if (before.id) gateway.revoke(before.id, Infinity) }
+      else if (after.version !== before.version) gateway.revoke(before.id, after.version)
+    }
+    remote = next
+    // Removed on the Server: gone here too after two consecutive syncs confirm it (a single snapshot never deletes it).
+    // (`publish` only records item.id after the Server's POST/PATCH response, so a later GET /api/v1/services is ordered after it.)
+    for (const key of next.keys()) missingSince.delete(key)
+    const kept = []
+    for (const item of items) {
+      if (!item.id || next.has(item.key)) { kept.push(item); continue }
+      const misses = (missingSince.get(item.key) ?? 0) + 1
+      if (misses < 2) { missingSince.set(item.key, misses); kept.push(item); continue }
+      log(`services: ${item.name} was removed on the Server`)
+      gateway.revoke(item.id, Infinity)
+      remote.delete(item.key)
+      missingSince.delete(item.key)
+    }
+    items = kept
+    if (JSON.stringify(items) !== beforeJson) save()
+  }
+
+  async function syncFromServer() {
+    if (polling || closed) return
+    polling = true
+    try {
+      const accountFile = loadedFrom
+      const list = await call('GET', '/api/v1/services')
+      if (accountFile === files().list) applyRemote(list?.items ?? [])
+    } catch (error) {
+      if (!closed) log(`services: sync: ${error.message}`)
+    } finally { polling = false }
   }
 
   function check(item) {
@@ -298,7 +331,6 @@ export function createServices({ home, direct, server, account, token, log = () 
     const results = await Promise.all(items.map(async item => [item.key, await check(item)]))
     for (const [key, result] of results) health.set(key, result)
     for (const item of items) void turn(item, results.find(([key]) => key === item.key)?.[1])
-    await call('POST', '/api/v1/services/heartbeat', { items: results.map(([key, result]) => ({ key, ...result })) }).catch(error => log(`services: heartbeat: ${error.message}`))
   }
   /**
    * One look may come while an app starts again; after the second it is down. Kept with the service, so that a restart of
@@ -333,21 +365,24 @@ export function createServices({ home, direct, server, account, token, log = () 
     } finally { telling.delete(item.key) }
   }
   function startLoops() {
-    void poll()
-    if (!beat) { beat = setInterval(() => void heartbeat(), times.beat); beat.unref?.(); void heartbeat() }
+    if (syncTimer) return
+    syncTimer = setInterval(() => void syncFromServer(), times.sync); syncTimer.unref?.()
+    if (beat) return
+    beat = setInterval(() => void heartbeat(), times.beat); beat.unref?.(); void heartbeat()
   }
   function stopAll() {
-    clearTimeout(membershipTimer); membershipUntil = 0
-    closeChannel(); publisherTicket = undefined
+    closeChannel()
     gateway.close()
     clearInterval(beat); beat = undefined
+    clearInterval(syncTimer); syncTimer = undefined
   }
 
   /**
-   * Publishes (or updates) an HTTP/WS shared service (`name`, `url`, optional `slug`).
-   * Linxiq 1.0 (§11.2): MCP stdio publish and browser WebRTC direct are retired.
+   * Publishes (or updates) an HTTP/WS shared service: `name` plus `url` (or `localPort` + optional `entry`), optional `slug`.
+   * Linxiq 1.0: POST /api/v1/services {deviceId, slug, name, localPort, entry?} and PATCH /api/v1/services/:id
+   * {name?, localPort?, entry?, status?} (strict schema: never send slug on PATCH, never send target/by/command).
    */
-  async function publish({ name, url, key, slug, authorization } = {}, { localOnly, submit = call, by } = {}) {
+  async function publish({ name, url, localPort: localPortArg, key, slug, entry: entryArg, authorization } = {}, { localOnly, submit = call, by } = {}) {
     if (publishing) throw fail('正在发布另一项服务，请稍后再试', 'SERVICE_PUBLISH_BUSY')
     load()
     const label = String(name ?? '').trim()
@@ -355,8 +390,17 @@ export function createServices({ home, direct, server, account, token, log = () 
     const chosenSlug = normalizeServiceSlug(slug)
     if (authorization !== undefined && authorization !== null && authorization !== ''
       && (typeof authorization !== 'string' || authorization.length > 4096 || /[\0\r\n]/.test(authorization))) throw fail('Authorization 要写在一行里（不超过 4096 个字）', 'INVALID_ARGUMENT')
-    const { target, entry } = serviceAddress(url, { localOnly })
-    let item = items.find(other => (key && other.key === key) || other.name === label)
+    let sourceUrl = url
+    if ((sourceUrl === undefined || sourceUrl === null || sourceUrl === '') && localPortArg !== undefined) {
+      const portNum = Number(localPortArg)
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) throw fail('端口要是 1 到 65535 的整数', 'INVALID_ARGUMENT')
+      const suffix = entryArg !== undefined && entryArg !== '' ? String(entryArg) : '/'
+      sourceUrl = `http://127.0.0.1:${portNum}${suffix.startsWith('/') ? suffix : '/' + suffix}`
+    }
+    if (!sourceUrl) throw fail('请给服务地址（如 http://127.0.0.1:3000）或本机端口 localPort', 'INVALID_ARGUMENT')
+    const { target, entry } = serviceAddress(sourceUrl, { localOnly: localOnly || localPortArg !== undefined })
+    const localPort = portOf(target)
+    let item = items.find(other => (key && (other.key === key || other.id === key)) || other.name === label)
     if (!item) {
       if (items.length >= MAX_SERVICES) throw fail(MESSAGES.SERVICE_DEVICE_LIMIT_REACHED, 'SERVICE_DEVICE_LIMIT_REACHED')
       item = { key: keyFor(label, new Set(items.map(other => other.key))), name: label, target, ...(by ? { by } : {}) }
@@ -366,23 +410,56 @@ export function createServices({ home, direct, server, account, token, log = () 
     try {
       await ensure()
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
-      const effectiveSlug = chosenSlug ?? item.slug
-      const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target, ...(effectiveSlug ? { slug: effectiveSlug } : {}), ...(entry ? { entry } : {}), ...(item.by ? { by: item.by } : {}) })
+      const devId = currentDeviceId()
+      const unwrap = answer => answer?.service ?? answer
+      let dto
+      let updatedExisting = false
+      if (item.id) {
+        // patchServiceSchema is .strict(): only name, localPort, entry, status.
+        try {
+          dto = unwrap(await submit('PATCH', `/api/v1/services/${encodeURIComponent(item.id)}`, { name: label, localPort, entry: entry ?? '/', status: 'active' }))
+          updatedExisting = Boolean(dto?.id)
+        } catch (error) {
+          if (error.code !== 'SERVICE_NOT_FOUND' && error.code !== 'HTTP_404') throw error
+        }
+      }
+      if (!updatedExisting) {
+        if (!devId) throw fail('这台电脑的设备 ID 还没准备好，请稍后再试', 'SERVICE_UNSUPPORTED')
+        for (let attempt = 0; ; attempt++) {
+          const candidateSlug = attempt === 0 && item.slug && item.id === undefined && slug === undefined ? item.slug : slugCandidate(label, chosenSlug)
+          try {
+            dto = unwrap(await submit('POST', '/api/v1/services', { deviceId: devId, slug: candidateSlug, name: label, localPort, entry: entry ?? '/' }))
+            break
+          } catch (error) {
+            if (chosenSlug || error.code !== 'SERVICE_SLUG_TAKEN' || attempt >= 3) {
+              if (!chosenSlug && error.code === 'SERVICE_SLUG_TAKEN') throw fail('自动生成的域名前缀冲突，请换一个 slug 重试', 'SERVICE_SLUG_TAKEN')
+              throw error
+            }
+          }
+        }
+      }
+      if (!dto || typeof dto.id !== 'string' || typeof dto.host !== 'string') throw fail('服务器返回的服务信息不完整', 'SERVICE_UNSUPPORTED')
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
-      if (item.id && item.target !== target) gateway.revoke(item.id)
-      Object.assign(item, { name: label, target, id: published.id, host: published.host, url: published.url, at: Date.now() })
-      const resolvedSlug = published.slug ?? effectiveSlug
-      if (resolvedSlug) item.slug = resolvedSlug
-      else delete item.slug
-      if (entry) item.entry = entry
+      const prevTarget = item.target, prevPort = item.localPort
+      Object.assign(item, { name: dto.name ?? label, target, localPort: dto.localPort ?? localPort, id: dto.id, host: dto.host, url: dtoUrl(dto) ?? item.url, at: Date.now() })
+      if (prevTarget !== item.target && item.id) gateway.revoke(item.id, Infinity)
+      else if (prevPort && prevPort !== item.localPort) gateway.revoke(item.id, Infinity)
+      if (dto.slug) item.slug = dto.slug
+      if (item.entry) {
+        // item.entry reflects what the visitor lands on; dto.entry is authoritative from the Server.
+        if (dto.entry && dto.entry !== '/') item.entry = dto.entry
+        else delete item.entry
+      } else if (dto.entry && dto.entry !== '/') item.entry = dto.entry
       else delete item.entry
+      item.paused = dto.status !== 'active'
       delete item.directPaths
       delete item.command
       delete item.cwd
       if (typeof authorization === 'string' && authorization) item.authorization = authorization
       else if (authorization === '' || authorization === null) delete item.authorization
+      if (by) item.by = by
       if (!items.includes(item)) items.push(item)
-      remote.set(item.key, published)
+      remote.set(item.key, toRemote(dto, item.key))
       save()
       startLoops()
       void heartbeat()
@@ -394,12 +471,15 @@ export function createServices({ home, direct, server, account, token, log = () 
   }
 
   /** by: who removes it here when not the person at this computer (an Agent's link_services, the command line). */
-  async function remove(which, { by } = {}) {
+  async function remove(which, { by: _by } = {}) {
     load()
-    const item = items.find(entry => entry.key === which || entry.name === which || entry.id === which)
+    const item = items.find(entry => entry.key === which || entry.name === which || entry.id === which || entry.slug === which)
     if (!item) throw fail('没有这个服务', 'SERVICE_NOT_FOUND')
-    try { await call('DELETE', `/api/v1/services/items/${item.key}`, by ? { by } : undefined) } catch (error) { if (error.code !== 'SERVICE_NOT_FOUND') throw error }
-    if (item.id) gateway.revoke(item.id)
+    if (item.id) {
+      try { await call('DELETE', `/api/v1/services/${encodeURIComponent(item.id)}`) }
+      catch (error) { if (error.code !== 'SERVICE_NOT_FOUND' && error.code !== 'HTTP_404' && error.code !== 'HTTP_405') throw error }
+    }
+    if (item.id) gateway.revoke(item.id, Infinity)
     items = items.filter(entry => entry !== item); remote.delete(item.key); health.delete(item.key)
     save()
     if (!items.length) stopAll()
@@ -408,26 +488,33 @@ export function createServices({ home, direct, server, account, token, log = () 
 
   async function setPaused(which, paused, { submit = call } = {}) {
     load()
-    const item = items.find(entry => entry.key === which || entry.name === which || entry.id === which)
+    const item = items.find(entry => entry.key === which || entry.name === which || entry.id === which || entry.slug === which)
     if (!item) throw fail('没有这个服务', 'SERVICE_NOT_FOUND')
-    const saved = await submit('PATCH', `/api/v1/services/items/${item.key}`, { paused })
-    remote.set(item.key, saved)
-    if (paused) gateway.revoke(saved.id)
+    if (!item.id) throw fail('这个服务还没有在服务器上发布完成', 'SERVICE_NOT_FOUND')
+    const answer = await submit('PATCH', `/api/v1/services/${encodeURIComponent(item.id)}`, { status: paused ? 'paused' : 'active' })
+    const dto = answer?.service ?? answer
+    const entry = dto?.id ? toRemote(dto, item.key) : toRemote({ id: item.id, slug: item.slug, host: item.host, localPort: item.localPort, version: (remote.get(item.key)?.version ?? 1) + 1, status: paused ? 'paused' : 'active', entry: item.entry ?? '/' }, item.key)
+    item.paused = paused
+    remote.set(item.key, entry)
+    if (paused) gateway.revoke(item.id, Infinity)
+    save()
     return view(item)
   }
 
-  /** How visitors reach this computer now: its workbench channel or not yet connected. */
+  /** How visitors reach this computer now: its publisher tunnel or not yet connected. */
   function reach() {
     return channel?.status().connected ? 'workbench' : 'none'
   }
 
   function view(item) {
     const found = remote.get(item.key), checked = health.get(item.key)
-    const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : reach() !== 'none' ? 'online' : 'connecting'
+    const pausedByPlan = found?.status === 'paused_by_plan'
+    const status = !item.id ? 'pending' : pausedByPlan || found?.disabled ? 'disabled' : found?.paused || item.paused ? 'paused' : checked && !checked.ok ? 'app-down' : reach() !== 'none' ? 'online' : 'connecting'
     const slug = item.slug ?? found?.slug
-    return { key: item.key, name: item.name, target: item.target, ...(slug ? { slug } : {}), ...(item.entry ? { entry: item.entry } : {}),
+    return { id: item.id, key: item.key, name: item.name, target: item.target, localPort: item.localPort ?? (item.target ? portOf(item.target) : undefined), ...(slug ? { slug } : {}), ...(item.entry ? { entry: item.entry } : {}),
       ...(item.authorization ? { authorization: true } : {}),
-      ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
+      ...(item.host ?? found?.host ? { host: item.host ?? found?.host } : {}),
+      ...(item.url || found?.url ? { url: item.url ?? found?.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
       ...(item.by ? { by: item.by } : {}) }
   }
 
@@ -442,33 +529,29 @@ export function createServices({ home, direct, server, account, token, log = () 
     remove,
     setPaused,
     /**
-     * The 打开 button: a one-use link (POST /api/v1/workbench/open) that lets this computer's browser into the service
-     * without the web sign-in; undefined when the Server gave something else.
+     * The 打开 button (1.0): open the service's https address directly; the Go data plane answers an unauthenticated
+     * browser with 303 to `<RemoteOrigin>/app/service-enter` (one-time enter code + subdomain session cookie, §11).
      */
     async openLink(url) {
-      const address = new URL(url), asked = address.pathname + address.search + address.hash
-      const host = address.host.toLowerCase()
-      const { url: link } = asked === '/' ? await call('POST', '/api/v1/workbench/open', { host })
-        : await call('POST', '/api/v1/workbench/open', { host, page: asked })
-          .catch(error => { if (error.code === 'INVALID_MESSAGE') return call('POST', '/api/v1/workbench/open', { host }); throw error })
-      let page
-      try { page = new URL(link) } catch { page = undefined }
-      if (page && (page.protocol === 'https:' || page.origin === new URL(server()).origin) && page.pathname === '/app/service-open'
-        && /^#[A-Za-z0-9_-]{43}$/.test(page.hash)) return page.href
-      log('services: open link: the Server answered something else')
-      return undefined
+      let address
+      try { address = new URL(String(url)) } catch { return undefined }
+      if (address.protocol !== 'https:' || !address.host) return undefined
+      return address.href
     },
     /**
-     * An Agent's browser here opening `url`: a one-use link when it is one of the account's services (its own or one
-     * shared with it; hosts read from the workbench at most once a minute), else undefined.
+     * An Agent's browser here opening `url`: the service's https address when it belongs to the account (its own or
+     * shared with it via a team; hosts read from GET /api/v1/services at most once a minute), else undefined.
      */
     async agentOpenLink(url) {
       let address
       try { address = new URL(String(url)) } catch { return undefined }
       if (address.protocol !== 'https:') return undefined
       if (!accountHosts || Date.now() - accountHosts.at > HOSTS_TTL_MS) {
-        const list = await call('GET', '/api/v1/workbench/services')
-        const hosts = [...(list.items ?? []), ...(list.shared ?? [])].flatMap(item => { try { return [new URL(item.url).host.toLowerCase()] } catch { return [] } })
+        const list = await call('GET', '/api/v1/services')
+        const hosts = (list.items ?? []).flatMap(item => {
+          if (item.host) return [String(item.host).toLowerCase()]
+          try { return [new URL(item.url).host.toLowerCase()] } catch { return [] }
+        })
         accountHosts = { at: Date.now(), hosts: new Set(hosts) }
       }
       if (!accountHosts.hosts.has(address.host.toLowerCase())) return undefined
@@ -480,6 +563,7 @@ export function createServices({ home, direct, server, account, token, log = () 
       return {
         items: items.map(view),
         reach: reach(),
+        gatewayPort: gateway.port,
         channel: channel?.status() ?? { running: false, connected: false, activeStreams: 0, queuedBytes: 0 },
         ...(publisher?.hostSuffix ? { hostSuffix: publisher.hostSuffix } : {}),
       }
@@ -492,7 +576,7 @@ export function createServices({ home, direct, server, account, token, log = () 
       return items.filter(item => item.url).map(item => ({ name: item.name, url: item.url, status: view(item).status }))
     },
     close() { closed = true; stopAll() },
-    /** Forgets this account's local service list (the Server's directory is changed in the workbench). */
+    /** Forgets this account's local service list (the Server's services are unchanged). */
     forget() { stopAll(); const { list, legacyTunnel } = files(); rmSync(list, { force: true }); rmSync(legacyTunnel, { force: true }); loadedFrom = undefined; load() },
     exists: () => existsSync(files().list),
   }

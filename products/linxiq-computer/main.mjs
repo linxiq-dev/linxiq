@@ -1998,8 +1998,8 @@ async function start() {
       await held('command.each', asks(await who(), `要在 ${settings.name || defaultName()} 上运行一条命令`), [...(typeof args.description === 'string' ? [`用来做什么：${args.description.slice(0, 300)}（它自己说的）`] : []), '你在这台电脑的设置里打开了“每条命令都问我”，所以来问你。同意只管这一条。'], peer, command)
     }
   }
-  // The service workbench (services.js): web services of this computer, opened via domestic `*.app.linxiq.cn:20444`.
-  services = createServices({ direct: url => storage.direct(url),
+  // The service workbench (services.js): 1.0 HTTP/WS shared services via Go data plane publisher tunnel.
+  services = createServices({ direct: url => storage.direct(url), deviceId: () => hostId,
     onCall: (name, claims) => serviceCalls.count(name, claims), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line),
     // Three states the person (or an Agent) tells apart: not signed in, signed out there, still connecting.
