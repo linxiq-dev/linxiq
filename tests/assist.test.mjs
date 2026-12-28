@@ -130,7 +130,11 @@ test('被控端 1.0：device_code 临时密码懒生成、0600 本地保存、�
   assert.equal(host.status().code, '482913576')
   assert.equal(host.status().codeText, formatCode('482913576'))
   assert.equal(host.status().password.ready, true)
-  assert.equal((await stat(join(home, 'assist', 'password.json'))).mode & 0o777, 0o600)
+  if (process.platform !== 'win32') {
+    assert.equal((await stat(join(home, 'assist', 'password.json'))).mode & 0o777, 0o600)
+  } else {
+    assert.ok((await stat(join(home, 'assist', 'password.json'))).size > 0)
+  }
   assert.ok(!JSON.stringify(host.status()).includes(first), 'plaintext temp password never appears in status()')
 
   // Non-strict fields never reach POST /grants; strict schema keys only.

@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { build } from 'esbuild'
 import { loadCore, makeSimBroker, startLocalHub, createHotLink, until } from './helpers/hot-failover-harness.mjs'
@@ -72,7 +72,7 @@ test('LinkController forwards clientVersion to ClientServerApi instead of leakin
   })
   const modPath = join(dir, 'controller.mjs')
   await writeFile(modPath, result.outputFiles[0].text)
-  const { LinkController } = await import(modPath)
+  const { LinkController } = await import(pathToFileURL(modPath).href)
   const logger = { info() {}, warn() {}, error() {}, debug() {} }
   const controller = new LinkController({
     home: join(dir, 'home'), server: 'http://127.0.0.1:9', name: 'test', logger,

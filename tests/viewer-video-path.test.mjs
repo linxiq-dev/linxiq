@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -27,10 +29,52 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
 })
 `
 
+const WINDOW_CS = `using System;
+using System.Text.RegularExpressions;
+class Program {
+  static void Main() {
+    string line;
+    var genRe = new Regex("\\"generation\\"\\\\s*:\\\\s*(\\\\d+)");
+    while ((line = Console.ReadLine()) != null) {
+      var m = genRe.Match(line);
+      var gen = m.Success ? m.Groups[1].Value : "0";
+      if (line.Contains("\\"type\\":\\"init\\"") || line.Contains("\\"type\\": \\"init\\"")) {
+        Console.WriteLine("{\\"type\\":\\"offer\\",\\"generation\\":" + gen + ",\\"sdp\\":\\"offer-gen-" + gen + "\\"}");
+        Console.Out.Flush();
+      } else if (line.Contains("\\"type\\":\\"answer\\"") || line.Contains("\\"type\\": \\"answer\\"")) {
+        Console.WriteLine("{\\"type\\":\\"milestone\\",\\"stage\\":\\"presented\\",\\"generation\\":" + gen + "}");
+        Console.Out.Flush();
+      }
+    }
+  }
+}
+`
+
+let winBinaryPromise
+async function makeWindowBinary(dir) {
+  if (process.platform !== 'win32') {
+    const binary = join(dir, 'view-window')
+    await writeFile(binary, WINDOW_SCRIPT, { mode: 0o700 })
+    return binary
+  }
+  winBinaryPromise ??= (async () => {
+    const compiler = join(process.env.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')
+    if (!existsSync(compiler)) throw new Error('csc.exe not found for Windows fake viewer binary')
+    const csDir = await mkdtemp(join(tmpdir(), 'lxq-viewer-bin-'))
+    const csPath = join(csDir, 'view-window.cs')
+    const exePath = join(csDir, 'view-window.exe')
+    await writeFile(csPath, WINDOW_CS)
+    const res = spawnSync(compiler, ['/nologo', '/target:exe', `/out:${exePath}`, csPath], { encoding: 'utf8' })
+    if (res.status !== 0) throw new Error(`csc.exe failed: ${res.stderr || res.stdout}`)
+    process.once('exit', () => { rm(csDir, { recursive: true, force: true }).catch(() => {}) })
+    return exePath
+  })()
+  return winBinaryPromise
+}
+
 async function openTestSession(t, { onRtcOpen, mode = 'LAN' } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'lxq-viewer-path-'))
-  const binary = join(dir, 'view-window')
-  await writeFile(binary, WINDOW_SCRIPT, { mode: 0o700 })
+  const binary = await makeWindowBinary(dir)
 
   const previousEnv = { LINXIQ_VIEW_BIN: process.env.LINXIQ_VIEW_BIN, LINXIQ_VIEW_STANDBY: process.env.LINXIQ_VIEW_STANDBY }
   process.env.LINXIQ_VIEW_BIN = binary
