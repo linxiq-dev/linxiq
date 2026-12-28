@@ -261,6 +261,9 @@ test('M2.3 Drive Sync: <=4MB direct + >4MB two-phase, 409 conflict-stop without 
     writeFileSync(join(engine.root, 'other.txt'), 'offline edit')
     const offRes = await engine.sync()
     assert.equal(offRes.offline, true)
+    assert.equal(engine.status().offline, true)
+    assert.ok(engine.status().lastSyncedAt)
+    assert.ok(engine.status().items.some(item => item.path === 'other.txt'))
     assert.equal(cloud.files.get('other.txt').bytes.toString('utf8'), 'cloud wins')
 
     online = true

@@ -230,6 +230,7 @@ export async function createLocalMcpGateway({
   injectPaths = DEFAULT_INJECT_PATHS,
   getInjectPaths = null,
   coreTools = null,
+  sessionTools = null,
   builtinTools = () => [],
   callBuiltinTool = async () => ({ isError: true, content: [{ type: 'text', text: 'Tool handler not configured' }] }),
   pluginProvider = null, // { listEnabled(): Array<{ id, instructions?, tools: Array<{ name, description?, inputSchema }> }>, callTool(pluginId, rawToolName, args, meta): Promise<any> }
@@ -276,7 +277,7 @@ export async function createLocalMcpGateway({
     })
   }
 
-  function buildToolList() {
+  async function buildToolList(session = null) {
     const list = []
     const seen = new Set()
     const add = tool => {
@@ -288,7 +289,8 @@ export async function createLocalMcpGateway({
     for (const tool of coreToolMap.values()) {
       add({ name: tool.name, description: tool.description || tool.name, inputSchema: tool.inputSchema ?? { type: 'object', properties: {} } })
     }
-    for (const tool of builtinTools() ?? []) add(tool)
+    const builtins = session && sessionTools ? await sessionTools.list(session.id, session.clientName) : await builtinTools()
+    for (const tool of builtins ?? []) add(tool)
     add(LINK_CONTEXT_TOOL)
 
     // Dynamically register enabled plugin tools with deterministic `link_<plugin>_<op>` names
@@ -316,14 +318,21 @@ export async function createLocalMcpGateway({
     return null
   }
 
-  function broadcastNotification(method, params = {}) {
+  function sendNotification(session, method, params = {}) {
     const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method, params })}\n\n`
-    for (const session of sessions.values()) {
-      for (const res of [...session.sseResponses]) {
-        try { res.write(payload) } catch { session.sseResponses.delete(res) }
-      }
+    for (const res of [...session.sseResponses]) {
+      try { res.write(payload) } catch { session.sseResponses.delete(res) }
     }
   }
+
+  function broadcastNotification(method, params = {}) {
+    for (const session of sessions.values()) sendNotification(session, method, params)
+  }
+
+  const stopSessionNotifications = sessionTools?.onNotification?.((sessionId, message) => {
+    const session = sessions.get(sessionId)
+    if (session && typeof message?.method === 'string') sendNotification(session, message.method, message.params ?? {})
+  })
 
   function refreshDriveWatcher() {
     if (watcher) {
@@ -345,12 +354,29 @@ export async function createLocalMcpGateway({
     }
   }
 
+  async function callResource(method, params, session, requestId) {
+    if (typeof sessionTools?.resource !== 'function') {
+      throw Object.assign(new Error(`Method not found: ${method}`), { rpcCode: -32601 })
+    }
+    return sessionTools.resource(session.id, session.clientName, method, params, { requestId })
+  }
+
+  function resourceFailure(id, error) {
+    const code = Number.isSafeInteger(error?.rpcCode) ? error.rpcCode : Number.isSafeInteger(error?.code) ? error.code : -32000
+    return { jsonrpc: '2.0', id, error: { code, message: String(error?.message ?? error) } }
+  }
+
   async function handleJsonRpc(msg, session) {
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
       return { jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32600, message: 'Invalid Request' } }
     }
     const { id, method, params = {} } = msg
     const isNotification = id === undefined || id === null
+
+    if (method === 'notifications/cancelled') {
+      await sessionTools?.cancel?.(session.id, params?.requestId, params?.reason)
+      return null
+    }
 
     if (method === 'notifications/initialized') return null
 
@@ -381,15 +407,26 @@ export async function createLocalMcpGateway({
     }
 
     if (method === 'tools/list') {
-      return { jsonrpc: '2.0', id, result: { tools: buildToolList() } }
+      return { jsonrpc: '2.0', id, result: { tools: await buildToolList(session) } }
     }
 
     if (method === 'resources/list') {
-      const resources = [
-        { uri: CONTEXT_URI, name: 'Linxiq Context', description: 'Cloud drive AGENTS.md and enabled plugin instructions', mimeType: 'text/markdown' },
-        ...(extraResources() ?? []),
-      ]
-      return { jsonrpc: '2.0', id, result: { resources } }
+      try {
+        const remote = typeof sessionTools?.resource === 'function'
+          ? await callResource(method, params, session, id)
+          : { resources: [] }
+        const resources = [
+          { uri: CONTEXT_URI, name: 'Linxiq Context', description: 'Cloud drive AGENTS.md and enabled plugin instructions', mimeType: 'text/markdown' },
+          ...(extraResources() ?? []),
+          ...(remote?.resources ?? []),
+        ]
+        return { jsonrpc: '2.0', id, result: { resources } }
+      } catch (error) { return resourceFailure(id, error) }
+    }
+
+    if (method === 'resources/templates/list') {
+      try { return { jsonrpc: '2.0', id, result: await callResource(method, params, session, id) } }
+      catch (error) { return resourceFailure(id, error) }
     }
 
     if (method === 'resources/read') {
@@ -401,15 +438,21 @@ export async function createLocalMcpGateway({
           result: { contents: [{ uri: CONTEXT_URI, mimeType: 'text/markdown', text: ctx.text }] },
         }
       }
-      if (readExtraResource) {
-        const out = await readExtraResource(params?.uri, { agentLabel: session.clientName })
-        return { jsonrpc: '2.0', id, result: out }
-      }
-      return { jsonrpc: '2.0', id, error: { code: -32002, message: `Resource not found: ${params?.uri}` } }
+      try {
+        if (typeof sessionTools?.resource === 'function') {
+          return { jsonrpc: '2.0', id, result: await callResource(method, params, session, id) }
+        }
+        if (readExtraResource) {
+          const out = await readExtraResource(params?.uri, { agentLabel: session.clientName })
+          return { jsonrpc: '2.0', id, result: out }
+        }
+        return { jsonrpc: '2.0', id, error: { code: -32002, message: `Resource not found: ${params?.uri}` } }
+      } catch (error) { return resourceFailure(id, error) }
     }
 
-    if (method === 'resources/subscribe') {
-      return { jsonrpc: '2.0', id, result: {} }
+    if (method === 'resources/subscribe' || method === 'resources/unsubscribe') {
+      try { return { jsonrpc: '2.0', id, result: await callResource(method, params, session, id) } }
+      catch (error) { return resourceFailure(id, error) }
     }
 
     if (method === 'tools/call') {
@@ -454,8 +497,10 @@ export async function createLocalMcpGateway({
       try {
         const coreHandler = coreToolMap.get(toolName)
         let result = coreHandler?.call
-          ? await coreHandler.call(args, { agentLabel, sessionId: session.id })
-          : await callBuiltinTool(toolName, args, { agentLabel, sessionId: session.id })
+          ? await coreHandler.call(args, { agentLabel, sessionId: session.id, requestId: id })
+          : sessionTools
+            ? await sessionTools.call(session.id, agentLabel, toolName, args, { requestId: id })
+            : await callBuiltinTool(toolName, args, { agentLabel, sessionId: session.id })
         // Fallback (§19.2 item 4): inject context summary on first link_devices call for clients ignoring initialize.instructions
         if (toolName === 'link_devices' && !session.seenDevicesContext && result && !result.isError) {
           session.seenDevicesContext = true
@@ -510,6 +555,7 @@ export async function createLocalMcpGateway({
       if (session) {
         for (const sse of session.sseResponses) { try { sse.end() } catch { /* ignore */ } }
         sessions.delete(session.id)
+        await sessionTools?.closeSession?.(session.id)
       }
       res.writeHead(204)
       res.end()
@@ -628,6 +674,8 @@ export async function createLocalMcpGateway({
     getContext: buildContext,
     listTools: buildToolList,
     async close() {
+      stopSessionNotifications?.()
+      await sessionTools?.close?.()
       if (watcher) { try { watcher.close() } catch { /* ignore */ } watcher = null }
       for (const session of sessions.values()) {
         for (const res of session.sseResponses) { try { res.end() } catch { /* ignore */ } }
@@ -752,28 +800,39 @@ export async function runStdioBridge({
     sseReq.end()
   }
 
+  const inFlight = new Set()
+  let firstRequest = null
+  const dispatch = async trimmed => {
+    let message
+    try { message = JSON.parse(trimmed) } catch { message = null }
+    try {
+      const resp = await sendHttp(targetUrl, { method: 'POST', headers: headersBase(), body: trimmed })
+      const sid = resp.headers?.get?.('mcp-session-id')
+      if (sid && !sessionId) { sessionId = sid; startSse() }
+      if (resp.status === 202 || resp.status === 204) return
+      const text = await resp.text()
+      if (text.trim()) output.write(text.trim() + '\n')
+    } catch (error) {
+      if (message && message.id !== undefined) output.write(JSON.stringify({ jsonrpc: '2.0', id: message.id,
+        error: { code: -32000, message: String(error?.message ?? error) } }) + '\n')
+    }
+  }
   try {
     for await (const rawLine of linesOf(input)) {
       const trimmed = rawLine.trim()
       if (!trimmed) continue
-      const resp = await sendHttp(targetUrl, {
-        method: 'POST',
-        headers: headersBase(),
-        body: trimmed,
-      })
-      const sid = resp.headers?.get?.('mcp-session-id')
-      if (sid && !sessionId) {
-        sessionId = sid
-        startSse()
-      }
-      if (resp.status === 202 || resp.status === 204) continue
-      const text = await resp.text()
-      if (text.trim()) output.write(text.trim() + '\n')
+      // The first request establishes the MCP session. Later calls share it but do not serialize behind a long call,
+      // so notifications/cancelled and independent tool calls still reach the gateway while one is running.
+      const waiting = !sessionId && firstRequest ? firstRequest : null
+      const task = (async () => { if (waiting) await waiting; await dispatch(trimmed) })()
+      if (!sessionId && !firstRequest) firstRequest = task
+      inFlight.add(task)
+      task.finally(() => inFlight.delete(task)).catch(() => {})
     }
   } finally {
     if (sseReq) { try { sseReq.destroy() } catch { /* ignore */ } sseReq = null }
-    if (sessionId) {
-      await sendHttp(targetUrl, { method: 'DELETE', headers: headersBase() }).catch(() => {})
-    }
+    // DELETE aborts this session's device calls before waiting for their HTTP responses.
+    if (sessionId) await sendHttp(targetUrl, { method: 'DELETE', headers: headersBase() }).catch(() => {})
+    await Promise.all([...inFlight])
   }
 }

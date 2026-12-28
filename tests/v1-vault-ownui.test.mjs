@@ -47,17 +47,20 @@ test('M3.3 Vault Route A zero-click handoff + §3.5 pubkey/epoch/challenge verif
   try {
     // In-memory mock Control Plane for /api/v1/vault/*
     let serverEpoch = 0
+    let rebuildPending = false
     const devices = new Map()
     const handoffs = new Map()
     let handoffSeq = 0
 
     const makeApi = (userId, deviceId) => async (method, path, body) => {
       if (method === 'GET' && path === '/api/v1/vault/status') {
-        return { userId, deviceId, epoch: serverEpoch, confirmOnOldDevice: false }
+        const pendingHandoff = [...handoffs.values()].findLast(item => item.targetDeviceId === deviceId && item.epoch === serverEpoch && item.status !== 'cancelled') ?? null
+        return { userId, deviceId, epoch: serverEpoch, confirmOnOldDevice: false, rebuildPending, pendingHandoff }
       }
       if (method === 'POST' && path === '/api/v1/vault/init') {
-        if (serverEpoch >= 1) throw Object.assign(new Error('already exists'), { code: VAULT_ERRORS.AWAITING_HANDOFF })
-        serverEpoch = 1
+        if (serverEpoch >= 1 && !rebuildPending) throw Object.assign(new Error('already exists'), { code: VAULT_ERRORS.AWAITING_HANDOFF })
+        if (serverEpoch === 0) serverEpoch = 1
+        rebuildPending = false
         return { epoch: serverEpoch }
       }
       if (method === 'POST' && path === '/api/v1/vault/handoffs/request') {
@@ -75,6 +78,7 @@ test('M3.3 Vault Route A zero-click handoff + §3.5 pubkey/epoch/challenge verif
           challengeNonce,
           challengeVerified: false,
           confirmRequired: false,
+          status: 'pending',
           sealedMasterKeyB64: null,
         }
         handoffs.set(id, rec)
@@ -122,6 +126,7 @@ test('M3.3 Vault Route A zero-click handoff + §3.5 pubkey/epoch/challenge verif
         )
         const rec = handoffs.get(decodeURIComponent(deliverMatch[1]))
         rec.sealedMasterKeyB64 = body.sealedMasterKeyB64
+        rec.status = 'delivered'
         return { handoff: rec }
       }
       const confirmMatch = /^\/api\/v1\/vault\/handoffs\/([^/]+)\/confirm$/.exec(path)
@@ -225,11 +230,26 @@ test('M3.3 Vault Route A zero-click handoff + §3.5 pubkey/epoch/challenge verif
       targetPubkey: keysB.publicKey,
     }))
 
-    // Device B receives handoff & decrypts Device A's secret identically
-    const recvB = await vaultB.receiveHandoff(reqB.handoffId)
+    // Device B can recover the delivered handoff ID from status after a restart, without another request.
+    const resumedB = await vaultB.syncStatus()
+    assert.equal(resumedB.pendingHandoff.status, 'delivered')
+    assert.equal(resumedB.pendingHandoff.id, reqB.handoffId)
+    const recvB = await vaultB.receiveHandoff()
     assert.equal(recvB.open, true)
     const keyB = await vaultB.vaultKey()
     assert.deepEqual(openItem(keyB, { id: 'sec-1', epoch: 1 }, box), { name: 'OPENAI_API_KEY', value: 'sk-test-12345' })
+
+    // Explicit reset: the stale key is dropped, then exactly one new-epoch initialization is permitted.
+    serverEpoch = 2
+    rebuildPending = true
+    await assert.rejects(() => vaultB.syncStatus(), { code: VAULT_ERRORS.EPOCH_MISMATCH })
+    const resetStatus = await vaultB.syncStatus()
+    assert.equal(resetStatus.rebuildPending, true)
+    assert.equal(resetStatus.open, false)
+    const rebuilt = await vaultB.initVault()
+    assert.equal(rebuilt.epoch, 2)
+    assert.equal(vaultB.isOpen(), true)
+    await assert.rejects(() => vaultB.initVault(), { code: VAULT_ERRORS.AWAITING_HANDOFF })
 
     // 6. Device disabled -> VAULT_DISABLED_ON_DEVICE & stops polling
     enabledB = false

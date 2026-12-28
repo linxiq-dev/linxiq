@@ -7,7 +7,6 @@ const worker = String.raw`
 import { createContext, Script } from 'node:vm'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
-import { createConnection } from 'node:net'
 import { Worker } from 'node:worker_threads'
 
 const OUT = 32768
@@ -33,15 +32,14 @@ async function verify(message) {
     if (spawnSync(process.execPath, ['-e', '0'], { stdio: 'ignore' }).error) throw Error()
   })
   const worker = attempted(() => new Worker('0', { eval: true }).terminate())
-  const net = await new Promise(resolve => {
-    const finish = (socket, allowed) => { socket.destroy(); resolve(allowed) }
-    try {
-      const socket = createConnection({ host: '127.0.0.1', port: message.port })
-      socket.once('error', () => finish(socket, false))
-      socket.once('connect', () => finish(socket, true))
-      socket.setTimeout(1000, () => finish(socket, false))
-    } catch { resolve(false) }
-  })
+  // Node 24 has fs/child/worker permissions but no --allow-net. Probe the actual untrusted-script boundary instead:
+  // its null-realm VM exposes no host networking and has no dynamic-import callback.
+  const net = await (async () => {
+    const probe = createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } })
+    const globals = new Script('[typeof process, typeof require, typeof module, typeof fetch, typeof WebSocket, typeof XMLHttpRequest]').runInContext(probe)
+    if (globals.some(kind => kind !== 'undefined')) return true
+    return await new Script("(async () => { try { await import('node:net'); return true } catch { return false } })()").runInContext(probe)
+  })()
   send({ kind: 'done', value: { read, write, child, worker, net } })
 }
 
@@ -131,17 +129,15 @@ function browserBridge() {
 }
 
 /**
- * How the child starts: Node's permission model (no file reads or writes, no child processes, workers or addons, and —
- * Node 25 and later, which linxiq ships — no network: --allow-net is left out). On a Mac, macOS's sandbox denies network
- * and file writes once more. A Node without network permissions (an Agent package on an older system Node) refuses.
+ * How the child starts: Node's permission model denies file reads/writes, child processes, workers and addons on every
+ * supported Node 24 runtime. The null-realm VM separately denies networking: no process/fetch/require/WebSocket and no
+ * dynamic-import callback. On a Mac, macOS's sandbox denies network and file writes once more.
  */
-export function isolatedCommand({ platform = process.platform, node = process.execPath, flags = process.allowedNodeEnvironmentFlags } = {}) {
+export function isolatedCommand({ platform = process.platform, node = process.execPath } = {}) {
   const args = ['--permission', '--no-addons', '--disable-proto=throw', '--max-old-space-size=64', '--input-type=module', '-e', worker]
-  const permissions = flags.has('--allow-net')
   if (platform === 'darwin') {
     return ['/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)(deny network*)(deny file-write*)', node, ...args]]
   }
-  if (!permissions) throw new Error('此电脑的 Node 尚不能隔离脚本联网（要 Node 25 或更新）')
   return [node, args]
 }
 

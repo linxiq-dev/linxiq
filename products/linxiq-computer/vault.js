@@ -353,20 +353,24 @@ export class AccountVault {
     const userId = String(server?.userId ?? this.userId() ?? this.who)
     const deviceId = String(server?.deviceId ?? this.deviceId() ?? 'local')
     const confirmOnOldDevice = server?.vaultConfirmOnOldDevice === true || server?.confirmOnOldDevice === true
+    const rebuildPending = server?.rebuildPending === true
+    const pendingHandoff = server?.pendingHandoff ?? null
     this.identity = { userId, deviceId, vaultEpoch, confirmOnOldDevice }
 
     const local = this.readLocal()
     if (vaultEpoch === 0) {
       this.state = 'uninitialized'
       this.pollingStopped = false
-      return { state: this.state, vaultEpoch, open: false, confirmOnOldDevice }
+      this.activeHandoffId = undefined
+      return { state: this.state, vaultEpoch, open: false, confirmOnOldDevice, rebuildPending, pendingHandoff }
     }
 
     if (local?.key) {
       if (local.epoch === vaultEpoch) {
         this.state = 'open'
         this.pollingStopped = false
-        return { state: this.state, vaultEpoch, open: true, confirmOnOldDevice }
+        this.activeHandoffId = undefined
+        return { state: this.state, vaultEpoch, open: true, confirmOnOldDevice, rebuildPending, pendingHandoff }
       }
       // Vault was wiped & rebuilt at a higher epoch -> invalidate stale key!
       this.clearMemoryCache()
@@ -381,16 +385,17 @@ export class AccountVault {
     // vault_epoch >= 1 but this device has no key -> awaiting handoff (NEVER overwrite; stop tight polling!)
     this.state = 'awaiting_handoff'
     this.pollingStopped = true
-    return { state: this.state, vaultEpoch, open: false, confirmOnOldDevice, code: VAULT_ERRORS.AWAITING_HANDOFF }
+    this.activeHandoffId = pendingHandoff?.id
+    return { state: this.state, vaultEpoch, open: false, confirmOnOldDevice, rebuildPending, code: VAULT_ERRORS.AWAITING_HANDOFF, pendingHandoff }
   }
 
   /**
-   * Initialize a brand-new account vault (ONLY permitted when server `vault_epoch === 0`).
-   * Refuses with `VAULT_AWAITING_HANDOFF` if `vault_epoch >= 1` to guarantee zero offline overwrite!
+   * Initialize a brand-new vault at epoch 0, or consume the single-use permit left by an explicit email-OTP reset.
+   * Otherwise `vault_epoch >= 1` refuses overwrite and requires Route A handoff.
    */
   async initVault() {
     const status = await this.syncStatus()
-    if (status.vaultEpoch >= 1) {
+    if (status.vaultEpoch >= 1 && !status.rebuildPending) {
       this.state = 'awaiting_handoff'
       this.pollingStopped = true
       throw fail('账号已存在保险箱 (vault_epoch >= 1)，禁止覆盖重建；等待任一已解锁旧设备上线交接主密钥', VAULT_ERRORS.AWAITING_HANDOFF, 409)

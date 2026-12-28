@@ -71,7 +71,7 @@ export function createAgentScopes({ home, server, token, fetch: request = global
         // A Server without narrowing: nobody is narrowed.
         if (!response.ok) {
           await response.body?.cancel()
-          if (response.status === 404 && !fresh) set(base, {})
+          if (response.status === 404) { set(base, {}); return known }
           return null
         }
         const { items, limited = [] } = await response.json()

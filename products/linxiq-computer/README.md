@@ -9,37 +9,33 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Runtime | `main.mjs` → `.artifacts/linxiq/linxiq.mjs` (one file, `node build.mjs`) | every linxiq computer, signed in as a device host and, from that sign-in, as a controller of the account's other computers |
 | Connectors | `connectors.js`, `mcp.js` | inside the runtime: one MCP server per connector, reached over `link.mcp` |
 | Owner control and record | `control.js` | inside the runtime: control pipe for the tray, `audit.jsonl` |
-| Web windows, canvas | `pages.js`, `canvas.js`, `canvas/`, `pages/` (Rust, tao + wry: `linxiq-pages`, the system's own web control, no port) | `link_canvas`: what Agents draw on the person's screen (cards, strokes, free drawings, lessons) and desktop web windows |
+| Web windows, deferred canvas | `pages.js`, `canvas.js`, `canvas/`, `pages/` (Rust, tao + wry: `linxiq-pages`, the system's own web control, no port) | native desktop web windows; the 1.0 Agent gateway does not expose the deferred `link_canvas` surface |
 | Remote desktop | `viewer.js`, `view/` (Rust: `linxiq-view`) | a remote computer's screen in a native window (hardware decoding, keyboard and mouse); the computers are listed in the tray |
 | Tray | `tray/` (Rust, Windows and macOS) | open the device window, reconnect to a recent device, pause incoming access, show activity; what shows on the screen while somebody works here (`hud.rs`, `hud_mac.rs`), the canvas's key and its dot |
 | Mac app | `macos/bundle.sh` | `linxiq.app`: tray, windows, dsh-screen and the runtime (no Docker) |
 | Installer | `windows/build.ps1` (NSIS, built natively on Windows, no Docker) | Windows, per user, no administrator rights |
-| Agent 接入 | `agent-setup.js`, `agent-registry.js`, `agent-skill/`, `agent-jev.js`, `local-mcp.js`, `agent-cli/` | any MCP or skills Agent: `linxiq agent setup` writes its MCP server (`linxiq mcp --as <agent>`) and the linxiq skill; each Agent its own controller identity |
-| Agent sessions | `mcp-hub.js`, `mcp/` (Rust: `linxiq-mcp`) | what an Agent runs for each of its windows: a program of a few MB that passes lines on to one `linxiq mcp-hub` process for all windows of that Agent; started by the first, ended a few minutes after the last |
+| Agent 接入 | `agent-setup.js`, `agent-registry.js`, `agent-skill/`, `mcp-gateway.js`, `mcp-device-tools.js`, `local-mcp.js`, `agent-cli/` | any MCP or skills Agent: `linxiq agent setup` writes the shared pure-stdio `linxiq mcp` bridge and the current skill; MCP client names are audit labels |
+| Agent sessions | `mcp-gateway.js`, `mcp-device-tools.js` | one loopback Streamable HTTP gateway; each client session keeps its own operator state and existing device-side request deduplication |
 
-DSH controls linxiq computers through the device-tools plugin (`device_desktop`, `device_exec`, `device_files` forward to `link.mcp`). Intents, `find` and goals are decided in DSH, which observes and acts through the same computer connector.
+DSH 只保留底层 Remote/桌面 SDK 与原生能力；1.0 不提供 DSH 插件兼容、Jev 决策或独立 Agent 身份旁路。
 
 ## Commands
 
 ```
-linxiq login [--auth url|password] [--server <url>] [--account <email>] [--name <name>]
-linxiq logout                        sign this computer out of Remote
-linxiq join --code-file <path>       register a new headless host with a one-time Remote join code
-linxiq start                         run the background host
-linxiq daemon                        supervise the host independently of the Windows tray
-linxiq status                        sign-in, connectors, drivers
-linxiq drivers                       install or repair the pinned desktop driver
+linxiq login [--server <url>] [--name <name>]   browser-approved device login (email six-digit code)
+linxiq logout                                  sign this computer out and revoke its old identity
+linxiq status                                  installation and sign-in state
+linxiq start / daemon                          run or supervise the host
+linxiq autostart on | off | status             manage background start
+linxiq mcp                                     pure stdio bridge to the sole local gateway
+linxiq storage …                               human cloud-drive operations
+linxiq update …                                existing managed update operations
 linxiq control [status | pause | resume | disconnect | switches <json>]
-linxiq view <device> [--view-only]   that computer's screen in a window (linxiq-view)
-linxiq connect / devices / tools / call / screen / mcp          the controller side
-linxiq files send <file> <device> <path there> | get <device> <file there> <path>   copy a file, checked by SHA-256
-linxiq service publish <name> --url http://127.0.0.1:<port> [--slug <slug>]
-linxiq service publish <name> --command "<command>" [--cwd <dir>]   an MCP server that speaks only stdio
-linxiq service update <name> --url http://127.0.0.1:<port> [--key <service-key>]
-linxiq service list | pause <name> | resume <name> | remove <name>
 ```
 
-账号管理：登录了账号的 Mac 和 Windows 客户端凭自己的登录直接管理账号（设备、组织、邀请、分享、远程命令与文件、局域网服务），不需要密码或额外确认（`service-sharing.js`、`account-manage.js`）。要本人确认的事（安全策略里电脑执行的几项、Agent 修改账号记事本、Agent 请求部署 SSH 公钥）由电脑先拦下，推到账号上（`confirm.js`）：电脑弹通知并在浏览器里打开网页的「权限」页，本人登录后在网页上同意或拒绝；灵栖客户端本身不审批。确认钥匙（触控 ID、Windows Hello，“安全增强”）2026-12-13 起已删除。
+Agent 的远控与设备调用只能经 MCP；不要使用已删除的 `connect`、`call`、`mcp-hub`、`--as` 或共享服务 stdio-MCP 发布入口。
+
+账号管理：已登录客户端使用设备身份访问同账号能力；网页登录与必要二次确认只使用邮箱六位码。Agent 默认可用本人常规能力，终端/文件入向开关、团队/协助边界、逐次插件工具、付款确认、审计与撤销仍然有效。独立账号记事本、SSH 公钥部署、密码/通行密钥和确认钥匙不属于 1.0。
 
 远程命令与文件访问按设备保存在 Remote，本机配置文件仅用于显示最近状态。
 
@@ -92,28 +88,24 @@ Windows（MSVC，在 Windows 上原生编译，不用 Docker）：`windows/build
 
 任何支持 MCP 或 skills 的 Agent 都能通过 linxiq 控制账号里的每台设备，包括本机，详见 [Agent 接入](agent-cli/README.md)。
 
-- **接入方式**：在灵栖 设置 → Agent 接入 里点“全部接入”，或者运行 `linxiq agent setup`（没装客户端的电脑用官网的安装命令）。它会在各 Agent 的用户级配置里写一个 `linxiq` MCP 服务（`linxiq mcp --as <名称>`），并装上 linxiq skill。
+- **接入方式**：在「设置 → Agent 接入」点“全部接入”，或运行 `linxiq agent setup`。所有 Agent 的配置都执行安装版 `linxiq mcp`，作为纯 stdio 桥接本机唯一 Streamable HTTP 网关。
 - **改配置的原则**：只在用户点按钮或运行命令时才改；只动灵栖自己的条目；动之前先备份；可以移除。
-- **身份**：每个 Agent 一个自己的主控身份。
-- **每个窗口占多少**：Mac 和 Windows 上，Agent 的每个窗口只运行 `linxiq-mcp`（约 2 MB），同一个 Agent 的所有窗口共用一个后台进程。后台进程没了会自动接上新的，正在执行的调用会报错并提示先核对结果。`LINXIQ_MCP_HUB=0` 让每个窗口各用一个完整进程。Linux 没有这个程序，仍是每个窗口一个进程。
-- **Jev 增强**：由本机决定开关（`linxiq jev`）。决策请求从这台电脑（Agent 的 `linxiq mcp` 进程）直接发往决策服务，不经过灵栖服务端。
-- **Jev 的代理**：默认跟随系统代理（先看 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`，再看 Windows 的 Internet 设置或 macOS 的网络代理，不解析 PAC），也可以选不使用或指定 `http://主机:端口`：`linxiq jev proxy system | none | <地址>`，或在 设置 → Agent 接入 → Jev 增强 里选。决策服务在部分地区会拒绝请求（HTTP 451），这时需要走代理。
+- **身份**：MCP `clientInfo.name` 是审计标签，不再为每个 Agent 生成独立主控身份或 `--as` 参数。
+- **会话**：每个 MCP 会话保留独立的操作者、任务、预览和调用状态；底层复用本机账号控制器和设备端请求 ID 去重。
 
-登录：本机 linxiq 已登录时，Agent 第一次调用就经控制管道（`agentSignIn`）免密取得自己的主控身份；否则用网页授权：Agent 第一次调用工具时，工具的回答里带一个链接和确认码（`/app/authorize?code=…`），用户在任意设备的浏览器里打开、登录、核对确认码后点“允许”，Agent 就登录了，不经过终端，也不用告诉 AI 密码。终端里同样可以运行 `linxiq connect --as <名称> [--auth url|password]`：`url` 打印链接和确认码，`password` 在终端里输入账号和密码；不写 `--auth` 时先借本机 linxiq 的登录，再用 `url`。命令行里的 `devices`、`tools`、`call`、`screen`、`status` 同样可以带 `--as <名称>`。
+登录：设备主人通过客户端或 `linxiq login` 打开浏览器授权页，以邮箱六位码登录并批准这台设备。Agent 复用本机已登录的网关；没有独立 Agent 密码、终端密码登录、独立授权身份或 `--as` 参数。密码、邮箱码、付款码和协助凭据都不交给 AI。
 
 工具：`link_devices` 列出账号里的 linxiq 电脑和装了扩展的浏览器（没在运行的也列出，调用时自动启动）；`link_computer`、`link_command`、`link_files`、`link_browser` 的 `device` 参数写设备名。
 
-账号记事本（`conventions.js`，原来的使用约定）：账号里每台灵栖电脑各存一份，经设备之间的端到端通道同步（服务端只转发密文），只要有一台在线 Agent 就能读到。内容是通用偏好、哪类任务去哪、服务器（地址、端口、用户名，不记密码和钥匙）、每台电脑和浏览器的用途；`link_devices` 会带上要点和每台电脑的配置（`system-info.js`），`link_conventions` 读全文或提议修改。本人在设备窗口的「账号记事本」页直接新增和删除；Agent 的提议推到账号上，本人在网页「权限」里同意后才生效。2026-12-13 以前用确认钥匙签过名的条目照原样同步，签名不再校验。做法库（`flows.js`，2026-12-13 起）照记事本的方式存和同步：本人同意进库的流程（在几个网站上固定的几步，带参数，由浏览器在本机自己回放，扩展 `src/flow.js`）和站点记忆（Agent 记下的网站注意事项，以及这个网站要真人档还是极速档）。Agent 用 `link_flows` 列出、运行、提议流程，记站点；提议推到账号上（确认类型 `flows.change`，网页上逐步列出它要做什么），本人同意后才进库；站点记忆不用确认。设备窗口的「做法库」页（`flows-window.js`、`view/src/flows.rs`）列出流程（每一步的中文说明）、站点记忆和待确认的提议；本人在这里删流程、删站点笔记，立即生效，提议照旧去网页「权限」里同意。灵栖自己的窗口（托盘、设备窗口、确认框、远程画面）和灵栖站点的 `/app` 页面不接受 Agent 的输入（`own-ui.js`，扩展 `src/protected.js`）。`/app` 页面由运行时和扩展各拦一遍：运行时在转给扩展前拒绝打开这些页面，并按扩展的回答记住每个会话标签页当前的地址，停在这些页面时先问一次现在在哪、仍在就拒绝；扩展收到的规则总带上灵栖自己的站点（没收到规则时也按这些拦），只放行这次调用里灵栖放进去的服务一次性链接（`allow`）。扩展每次构建在 `version_name` 里写代码的哈希，同版本号代码不同也会被替换并重新加载（2026-12-10 发现这台 Mac 上旧拦截没生效后补的）。
+云盘上下文与流程库：独立账号记事本已删除。用户在云盘维护 `AGENTS.md` 或设置的 1~N 个 Markdown 路径，本地网关从同步缓存生成 `initialize.instructions`（32 KiB 上限），并提供 `linxiq://context` 与 `link_context` 兜底。流程库只分私人和团队，`link_flows` 的 `op: list/get` 读云端清单，设备侧 `action` 执行、起草和导出完整工作流。灵栖自身窗口、托盘、远控画面以及主站 `/app*`、`/a/*` 页面由 `LINXIQ_OWN_UI` 硬隔离；运行时与浏览器扩展都执行保护，不用另一连接器绕过。
 
-账号保险箱（`vault.js`、`vault-crypto.js`，2026-12-13 起）：账号里一块只有本人电脑打得开的存储，服务器只存密文。开通（设备窗口「保险箱」页，`vault-window.js`、`view/src/vault.rs`）时本机生成保险箱钥匙和救援码（只显示一次），用账号密码（Argon2id 再 HKDF，`vault-crypto.js`）和救援码各锁一份交给服务器；从此这个账号登录时发的是由密码算出的验证值，不再是密码原文（SDK 的 `vault-login.ts`、网页同一算法，测试里有同一个已知结果）。用密码登录的电脑自动开箱，其它电脑在「保险箱」页输一次密码或救援码。钥匙在本机的保管：Mac 用安全芯片封存（`linxiq-device-key seal/open`，磁盘被拷走也打不开），Windows 服务版的目录只留 SYSTEM 和管理员，Linux 是 linxiq 用户的文件；退出登录即忘掉。账号记事本和做法库作为两个条目放进保险箱，和本机的副本双向合并（带版本，冲突时重读再合并）；电脑之间的端到端同步照旧保留给旧版。网页或邮箱改了密码后，在已开箱的电脑上输一次新密码重新上锁。每台打开过保险箱的电脑登记一把自己的公钥（Mac 在安全芯片里）；有电脑被移除后，在任意一台开着的电脑上输一次密码换一把新钥匙（全部条目重新加密、出新救援码），新钥匙按公钥封给其余每台电脑，它们自己取走，被移除的那台拿不到。秘密（`vault-secrets.js`）：本人在「保险箱」页加 API key、令牌、数据库密码，写明可以发给哪些网站、能不能放进命令；Agent 用 `link_secrets` 时由开着保险箱的那台电脑替它发 HTTPS 请求（`{{secret}}` 只能放在请求头或请求体里，只发给那几个网站，不跟随跳转）或带着环境变量执行命令，回给 Agent 的内容里秘密（连同 base64、URL 编码、十六进制写法）都遮掉；每个 Agent 第一次用某个秘密要本人在网页「权限」里同意（确认类型 `secret.use`），之后一直有效，可在页面上收回。导出（`vault-export.js`）：秘密、账号记事本、做法库存成 KDBX 4（Argon2id 64 MiB、AES-256）文件，以本人身份写进“下载”文件夹，写完先读回核对；导出要输账号密码（同机的 Agent 能模拟界面上的点击，但不知道密码）。新电脑交接：没打开的电脑请求，开着的电脑显示同样的六位数字，本人输账号密码允许后，把钥匙封给它（它核对能打开现有条目才收下）。设备清单（`vault-devices.js`）：保险箱里存一份本人确认过的设备（设备 ID 和身份密钥），开着保险箱的电脑只让清单上的设备连进来（SDK 的 `usePeerPolicy`），新设备在「保险箱」页核对数字后确认；组织成员和远程协助不在此列。关闭保险箱：在开着的电脑上输账号密码，登录换回密码，服务器只留一份用保险箱钥匙做的关闭声明，别的电脑核对后才忘掉；对不上的，这台电脑登录时不发密码原文（SDK 的 `expectVaultFor`）。秘密的使用记录也放在保险箱里（最近 500 次）。Windows 上保险箱钥匙和本机的设备私钥用 DPAPI 封存（服务版是 SYSTEM 的，磁盘被拷走打不开；封存后先解开一次核对，不行就照旧放在只有 SYSTEM 和管理员能读的目录里），旧版放在文件里的会在下次取用时改封。Mac 的保险箱小帮手（`vault-guard.js`、`vault-guard-client.js`、`vault-guard-install.js`、入口 `vault-guard-main.mjs`，打包成 `Resources/linxiq-vault-guard.mjs`）：本人在「保险箱」页安装，macOS 自己的窗口要一次管理员密码；安装脚本以 root 把 linxiq.app 复制进小帮手自己的目录、在那里核对签名，再从这份拷贝取 Node 和小帮手文件，用 launchd 以 root 常驻，记下签名证书，以后只接受同一张证书签的新版本（每 10 分钟看一次）。它保管保险箱钥匙、做所有要用钥匙的事：自己经 TLS 连服务器（只向灵栖要每个请求的令牌和 DPoP 证明），按服务器说的设备号分开保管，秘密条目不出它的进程，只有“命令里可用”的秘密给出原文；灵栖原来保管的钥匙核对能打开条目后交给它，本机这份随即删掉。
+账号保险箱（`vault.js`、`vault-crypto.js`、`vault-devices.js`）：服务器只保存 AES-256-GCM 密文，不能解密。本机生成随机 256 位主密钥；设备用持久身份公私钥证明持有私钥并接收加密交接。已解锁旧设备在线时默认零点击交接，交接立即告警并审计；全部旧设备离线时新设备停在 `awaiting_handoff`，绝不新建覆盖。只有旧设备全部丢失后，本人在网页用邮箱六位码显式清空到新的 `vault_epoch`。不恢复账号密码派生、独立保险箱密码或救援码。macOS 可使用既有安全小帮手，Windows 按用户/服务边界使用 DPAPI，Linux 使用当前用户保护目录；退出登录忘掉本机密钥材料。`link_secrets` 只让 Agent 使用条目而不给原值：HTTP 只允许到条目允许的域名，命令需设备和条目策略同时允许，响应与命令输出的原值及常见编码都脱敏；浏览器和 Computer Use 注入也在设备侧完成。使用记录加密保存在账号保险箱中。
 
-Agent 专用浏览器（`agent-browsers.js`）：灵栖在每台电脑上为 Agent 保留的浏览器 profile，与用户自己的浏览器分开。每个有独立的数据目录和登录（比如另一个小红书账号），按用途命名，显示为 `<电脑>/Agent·<名称>`；可以同时开好几个，每个 Agent 在里面开自己的窗口。Edge 每次启动时用 `--load-extension` 带上扩展；官方 Chrome 不认这个参数，第一次启动时通过扩展页面自动装一次。Agent 用 `link_browser_profiles` 列出或新建，用 `link_browser` 时自动启动；第一次登录由用户来（`handoff`）。只有用户能删除（托盘「浏览器管理」或本机 `linxiq browsers agent remove <名称>`），删除会连同登录一起删掉。本机命令：`linxiq browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]`。
+Agent 专用浏览器（`agent-browsers.js`）：与普通用户浏览器扩展并列为两种形态之一。每个 Agent 浏览器有独立数据目录、登录、指纹和可选 IP/代理设置，按用途命名并显示为 `<电脑>/Agent·<名称>`；多个 Agent 可在各自窗口并行工作。Agent 用 `link_browser_profiles` 列出或创建，用 `link_browser` 自动启动，首次登录由本人 `handoff` 完成；只有本人能删除。普通 Edge/Chrome 的独立 Agent Profile 不再作为第三种浏览器形态。
 
-- **连接**：每台设备一条端到端连接，进程活着就一直复用，单次调用约 0.2–0.3 秒（`linxiq call` 每次重新建连约 4 秒）。
-- **工具列表**：上次的列表存在主控目录的 `mcp-catalog.json`，Agent 启动时立即拿到（约 0.1 秒），后台再刷新；没有缓存时最多等 5 秒先回答，列表变化时发 `tools/list_changed`。设备刚重启、一时没回应时沿用上次的描述，仍可调用。
-- **取消**：Agent 发 `notifications/cancelled` 时本次调用立即结束，并转告设备，设备上的工具随之停止（命令行的命令被结束）。
-- **返回内容**：桌面读取结果里与文字重复的界面树（`tree_markdown`）和旧格式窗口列表在这里去掉，设备端保留给 DSH 的决策服务用。
-- **报错**：设备名写错时列出账号里的设备；重名时列出设备 ID。
+- **连接**：复用本机账号控制器到各设备的加密连接；断线后的读写区分和请求 ID 去重仍由现有 `link-lost.js` 与设备端完成。
+- **工具列表**：网关合并 1.0 云盘/保险箱工具、保留的设备工具和动态插件工具；变化通知只回到对应 MCP 会话。
+- **返回内容**：保留现有桌面结果压缩、文件分块、浏览器启动和错误语义；退役工具不会经适配层重新出现。
 
 ## 同账号互信与人工接管
 
@@ -123,9 +115,9 @@ Agent 使用 `link_computer {device, action:"handoff", args:{reason}}` 发出一
 
 有人或 Agent 在操作时，屏幕左边和底边亮成一个 L，左下角有一条控制条：谁在做什么、接管、结束远控。每个 Agent 是一个圆点，颜色固定（`look.js`），橙色只给本人。Windows 和 Mac 一样，由托盘自己画，画布出什么问题都能停。
 
-## 画布（`link_canvas`）
+## 画布（1.0 延后；以下仅为实现存档）
 
-桌面就是画布：Agent 在上面画，画什么都行；人在上面点、拖、填，不用另开界面，也不用拿笔画。给 Agent 的用法在 `agent-skill/linxiq/`，这里写怎么实现。
+当前 Agent 网关不暴露 `link_canvas`，Agent 技能和安装文档也不教使用。以下原生窗口、沙箱、白板和讨论实现记录用于后续重新评审，不代表 1.0 已开放该功能；不得因此恢复旧入口。
 
 | 写法 | 窗口（`linxiq-pages` 的种类） |
 |---|---|
@@ -187,7 +179,7 @@ DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪
 
 ## Remote 账号
 
-在托盘点「登录 Remote…」打开账号窗口（`account-window.js` + `linxiq-view signin`）：登录、注册（服务器开放注册时用邮箱验证码，否则用邀请码）、忘记密码（邮箱验证码重设）；已登录时显示账号和「退出登录」。窗口只收集输入，请求 Remote 服务器和登录都在后台运行时里完成，注册或重设密码后直接用新密码登录。控制管道方法 `signin { page?: "signup" | "reset" }`。旧版后台没有这个方法时，托盘退回控制台窗口里的 `linxiq login`。命令行 `linxiq login` / `logout` 照旧可用：后台在运行时经本机控制管道交给后台，立即生效；后台没在运行时在本进程里完成。
+在托盘或本机设置页打开登录流程，后台运行时生成设备授权链接与配对码；本人在浏览器里用邮箱六位码登录、核对配对码并批准。命令行 `linxiq login` / `logout` 使用同一后台流程。1.0 没有账号密码、忘记密码、通行密钥或注册后密码自动登录流程。
 
 退出会关闭电脑控制连接、清除设备凭据，并请求 Remote 移除此设备。本机设备名称与开关设置会保留；重新登录后，这台电脑以新设备身份上线。设备离线时仍可完成本机退出。
 
@@ -252,7 +244,7 @@ Release: build the installer on a Windows computer with `build.ps1` (the develop
 - keeps the computer from sleeping (`"keepAwake": false` turns it off);
 - runs the installer an update asks for (`service\install-request.json`) outside the job it stops.
 
-The first install moves the per-user install's sign-in into the new home (same device ID) and removes the old program and its autostart. From the person's own terminal (`linxiq control …`) and from an Agent signing in through linxiq (`linxiq connect --as <name>`), the CLI finds the service by `install.json` and talks to its pipe; an Agent's sign-in is written into the person's own `%LOCALAPPDATA%\linxiq\agents\<name>`, where their Agent reads it. The identity, settings, session link token and local record are SYSTEM's and the administrators'; people signed in can read the drivers, `install.json` (the tray finds the home by it), `control.json` and the logs (`logs\service.log`, `runtime.log`, `session-host.log`). With nobody signed in, the remote desktop window shows and operates the sign-in screen. Ctrl+Alt+Del: the window's button (Windows computers, while in control) and an allowed Agent's hotkey ["ctrl","alt","delete"] make the runtime run `linxiq-service.exe send-sas` (`computer/sas.js`): Windows sends it only for a service in session 0 and where the software SAS policy allows services, which the installer sets (`SoftwareSASGeneration` 1, or 3 where Ease of Access apps had it; the value found first is restored on uninstall).
+The first install moves the per-user install's sign-in into the new home (same device ID) and removes the old program and its autostart. From the person's own terminal (`linxiq control …`), the CLI finds the service by `install.json` and talks to its pipe. Agents use the same discovered data directory's sole MCP gateway; no separate Agent sign-in directory or `--as` identity is created. The identity, settings, session link token and local record are SYSTEM's and the administrators'; people signed in can read the drivers, `install.json` (the tray finds the home by it), `control.json` and the logs (`logs\service.log`, `runtime.log`, `session-host.log`). With nobody signed in, the remote desktop window shows and operates the sign-in screen. Ctrl+Alt+Del: the window's button (Windows computers, while in control) and an allowed Agent's hotkey ["ctrl","alt","delete"] make the runtime run `linxiq-service.exe send-sas` (`computer/sas.js`): Windows sends it only for a service in session 0 and where the software SAS policy allows services, which the installer sets (`SoftwareSASGeneration` 1, or 3 where Ease of Access apps had it; the value found first is restored on uninstall).
 
 **On the secure desktop** nothing of the tray's shows; dsh-screen (SYSTEM) puts its own click-through banner "正在被远程控制 · <who>" at the top while a person controls the screen or an Agent works on it there (`who` comes with `control` from `screen-host.js`).
 

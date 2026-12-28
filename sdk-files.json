@@ -75,6 +75,7 @@
     "core/sdk/remote-protocol/README.md",
     "core/sdk/remote-protocol/package.json",
     "core/sdk/remote-protocol/src/index.ts",
+    "core/sdk/remote-protocol/src/v1-contracts.ts",
     "core/sdk/remote-protocol/src/wire-json.ts",
     "core/sdk/remote-protocol/src/workbench-stream.ts",
     "core/sdk/remote-protocol/tsconfig.json",

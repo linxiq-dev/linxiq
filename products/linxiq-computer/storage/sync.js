@@ -126,6 +126,7 @@ export async function createDriveSyncEngine({
   let projectionHandle = null
   let projectionError = null
   let shortcutResult = null
+  let lastSyncedAt = 0
 
   const stmts = {
     upsertCloud: db.prepare(`INSERT OR REPLACE INTO cloud_entries (path, rev, size_bytes, sha256, deleted_at, updated_at, updated_by_device) VALUES (?, ?, ?, ?, ?, ?, ?)`),
@@ -312,6 +313,7 @@ export async function createDriveSyncEngine({
 
     // Online: pull cloud index first
     const tree = await cloud.list()
+    lastSyncedAt = Date.now()
     const cloudMap = new Map()
     for (const item of tree?.items ?? []) {
       const p = normalizeDrivePath(item.path)
@@ -413,7 +415,7 @@ export async function createDriveSyncEngine({
       }
       if (prev && prev.rev === remote.rev && prev.sha256 === remote.sha256 && localFiles.has(relPath)) continue
       // Pull new or updated file (always materialize pinned files and all files in baseline local sync dir)
-      const bytes = await cloud.download(relPath)
+      const bytes = await cloud.download(relPath, { rev: remote.rev })
       const dlSha = createHash('sha256').update(bytes).digest('hex')
       if (remote.sha256 && dlSha !== remote.sha256) {
         throw Object.assign(new Error(`Downloaded SHA-256 mismatch for ${relPath}`), { code: 'STORAGE_CHECKSUM_MISMATCH' })
@@ -481,7 +483,7 @@ export async function createDriveSyncEngine({
     }
 
     // resolution === 'cloud'
-    const bytes = await cloud.download(relPath)
+    const bytes = await cloud.download(relPath, { rev: row.cloud_rev })
     const sha256 = createHash('sha256').update(bytes).digest('hex')
     const st = await writeLocalAtomic(relPath, bytes)
     stmts.upsertLocal.run(relPath, stamp(st), sha256, row.cloud_rev)
@@ -537,6 +539,12 @@ export async function createDriveSyncEngine({
     isPinned: rawPath => Boolean(stmts.isPinned.get(normalizeDrivePath(rawPath))),
     status: () => ({
       root,
+      offline: !isOnline(),
+      lastSyncedAt: lastSyncedAt || null,
+      items: stmts.allCloud.all().map(row => ({
+        path: row.path, rev: row.rev, sizeBytes: row.size_bytes, sha256: row.sha256,
+        deletedAt: row.deleted_at, updatedAt: row.updated_at, updatedByDevice: row.updated_by_device,
+      })),
       conflicts: listConflicts(),
       pins: listPins(),
       projection: projectionHandle ? (projectionHandle.status?.() ?? 'active') : (projectionError ? `degraded: ${projectionError}` : 'disabled'),
@@ -545,6 +553,7 @@ export async function createDriveSyncEngine({
     async close() {
       closed = true
       if (watcher) { try { watcher.close() } catch { /* ignore */ } watcher = null }
+      events.removeAllListeners()
       try { await projectionHandle?.close?.() } catch { /* ignore */ }
       try { db.close() } catch { /* ignore */ }
     },

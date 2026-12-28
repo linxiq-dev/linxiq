@@ -96,7 +96,8 @@ import { bindPluginHostToMcpGateway } from './plugins/mcp-provider.js'
 import { folderOperation, personalWorkspace } from './folders.js'
 import { directOwnerOperation, readPeerKind } from './peer-kind.js'
 import { playSpeech } from './speech.js'
-import { serveLocalMcp } from './local-mcp.js'
+import { FLOWS_TOOL, SECRETS_TOOL, serveLocalMcp } from './local-mcp.js'
+import { createMcpDeviceTools } from './mcp-device-tools.js'
 import { askOver, askPlugin, callDevice, sayingWhy } from './link-lost.js'
 import { eachLine } from './lines.js'
 import { whereToTurnOn } from './where-to.js'
@@ -959,7 +960,7 @@ async function start() {
   // The account vault (vault.js): opened for the account here or on another computer, its key kept here once
   // opened (signing in with the password opens it). The notebook and the 做法库 go into it as two items, merged with
   // the copy here both ways; the end-to-end sync between computers goes on beside it for older linxiq.
-  let vaultState, vaultTimer, vaultSyncing, hostIdentity
+  let vaultState, vaultTimer, vaultSyncing, vaultSyncQueued = false, hostIdentity
   const vaultSession = () => runtime
   const vaultScope = () => {
     const current = runtime, server = settings.server, account = settings.account
@@ -1050,29 +1051,82 @@ async function start() {
   const scheduleVaultSync = (delayMs = 3_000) => { clearTimeout(vaultTimer); vaultTimer = setTimeout(() => void syncVault(), delayMs); vaultTimer.unref?.() }
   let rotationShown
   const handoffsShown = new Set()
-  const syncVault = () => vaultSyncing ??= (async () => {
-    try {
-      if (!runtime || !settings.server || !settings.account) return
-      if (settings.vaultPolicy === 'none' || !settings.vaultPolicy && settings.role === 'worker') return
-      const source = vault(), { check } = vaultScope()
-      // P0-4: Honor AccountVault.shouldPoll() — stop background polling immediately when disabled / awaiting_handoff / account_switched.
-      if (typeof source.shouldPoll === 'function' && !source.shouldPoll()) return
-      const current = () => { check(); if (source !== vault()) throw new Error('保险箱实例已切换') }
-      const status = typeof source.syncStatus === 'function' ? await source.syncStatus() : await source.status()
-      current()
-      if (!status?.open) return
-      if (typeof source.fulfillPendingHandoffs === 'function') {
-        await source.fulfillPendingHandoffs().catch(err => {
-          if (err?.code !== 'METHOD_NOT_FOUND') console.warn(`vault: handoff fulfill: ${err?.code ?? err?.message}`)
-        })
-      }
-    } catch (error) {
-      if (error?.code && !['METHOD_NOT_FOUND', 'VAULT_AWAITING_HANDOFF', 'VAULT_DISABLED_ON_DEVICE', 'VAULT_ACCOUNT_SWITCHED'].includes(error.code)) {
-        console.warn(`vault: ${error.code ?? error.message}`)
-      }
+  const syncVault = ({ requestHandoff = false } = {}) => {
+    // A push that arrives during status/request must cause one more pass, not disappear behind the in-flight promise.
+    vaultSyncQueued ||= requestHandoff
+    if (vaultSyncing) return vaultSyncing
+    vaultSyncing = (async () => {
+      let epochRecovery = false
+      do {
+        const mayRequest = vaultSyncQueued
+        vaultSyncQueued = false
+        try {
+          if (!runtime || !settings.server || !settings.account) continue
+          if (settings.vaultPolicy === 'none' || !settings.vaultPolicy && settings.role === 'worker') continue
+          const source = vault(), { check } = vaultScope()
+          // Awaiting devices sleep between explicit online/push recovery checks; open devices keep their slow fallback.
+          if (!mayRequest && typeof source.shouldPoll === 'function' && !source.shouldPoll()) continue
+          const current = () => { check(); if (source !== vault()) throw new Error('保险箱实例已切换') }
+          const status = typeof source.syncStatus === 'function' ? await source.syncStatus() : await source.status()
+          current()
+          if (status?.open) {
+            if (typeof source.fulfillPendingHandoffs === 'function') {
+              await source.fulfillPendingHandoffs().catch(err => {
+                if (err?.code !== 'METHOD_NOT_FOUND') console.warn(`vault: handoff fulfill: ${err?.code ?? err?.message}`)
+              })
+            }
+            continue
+          }
+          if ((status?.vaultEpoch ?? 0) < 1) continue
+          // After an explicit email-OTP reset, one person action initializes the new epoch; never request an old key.
+          if (status.rebuildPending) continue
+          // A delivered envelope survives process restarts and an offline gap. Receive it before making a new request.
+          if (status.pendingHandoff?.status === 'delivered' && status.pendingHandoff.id) {
+            await source.receiveHandoff(status.pendingHandoff.id)
+            current()
+            await source.syncStatus()
+          } else if (mayRequest) {
+            // First online (and every later reconnect) starts or re-announces this device's handoff without a click.
+            await source.requestHandoff()
+            current()
+          }
+        } catch (error) {
+          if (error?.code === 'VAULT_EPOCH_MISMATCH' && !epochRecovery) {
+            // syncStatus dropped the stale epoch key; exactly one immediate pass requests the new epoch.
+            epochRecovery = true
+            vaultSyncQueued = true
+          } else if (error?.code && !['METHOD_NOT_FOUND', 'VAULT_AWAITING_HANDOFF', 'VAULT_DISABLED_ON_DEVICE', 'VAULT_ACCOUNT_SWITCHED', 'VAULT_EPOCH_MISMATCH'].includes(error.code)) {
+            console.warn(`vault: ${error.code ?? error.message}`)
+          }
+        }
+      } while (vaultSyncQueued)
+    })().finally(() => { vaultSyncing = null })
+    return vaultSyncing
+  }
+  const onVaultHandoff = notice => {
+    const currentId = runtime?.hostStatus().deviceId
+    if (!currentId || !settings.account) return
+    if (notice?.targetDeviceId !== currentId) {
+      // An unlocked old device re-reads status and all binding fields before sealing the master key.
+      void syncVault()
+      return
     }
-  })().finally(() => { vaultSyncing = null })
-  const firstVaultSync = setTimeout(() => void syncVault(), 30_000).unref()
+    // The same event kind is sent after challenge verification and delivery. Before delivery this is a harmless
+    // VAULT_AWAITING_HANDOFF; receiveHandoff itself verifies user + epoch + device + pubkey before unsealing.
+    void (async () => {
+      const source = vault()
+      const received = await source.receiveHandoff(notice.handoffId)
+      if (received?.open) {
+        await source.syncStatus()
+        console.log(`vault: received epoch ${received.epoch} key handoff`)
+      }
+    })().catch(error => {
+      if (!['VAULT_AWAITING_HANDOFF', 'VAULT_ACCOUNT_SWITCHED', 'GUARD_ACCOUNT_MISMATCH'].includes(error?.code)) {
+        console.warn(`vault: handoff receive: ${error?.code ?? error?.message}`)
+      }
+    })
+  }
+  const firstVaultSync = setTimeout(() => void syncVault({ requestHandoff: true }), 30_000).unref()
   const periodicVaultSync = setInterval(() => void syncVault(), 2 * 60_000).unref()
   // Secrets in the vault (vault-secrets.js): an Agent uses one without getting it; its first use by each Agent waits
   // for the person on the web (secret.use), then holds until they take it back on the 保险箱 page.
@@ -1467,12 +1521,25 @@ async function start() {
     }]))
   // The account's other computers, opened from here (viewer.js) with this computer's controller role.
   let desktopLink, hostId
+  const gatewayResourceListeners = new Map() // MCP sessionId → Set<listener>
+  const gatewaySubscriptions = keepSubscriptions({
+    open: () => desktopController(),
+    onEvent: (event, holders) => {
+      const sessionIds = holders ?? gatewayResourceListeners.keys()
+      for (const sessionId of sessionIds) {
+        for (const listener of gatewayResourceListeners.get(sessionId) ?? []) {
+          try { listener(event) } catch { /* one closing MCP session cannot break the others */ }
+        }
+      }
+    },
+  })
   const desktopController = () => {
     if (!remoteServer()) return Promise.reject(new Error('请先登录 Remote'))
     desktopLink ??= (async () => {
       await reachServer(remoteServer())
       const link = new LinkController({ home: remoteHome(), server: remoteServer(), name: settings.name || defaultName(), logger })
       await link.start()
+      gatewaySubscriptions.follow(link)
       return link
     })().catch(error => { desktopLink = undefined; throw error })
     return desktopLink
@@ -2217,6 +2284,13 @@ async function start() {
   async function disconnectRemote() {
     const previous = runtime
     runtime = undefined
+    clearTimeout(v1DriveSyncTimer)
+    v1DriveSyncTimer = null
+    if (v1DriveOpening) await v1DriveOpening.catch(() => {})
+    const drive = v1DriveHandle
+    v1DriveHandle = null
+    v1DriveOpening = null
+    await drive?.engine.close().catch(() => {})
     await storage.close()
     await plugins.disconnect().catch(() => {})
     resetToolPermissions()
@@ -2336,6 +2410,9 @@ async function start() {
     } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
     throw new RpcError('INVALID_ARGUMENT', 'link.secrets takes action list, propose, request or run')
   }
+  // Replaced by the serialized drive scheduler once its handlers are installed below.
+  // Early connection callbacks must not observe the later declarations in their TDZ.
+  let scheduleV1DriveSync = () => {}
   async function connectRemote() {
     const groupServers = new Map()
     const flowRuns = new Map()
@@ -3044,6 +3121,11 @@ async function start() {
       connectionSource: deviceHost.connectionSource,
       connectionsPerPeer: DEVICE_HOST_CONNECTIONS_PER_PEER,
       capabilities: deviceHost.capabilities,
+      onControlEvent: frame => {
+        if (frame.type === 'vault.handoff.notify') onVaultHandoff(frame.payload)
+        if (frame.type === 'cloud.event' && frame.payload.kind === 'storage') scheduleV1DriveSync({ immediate: true })
+      },
+      onOnline: () => { void syncVault({ requestHandoff: true }); scheduleV1DriveSync({ immediate: true }) },
       createPeerRouter: (context, send) => {
         if (!context.assist && !context.organization) peerSenders.set(context.connectionId, { deviceId: context.peerDeviceId, send })
         terminalSenders.set(context.connectionId, send)
@@ -3169,6 +3251,7 @@ async function start() {
     talks?.stop(); mirrors?.close?.()
     canvas?.close()
     await mcpGateway?.close?.().catch(() => {})
+    gatewaySubscriptions.close()
     webviewHost.close()
     pages.stop()
     desktopWindow.close()
@@ -3189,6 +3272,8 @@ async function start() {
   // Linxiq 1.0 Cloud Drive (R2), Vault Route A, Cloud Flows, Services & Plugin Market control handlers
   let v1DriveHandle = null
   let v1DriveOpening = null
+  let v1DriveSyncTimer = null
+  let v1DriveSyncQueue = Promise.resolve()
   const ensureV1Drive = async () => {
     if (v1DriveHandle) return v1DriveHandle
     if (!runtime || !settings.server) throw new Error('请先登录 Linxiq 账号')
@@ -3199,10 +3284,37 @@ async function start() {
       token: () => runtime.hostAccessToken(),
       deviceId: hostId || 'local',
       isOnline: () => runtime?.hostStatus().online === true,
-      registerSidebarShortcut: true,
+      registerSidebarShortcut: !LAB,
       log: line => console.log(line),
-    }).then(h => { v1DriveHandle = h; return h }).finally(() => { v1DriveOpening = null })
+    }).then(h => {
+      v1DriveHandle = h
+      h.engine.events.on('local-change', () => scheduleV1DriveSync())
+      return h
+    }).finally(() => { v1DriveOpening = null })
   }
+  function syncV1Drive() {
+    const host = runtime, server = settings.server
+    if (!host || !server || stopping) return Promise.resolve({ skipped: true })
+    const run = v1DriveSyncQueue.then(async () => {
+      if (runtime !== host || settings.server !== server || stopping) return { skipped: true }
+      const { engine } = await ensureV1Drive()
+      if (runtime !== host || settings.server !== server || stopping) return { skipped: true }
+      return engine.sync()
+    })
+    v1DriveSyncQueue = run.catch(error => { console.warn(`drive sync: ${error.message}`) })
+    return run
+  }
+  scheduleV1DriveSync = ({ immediate = false } = {}) => {
+    if (stopping || !settings.server || !runtime || runtime.hostStatus().accountRequired) return
+    clearTimeout(v1DriveSyncTimer)
+    const host = runtime
+    v1DriveSyncTimer = setTimeout(() => {
+      v1DriveSyncTimer = null
+      if (runtime === host && !stopping) void syncV1Drive().catch(() => {})
+    }, immediate ? 0 : 500)
+    v1DriveSyncTimer.unref?.()
+  }
+  if (runtime?.hostStatus().online && settings.server) scheduleV1DriveSync({ immediate: true })
   const ensureHostIdentityLoaded = async () => {
     if (!hostIdentity && settings.server) {
       hostIdentity = await identities(settings).loadOrCreate(settings.name)
@@ -3216,9 +3328,20 @@ async function start() {
   })
   control.v1Drive = async ({ op = 'status', ...p } = {}) => {
     const { cloud, engine } = await ensureV1Drive()
-    const tree = async () => ({ ...engine.status(), device: hostId, items: (await cloud.list({ includeDeleted: true })).items })
+    const tree = async () => {
+      const cached = engine.status()
+      // An offline sync has already queued local edits with their baseRev. Do not
+      // turn that successful local operation into `fetch failed` by immediately
+      // asking for the cloud tree; return the last cached metadata explicitly.
+      if (!runtime?.hostStatus().online) return { ...cached, device: hostId, offline: true }
+      return { ...cached, offline: false, device: hostId, items: (await cloud.list({ includeDeleted: true })).items }
+    }
     if (op === 'status' || op === 'tree') return tree()
-    if (op === 'sync') return { ...await engine.sync(), ...await tree() }
+    if (op === 'sync') {
+      clearTimeout(v1DriveSyncTimer)
+      v1DriveSyncTimer = null
+      return { ...await syncV1Drive(), ...await tree() }
+    }
     if (op === 'list' || op === 'ls') return cloud.list({ prefix: p.prefix, includeDeleted: p.includeDeleted === true })
     if (op === 'quota') return cloud.quota()
     if (op === 'conflicts') return { conflicts: engine.listConflicts() }
@@ -3320,37 +3443,14 @@ async function start() {
   }
   const mcpCoreTools = [
     {
-      name: 'link_devices',
-      description: 'List signed-in account devices and local Linxiq host status.',
-      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-      async call() {
-        const localStatus = control.status()
-        let items = []
-        if (runtime && settings.server) {
-          const res = await vaultScope().api('GET', '/api/v1/devices').catch(() => ({ items: [] }))
-          items = Array.isArray(res?.items) ? res.items : []
-        }
-        return { content: [{ type: 'text', text: JSON.stringify({ selfDeviceId: hostId ?? null, online: localStatus.online, devices: items }, null, 2) }] }
-      },
-    },
-    {
       name: 'link_secrets',
-      description: 'List this computer\'s account-vault secrets without values, propose an import, make an allowed request with {{secret}}, or inject an allowed secret into a command. Outputs are masked.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          action: { type: 'string', enum: ['list', 'propose', 'request', 'run'] },
-          device: { type: 'string', description: 'This computer only; other device names are rejected.' },
-          secret: { type: 'string' }, method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'] },
-          url: { type: 'string' }, headers: { type: 'object', additionalProperties: { type: 'string' } },
-          body: {}, env: { type: 'object', additionalProperties: { type: 'string' } },
-          command: { type: 'string' }, cwd: { type: 'string' }, timeoutMs: { type: 'integer', minimum: 1, maximum: 3600000 },
-          items: { type: 'array', minItems: 1, maxItems: 40 },
-        },
-        required: ['action'],
-        additionalProperties: false,
-      },
+      description: 'Use account-vault secrets on this or another allowed computer without seeing their values: list metadata, propose local sources, make an allowed HTTP request with {{secret}}, or inject allowed values into a command. Outputs are masked.',
+      inputSchema: SECRETS_TOOL.inputSchema,
       async call(args, { agentLabel, sessionId }) {
+        const local = args.device && [settings.name, hostId, 'here'].includes(args.device)
+        if ((!args.device && vaultState?.isOpen() !== true) || args.device && !local) {
+          return mcpDeviceTools.call(sessionId, agentLabel, 'link_secrets', args)
+        }
         const out = await secretsOperation(args, { deviceId: `local-mcp:${sessionId}` }, { localAgent: agentLabel })
         return { content: [{ type: 'text', text: JSON.stringify(out) }] }
       },
@@ -3394,44 +3494,91 @@ async function start() {
     },
     {
       name: 'link_flows',
-      description: 'List or inspect cloud-synced private/team flows (/api/v1/flows).',
+      description: `Cloud private/team flow list and inspection (op list/get), plus the complete device-side workflow: ${FLOWS_TOOL.description}`,
       inputSchema: {
-        type: 'object',
-        properties: {
-          op: { type: 'string', enum: ['list', 'get'] },
-          id: { type: 'string' },
-          visibility: { type: 'string', enum: ['private', 'team'] },
-        },
-        required: ['op'],
-        additionalProperties: false,
+        ...FLOWS_TOOL.inputSchema,
+        properties: { ...FLOWS_TOOL.inputSchema.properties, op: { type: 'string', enum: ['list', 'get'] }, visibility: { type: 'string', enum: ['private', 'team'] } },
+        required: [], anyOf: [{ required: ['action'] }, { required: ['op'] }],
       },
-      async call(args) {
+      async call(args, { agentLabel, sessionId }) {
+        if (!args.op) return mcpDeviceTools.call(sessionId, agentLabel, 'link_flows', args)
         const out = await control.flowsV1(args)
         return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
       },
     },
     {
       name: 'link_services',
-      description: 'List shared HTTP/WS services registered on the 1.0 Control Plane (/api/v1/services).',
+      description: `${SERVICES_TOOL.description} op list reads the account-wide 1.0 Control Plane service registry; action list/publish/call and the other actions operate through the selected device.`,
       inputSchema: {
-        type: 'object',
-        properties: {
-          op: { type: 'string', enum: ['list'] },
-        },
-        additionalProperties: false,
+        ...SERVICES_TOOL.inputSchema,
+        properties: { ...SERVICES_TOOL.inputSchema.properties, op: { type: 'string', enum: ['list'] } },
+        required: [], anyOf: [{ required: ['action'] }, { required: ['op'] }],
       },
-      async call() {
-        const out = await control.servicesV1({ op: 'list' })
+      async call(args, { agentLabel, sessionId }) {
+        if (!args.op) return mcpDeviceTools.call(sessionId, agentLabel, 'link_services', args)
+        const out = await control.servicesV1({ op: args.op })
         return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
       },
     },
   ]
+  const withAccountLink = run => async (...args) => run(await desktopController(), ...args)
+  const mcpDeviceTools = createMcpDeviceTools({
+    version: VERSION, masterName: settings.name, masterId: settings.machineId,
+    controller: {
+      devices: withAccountLink((link, options) => link.devices(options)),
+      resolve: withAccountLink((link, name) => link.resolve(name)),
+      resolveBrowser: withAccountLink((link, name) => link.resolveBrowser(name)),
+      tools: withAccountLink((link, deviceId, connector, options) => link.tools(deviceId, connector, options)),
+      describe: withAccountLink((link, deviceId) => link.describe(deviceId, { quiet: true })),
+      resources: withAccountLink((link, deviceId, connector, method, params, options) => askPlugin(link, deviceId, connector, method, params, options)),
+      subscribeResource: (sessionId, deviceId, connector, uri, options) => gatewaySubscriptions.subscribe(sessionId, deviceId, connector, uri, options),
+      unsubscribeResource: (sessionId, deviceId, connector, uri, options) => gatewaySubscriptions.unsubscribe(sessionId, deviceId, connector, uri, options),
+      onResourceNotification: (sessionId, listener) => {
+        let listeners = gatewayResourceListeners.get(sessionId)
+        if (!listeners) gatewayResourceListeners.set(sessionId, listeners = new Set())
+        listeners.add(listener)
+        return () => {
+          listeners.delete(listener)
+          if (!listeners.size) gatewayResourceListeners.delete(sessionId)
+        }
+      },
+      call: withAccountLink((link, deviceId, connector, name, args, options) => callDevice(link, deviceId, connector, name, args, options)),
+      endOperator: withAccountLink((link, deviceId, session) => link.endOperator(deviceId, session)),
+      browserOpen: withAccountLink((link, deviceId, browser) => link.browserOpen(deviceId, browser)),
+      browserProfiles: withAccountLink((link, deviceId, params) => link.browserProfiles(deviceId, params)),
+      flows: withAccountLink((link, deviceId, params) => askOver(link, deviceId,
+        remote => remote.client.rpc('link.flows', params, undefined, { timeoutMs: 30_000 }), { reads: params?.action === 'get', look: 'list the flows' })),
+      secrets: withAccountLink((link, deviceId, params) => askOver(link, deviceId,
+        remote => remote.client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 660_000 }),
+        { reads: params?.action === 'list', look: 'check what the request or command was to change' })),
+      pluginEvents: withAccountLink((link, deviceId, method, params, options) => askPlugin(link, deviceId, 'plugin:events', method, params, options)),
+      here: async () => ({ machineId: settings.machineId, started: false }),
+      feedback: withAccountLink((link, method, path, body) => serverRequest(link, method, path, body)),
+      assist: async ({ code, password, end } = {}) => {
+        const link = await desktopController()
+        if (end) return endAssist(link, end)
+        try { return await redeemAssist(link, assistCredentials(code, password)) }
+        catch (error) { throw new Error(assistMessage(error)) }
+      },
+      assistAsk: withAccountLink((link, deviceId, params, signal) => askOver(link, deviceId,
+        remote => remote.client.rpc('link.assist', { op: 'ask', person: settings.name || defaultName(), ...params }, signal, { timeoutMs: (Number(params?.waitMs) || 0) + 15_000 }), { reads: true })),
+      assistJoined: params => requestControl('assistJoined', params, home, 15_000).catch(() => null),
+    },
+    previewFactory: agentLabel => createAgentPreview({
+      controller: desktopController, name: agentLabel,
+      canUseDesktop: async device => Boolean(runtime?.hostStatus().online && device.online !== false && process.platform !== 'linux'),
+      openDesktop: device => viewer.view({ deviceId: device.deviceId, control: false }),
+      closeDesktop: device => viewer.viewEnd({ deviceId: device.deviceId }),
+      log: line => console.log(line),
+    }),
+  })
   try {
     mcpGateway = await createLocalMcpGateway({
       dataDir: home,
       driveDir: settings.driveDir || resolvedPaths.driveDir,
       getInjectPaths: () => Array.isArray(settings.contextInjectPaths) && settings.contextInjectPaths.length ? settings.contextInjectPaths : ['AGENTS.md'],
       coreTools: mcpCoreTools,
+      sessionTools: mcpDeviceTools,
       version: VERSION,
       log: line => console.log(line),
     })

@@ -91,7 +91,7 @@ const SCREENS_MS = 2 * 60 * 60_000, ASKED_MS = 3_000, SAID_MS = 800
 const BROWSER_FALLBACK = { name: 'browser', description: 'Operate this browser through the linxiq extension: every call names a session (one tab of your own); open starts it with a URL. The full description of this tool comes once the browser has started (call link_devices again).',
   inputSchema: { type: 'object', properties: { session: { type: 'string' }, action: { type: 'string' }, url: { type: 'string' } }, required: ['session', 'action'] } }
 const FLOWS = `${PREFIX}flows`
-const FLOWS_TOOL = { name: FLOWS,
+export const FLOWS_TOOL = { name: FLOWS,
   description: 'The account’s 做法库 (flow library): list flows and site memory, read a flow with its guide, run its browser steps, or export it as Playwright TypeScript or Markdown. A guide-only flow returns its guide for you to follow. draft summarizes a browser session; propose adds, edits or removes a flow after the person approves on the web. A flow has name, sites, optional description, guide (up to 4000 characters), params, steps and pace. Steps start with open, use role and label or text instead of refs, and can bind {{param}}. An expect ({ text?, url?, gone? }) checks the result of a step. Mark submit, delete or send irreversible: true, and payment or transfer irreversible: "payment". Replay waits for the person before a marked step. A person step ({ action: "person", note }) stops for you to request handoff. Never take passwords or verification codes, even as params. remember takes a site note or its preferred pace.',
   inputSchema: { type: 'object', properties: {
     action: { type: 'string', enum: ['list', 'read', 'run', 'draft', 'propose', 'repair', 'remember', 'export', 'import'] },
@@ -116,8 +116,8 @@ const FLOWS_TOOL = { name: FLOWS,
     pace: { type: 'string', enum: ['human', 'fast', 'none'], description: 'For run: human or fast instead of the flow\'s and the site memory\'s. For remember: the pace the site wants (none: no longer)' } },
     required: ['action'], additionalProperties: false } }
 const SECRETS = `${PREFIX}secrets`
-const SECRETS_TOOL = { name: SECRETS,
-  description: 'The secrets in the account\'s vault (API keys, tokens, database passwords the person put in linxiq\'s 保险箱 page): use one without getting it — you never see its value, and never ask your user for one (tell them to add it on the 保险箱 page). list gives them (name, kind, the hosts each may be sent to, whether it may go into commands) from a computer where the vault is open. request makes an HTTP request from that computer with the secret put in where you write {{secret}} (in a header value or the body, not the address), only to its hosts and over https; you get the status, a few headers and the body, with the secret masked. run runs a command there with secrets in its environment ({ "OPENAI_API_KEY": "openai" }), only for secrets the person allowed in commands, where commands are switched on; the output has them masked. The first use of a secret by an Agent asks the owner (and persists until revoked), or skips approval automatically for the owner\'s own Agents on eligible API keys/tokens when unattended mode is enabled in 保险箱. propose submits metadata (including hosts and optional command: true) and local source pointers for the owner to review and import on that computer. Never send plaintext.',
+export const SECRETS_TOOL = { name: SECRETS,
+  description: 'The secrets in the account\'s vault (API keys, tokens, database passwords the person put in linxiq\'s 保险箱 page): use one without getting it — you never see its value, and never ask your user for one (tell them to add it on the 保险箱 page). list gives them (name, kind, the hosts each may be sent to, whether it may go into commands) from a computer where the vault is open. request makes an HTTP request from that computer with the secret put in where you write {{secret}} (in a header value or the body, not the address), only to its hosts and over https; you get the status, a few headers and the body, with the secret masked. run runs a command there with secrets in its environment ({ "OPENAI_API_KEY": "openai" }), only for secrets the person allowed in commands, where commands are switched on; the output has them masked. The account owner\'s ordinary Agents are default-open in 1.0, subject to each entry\'s host/command policy, device permissions, audit and revocation; no legacy per-Agent first-use grant is created from a self-declared MCP label. propose submits metadata (including hosts and optional command: true) and local source pointers for the owner to review and import on that computer. Never send plaintext.',
   inputSchema: { type: 'object', properties: {
     action: { type: 'string', enum: ['list', 'propose', 'request', 'run'] },
     items: { type: 'array', minItems: 1, maxItems: 40, items: { type: 'object', additionalProperties: false, required: ['name', 'source'],
@@ -168,13 +168,13 @@ const PROXIES_TOOL = {
 }
 const BROWSER_PROFILES = `${PREFIX}browser_profiles`
 const BROWSER_PROFILES_TOOL = { name: BROWSER_PROFILES,
-  description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Daily Agent browsers default to Edge/Chrome; pass brand "fingerprint" for the verified C++ fingerprint-chromium kernel (distinct Canvas/WebGL/Audio/Timezone/Lang per profile, low-RAM, optional headless). list shows them; create makes a new one (not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it; stop gracefully closes a running profile to 0 RAM while keeping sign-ins & seed on disk; switch_ip hot-swaps a pool-backed profile\'s exit IP without restarting the browser; keepalive configures randomized refresh intervals for persistent cloud-agent web apps (e.g. Muse). Only the person removes an Agent browser (设置 → 浏览器管理). devtools (name) gives the Agent browser\'s loopback DevTools address for local Playwright.',
+  description: 'Agent fingerprint browsers on a linxiq computer: isolated profiles with their own sign-ins, Canvas/WebGL/Audio/Timezone/Lang fingerprint seed and optional proxy/geo settings. list shows them; create makes one (not started), then use link_browser with device "<computer>/Agent·<name>". stop closes a running profile while retaining its sign-ins and seed; switch_ip changes a pool-backed exit; keepalive configures an existing persistent web app. Only the person removes a profile. devtools returns its loopback DevTools address for local Playwright.',
   inputSchema: { type: 'object', properties: {
     device: { type: 'string', description: 'The computer (a name from link_devices)' },
     action: { type: 'string', enum: ['list', 'create', 'devtools', 'stop', 'switch_ip', 'keepalive'] },
     name: { type: 'string', description: 'Profile name (1–24 chars) or title (Agent·<name>).' },
     restart: { type: 'boolean', description: 'For devtools: restart with a debugging port when running without one.' },
-    brand: { type: 'string', enum: ['edge', 'chrome', 'fingerprint'], description: 'For create: edge/chrome for daily Agent use (default); "fingerprint" for C++ isolated fingerprint kernel.' },
+    brand: { type: 'string', enum: ['fingerprint'], description: 'For create: the isolated Agent fingerprint kernel (the only Agent-browser brand in 1.0).' },
     display: { type: 'string', enum: ['visible', 'headless'], description: 'For create with fingerprint: "visible" (default) or "headless" (--headless=new, ~270 MB RAM).' },
     geo: { type: 'object', properties: { country: { type: 'string' }, timezone: { type: 'string' }, lang: { type: 'string' }, acceptLanguage: { type: 'string' } }, additionalProperties: false },
     network: {
@@ -238,7 +238,7 @@ const ASSIST = 'link_assist'
 const PLUGIN_EVENTS = `${PREFIX}plugin_events`
 const PLUGIN_EVENTS_TOOL = {
   name: PLUGIN_EVENTS,
-  description: 'Receive and acknowledge routed real-time plugin events (such as WeChat new messages and unread alerts) from a linxiq computer over the encrypted peer channel — works both locally and remotely without accessing local files. action="poll" (default) waits up to wait_ms (0–25000 ms) for the first event and drains up to limit (1–20) queued events. They are confirmed to the computer by your next linxiq call after the answer (auto_ack=true, the default); events of an answer you never got come again, with the same deliveryId. action="ack" confirms delivery_ids at once, and is the only way with auto_ack=false. 后台等一条已授权事件可运行 linxiq plugin wait --as <当前主控名称> --device <来源电脑> --plugin <插件名> --once，复用当前连接并在输出 JSON 后签收。避免同时领取同一队列。',
+  description: 'Receive and acknowledge routed real-time plugin events (such as WeChat new messages and unread alerts) from a linxiq computer over the encrypted peer channel — works both locally and remotely without accessing local files. action="poll" (default) waits up to wait_ms (0–25000 ms) for the first event and drains up to limit (1–20) queued events. They are confirmed to the computer by your next linxiq call after the answer (auto_ack=true, the default); events of an answer you never got come again, with the same deliveryId. action="ack" confirms delivery_ids at once, and is the only way with auto_ack=false. Use the same MCP session for later polls or acknowledgements; there is no CLI identity flag or second listener. Avoid two consumers draining the same queue.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -1253,7 +1253,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const { devices } = await discover(true).catch(() => catalog)
       const id = redeemed.device.deviceId, find = () => catalog.devices.find(row => !row.browser && (row.deviceId === id || row.endpointId === id))
       // The person there sees who is there before anything happens, and lets this Agent in if the code did not.
-      const talking = await controller.assistJoined?.({ grantId: redeemed.grantId, deviceId: id, name: redeemed.device.name })
+      await controller.assistJoined?.({ grantId: redeemed.grantId, deviceId: id, name: redeemed.device.name })
       const shut = find() && await letIn(find(), 'computer', signal), device = find() ?? devices.find(row => !row.browser && (row.deviceId === id || row.endpointId === id))
       const tools = device ? (device.describe?.connectors ?? []).flatMap(connector => connector.tools) : []
       const text = [
@@ -1264,7 +1264,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           : !device ? 'It has not listed its tools yet: call link_devices in a moment.'
           : tools.length ? `Tools: ${tools.map(tool => `${PREFIX}${tool}`).join(', ')}.`
           : 'No tools are granted for an Agent: ask its owner to allow Agent tools (AI 操作) for this assistance, or to send an AI 排查 invite.',
-        talking?.discussion ? `Your user, the person there and you talk in a discussion (讨论) both people have on their screen: link_canvas { device: "${id}", say: "…" }; what is said there comes with whatever you call. ${BETWEEN}` : `Ask the person there with a card (link_canvas { device: "${id}", text, buttons, ask }). ${BETWEEN}`,
+        BETWEEN,
         'Tell your user what you do on this computer; end the assistance (end: grantId) when done.',
       ].join(' ')
       return { content: [{ type: 'text', text }] }
@@ -1685,7 +1685,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         clientConversation = conversationInfo(params._meta?.['linxiq.com/conversation'])
         // Jev may come on now (a key the service accepts, agent-jev.js): the tools then offer intent and goals.
         if (jev) void jev.check().then(toolsChanged, () => {})
-        const instructions = 'linxiq: operate the computers and browsers of your account. Call link_devices first: it also gives what each computer is and the account notebook (账号记事本, with the usage conventions) — which computer or browser for which task, the person\'s preferences and their servers; follow it. The linxiq skill, when installed, has the full guide.'
+        const instructions = 'linxiq: operate the computers and browsers of the account through this gateway. Call link_devices first and use the returned device names and current capabilities. User rules come from cloud-drive AGENTS.md and the gateway context, not a separate account notebook. The current linxiq skill has the full guide.'
           + (controller.assist ? ' To help someone else, link_assist connects once with the device code and password (or the assist code) the user gives you.' : '')
           + (preview ? ` 开始桌面操作前调用 link_preview：返回本地预览地址时，${agentId === 'codex' ? '用 Codex 桌面端的内置浏览器' : '在你自己的浏览器面板里'}打开并复用同一个标签页，否则把链接给用户。做完了或用户让你停下时，用 link_preview 的 close: true 结束它。` : '')
         return write({ jsonrpc: '2.0', id, result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: true }, ...(controller.resources ? { resources: { subscribe: true, listChanged: true } } : {}) }, serverInfo: { name: 'linxiq', version }, instructions } })

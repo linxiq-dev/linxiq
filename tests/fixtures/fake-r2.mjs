@@ -14,7 +14,7 @@ function valid(req, url, keys, now) {
   if (!Number.isFinite(at) || now < at - 60000 || now >= at + ttl * 1000 || !(ttl > 0 && ttl <= 10800) ||
     q.get('X-Amz-Credential') !== keys.accessKeyId + '/' + scope || q.get('X-Amz-Algorithm') !== 'AWS4-HMAC-SHA256') return false
   const names = q.get('X-Amz-SignedHeaders')?.split(';') ?? []
-  if (!names.includes('host') || names.some(name => !req.headers[name]) || req.headers['x-amz-meta-sha256'] && !names.includes('x-amz-meta-sha256')) return false
+  if (!names.includes('host') || names.some(name => !req.headers[name]) || req.headers['x-amz-meta-sha256'] && !names.includes('x-amz-meta-sha256') || req.headers['x-amz-checksum-sha256'] && !names.includes('x-amz-checksum-sha256')) return false
   const signed = names.map(name => name + ':' + req.headers[name].trim().replace(/\s+/g, ' ')).join('\n')
   const query = [...q].filter(([k]) => k !== 'X-Amz-Signature').map(([k, v]) => encode(k) + '=' + encode(v)).sort().join('&')
   const path = url.pathname.split('/').map(part => encode(decodeURIComponent(part))).join('/')
@@ -57,7 +57,7 @@ export async function fakeR2(t, { lock = true, pageSize = 1000 } = {}) {
       const list = [...upload.parts].map(([n, part]) => `<Part><PartNumber>${n}</PartNumber><ETag>${escape(part.tag)}</ETag><Size>${part.body.length}</Size></Part>`)
       return send(200, '<ListPartsResult>' + list.join('') + '</ListPartsResult>')
     }
-    if (method === 'HEAD') return item ? send(200, '', { 'content-length': item.body.length, 'x-amz-meta-sha256': item.sha256, ...(item.log ? { 'x-amz-meta-linxiq-log': item.log } : {}) }) : send(404)
+    if (method === 'HEAD') return item ? send(200, '', { 'content-length': item.body.length, 'x-amz-meta-sha256': item.sha256, ...(item.sha256 ? { 'x-amz-checksum-sha256': Buffer.from(item.sha256, 'hex').toString('base64') } : {}), ...(item.log ? { 'x-amz-meta-linxiq-log': item.log } : {}) }) : send(404)
     if (method === 'DELETE') {
       if (protectedKey) return send(403)
       objects.delete(path)
@@ -98,7 +98,7 @@ export async function fakeR2(t, { lock = true, pageSize = 1000 } = {}) {
         return send(200, '<CompleteMultipartUploadResult/>')
       }
       if (method !== 'PUT') return send(400)
-      api.seed(path, body, headers['x-amz-meta-sha256'])
+      api.seed(path, body, headers['x-amz-meta-sha256'] ?? (headers['x-amz-checksum-sha256'] ? Buffer.from(headers['x-amz-checksum-sha256'], 'base64').toString('hex') : undefined))
       return send(200)
     } finally { api.active-- }
   }

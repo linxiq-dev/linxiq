@@ -60,7 +60,7 @@ test('被收窄的 Agent 只能做留给它的事；没收窄的照旧；答案�
   assert.equal(again.allows('muse', 'command'), true, 'a Server without narrowing: nobody is narrowed')
 })
 
-test('freshAllows checks the current policy and rejects when it cannot read it', async t => {
+test('freshAllows checks current policy: offline/malformed answers reject; a 1.0 Server without narrowing stays open', async t => {
   const home = await mkdtemp(join(tmpdir(), 'linxiq-scopes-fresh-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   let answer = { items: { muse: ['plugins'], old: ['control', 'command', 'files', 'browser', 'services'] } }
@@ -86,11 +86,13 @@ test('freshAllows checks the current policy and rejects when it cannot read it',
   assert.equal(await check, false, 'the poll already in flight cannot authorize a later transition')
   assert.equal(requestCount, 3)
   assert.equal(scopes.allows('muse', 'plugins'), false)
-  for (const failure of ['offline', 'missing', { items: { muse: null } }]) {
+  for (const failure of ['offline', { items: { muse: null } }]) {
     answer = failure
     assert.equal(await scopes.freshAllows('muse', 'plugins'), false)
     assert.equal(scopes.allows('muse', 'plugins'), false)
   }
+  answer = 'missing'
+  assert.equal(await scopes.freshAllows('muse', 'plugins'), true, '404 means this 1.0 Server has no narrowing')
   answer = { items: {} }
   assert.equal(await scopes.freshAllows('muse', 'plugins'), true, 'a current unrestricted policy allows it')
 })

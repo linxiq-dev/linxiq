@@ -42,20 +42,18 @@ export function agentContext({ home = homedir(), platform = process.platform, en
 }
 
 /**
- * linxiq-mcp (mcp/), where this linxiq is installed with it: an Agent runs it once for every window, and all of them
- * share one linxiq process (mcp-hub.js). Beside the runtime on Windows, with the app's programs on a Mac.
+ * Locate the packaged native MCP helper for diagnostics. Agent configuration deliberately uses
+ * `linxiq mcp`, the pure stdio bridge to the sole local gateway, instead of this legacy entrypoint.
  */
 export function nativeMcp(script = process.argv[1], platform = process.platform) {
   const file = platform === 'win32' ? join(dirname(script ?? ''), 'linxiq-mcp.exe') : platform === 'darwin' ? join(dirname(script ?? ''), '..', 'MacOS', 'linxiq-mcp') : undefined
   return file && existsSync(file) ? file : undefined
 }
 
-/** The MCP server command; with an Agent id, that Agent's own sign-in name (--as) is fixed in it. */
-export function mcpEntry(ctx, id) {
-  const as = id ? ['--as', id] : []
-  if (ctx.platform !== 'win32' && ctx.shim && existsSync(ctx.shim)) return { command: ctx.shim, args: ['mcp', ...as] }
-  if (ctx.native && id) return { command: ctx.native, args: as }
-  return { command: ctx.execPath, args: [ctx.script, 'mcp', ...as] }
+/** Every Agent uses the same pure stdio bridge to the sole local gateway; per-Agent identity flags are retired. */
+export function mcpEntry(ctx) {
+  if (ctx.platform !== 'win32' && ctx.shim && existsSync(ctx.shim)) return { command: ctx.shim, args: ['mcp'] }
+  return { command: ctx.execPath, args: [ctx.script, 'mcp'] }
 }
 
 // ---- the skill ----

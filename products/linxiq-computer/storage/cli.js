@@ -4,14 +4,14 @@ export const STORAGE_USAGE = [
   '用法：linxiq storage <命令> [参数]',
   '  status [--json]                                  查看 R2 云盘与本机同步状态',
   '  ls [前缀] [--trash] [--json]                     列出文件（默认活跃文件）',
-  '  get <项目/文件> [本机路径|-]                       下载文件（- 输出到标准输出）',
-  '  put <本机文件> <项目/文件> [--base-rev N|--overwrite] 上传文件',
-  '  rm <项目/文件>                                    删除文件（保留版本历史）',
-  '  restore <项目/文件>                               恢复已删除文件',
-  '  pin <项目/文件> | unpin <项目/文件>                常驻或取消常驻本机',
+  '  get <云盘路径> [本机路径|-]                       下载文件（- 输出到标准输出）',
+  '  put <本机文件> <云盘路径> [--base-rev N|--overwrite] 上传文件',
+  '  rm <云盘路径>                                    删除文件（保留版本历史）',
+  '  restore <云盘路径>                               恢复已删除文件',
+  '  pin <云盘路径> | unpin <云盘路径>                常驻或取消常驻本机',
   '  sync [--json]                                    立即执行一次同步',
   '  conflicts [--json]                               列出 409 冲突',
-  '  resolve <项目/文件> <local|cloud|agent>            显式处理冲突，不自动覆盖',
+  '  resolve <云盘路径> <local|cloud|agent>            显式处理冲突，不自动覆盖',
 ].join('\n')
 
 export function formatBytes(n) {
@@ -105,7 +105,7 @@ export async function runStorageCli(argv, { call, stdout = line => console.log(l
   }
   if (sub === 'get') {
     const remote = cleanPath(rest[0])
-    if (!remote || !remote.includes('/')) throw new Error('用法：linxiq storage get <项目/文件> [本机路径|-]')
+    if (!remote) throw new Error('用法：linxiq storage get <云盘路径> [本机路径|-]')
     const target = rest[1] ?? basename(remote)
     const result = await ask('getFile', { path: remote, ...(target === '-' ? {} : { out: resolve(target) }) }, 600_000)
     if (target === '-') { writeRaw(Buffer.from(result.dataBase64 ?? '', 'base64')); return }
@@ -115,7 +115,7 @@ export async function runStorageCli(argv, { call, stdout = line => console.log(l
   }
   if (sub === 'put') {
     const [localFile, remoteRaw] = rest, remote = cleanPath(remoteRaw)
-    if (!localFile || !remote || !remote.includes('/')) throw new Error('用法：linxiq storage put <本机文件> <项目/文件> [--base-rev N|--overwrite]')
+    if (!localFile || !remote) throw new Error('用法：linxiq storage put <本机文件> <云盘路径> [--base-rev N|--overwrite]')
     let baseRev = 0
     if (flags.has('base-rev')) {
       baseRev = Number(flags.get('base-rev'))
@@ -131,7 +131,7 @@ export async function runStorageCli(argv, { call, stdout = line => console.log(l
   }
   if (sub === 'rm' || sub === 'delete' || sub === 'restore') {
     const remote = cleanPath(rest[0])
-    if (!remote || !remote.includes('/')) throw new Error(`用法：linxiq storage ${sub} <项目/文件>`)
+    if (!remote) throw new Error(`用法：linxiq storage ${sub} <云盘路径>`)
     const deleted = sub === 'restore'
     const entry = (await tree()).items.find(item => item.path === remote && Boolean(item.deletedAt) === deleted)
     if (!entry) throw new Error(`找不到${deleted ? '已删除' : '活跃'}文件：${remote}`)
@@ -141,7 +141,7 @@ export async function runStorageCli(argv, { call, stdout = line => console.log(l
   }
   if (sub === 'pin' || sub === 'unpin') {
     const target = cleanPath(rest[0])
-    if (!target) throw new Error(`用法：linxiq storage ${sub} <项目/文件>`)
+    if (!target) throw new Error(`用法：linxiq storage ${sub} <云盘路径>`)
     const updated = await ask(sub, { path: target })
     if (asJson) stdout(JSON.stringify(updated, null, 2)); else stdout(`${sub === 'pin' ? '已常驻' : '已取消常驻'}：${updated.path}`)
     return
@@ -155,7 +155,7 @@ export async function runStorageCli(argv, { call, stdout = line => console.log(l
   }
   if (sub === 'resolve') {
     const path = cleanPath(rest[0]), resolution = rest[1]
-    if (!path || !['local', 'cloud', 'agent'].includes(resolution)) throw new Error('用法：linxiq storage resolve <项目/文件> <local|cloud|agent>')
+    if (!path || !['local', 'cloud', 'agent'].includes(resolution)) throw new Error('用法：linxiq storage resolve <云盘路径> <local|cloud|agent>')
     const result = await ask('resolve', { path, resolution }, 600_000)
     if (asJson) stdout(JSON.stringify(result, null, 2)); else stdout(`已处理 ${result.path}：${result.resolution}`)
     return

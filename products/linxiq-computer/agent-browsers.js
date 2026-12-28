@@ -403,7 +403,7 @@ export class AgentBrowsers {
     return this.list().find(item => [item.id, item.browser, item.name.toLowerCase(), item.title.toLowerCase()].includes(wanted))
   }
 
-  /** A new Agent browser (not started): Edge/Chrome by default for daily use; or brand 'fingerprint' for isolated fingerprint kernel. */
+  /** A new Agent fingerprint browser (not started); ordinary Edge/Chrome Agent profiles are retired in 1.0. */
   create({ name, brand, network, display, fingerprint, geo, keepalive, idleCloseMinutes } = {}) {
     const clean = agentName(name)
     const profiles = this.read()

@@ -59,7 +59,7 @@ test('1.0 storage CLI 走 v1Drive，覆盖状态、列表、上传下载、删�
   assert.equal(calls.at(-1).baseRev, 3)
   await run(['get', 'demo/a.txt', join(dir, 'saved.txt')])
   assert.equal(calls.at(-1).out, join(dir, 'saved.txt'))
-  await run(['get', 'demo/a.txt', '-'])
+  await run(['get', 'AGENTS.md', '-'])
   assert.equal(Buffer.concat(raw).toString(), 'hello-cli')
 
   await run(['rm', 'demo/a.txt'])
