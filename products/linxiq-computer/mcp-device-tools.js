@@ -141,6 +141,6 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       sessions.delete(sessionId)
       if (opening) await (await opening.catch(() => null))?.close()
     },
-    async close() { await Promise.all([...sessions.keys()].map(id => closeSession(id))) },
+    async close() { const ids = [...sessions.keys()]; await Promise.all(ids.map(id => this.closeSession(id))) },
   }
 }

@@ -53,7 +53,6 @@ import {
   HostPluginRuntime,
   HostServerApi,
   IdentityStore,
-  LEGACY_CLIENT_VERSION,
   loadNodeRtcFactory,
   RpcError,
   SafeLogger,
@@ -211,8 +210,11 @@ import { askElsewhere, computerNamed, RUNS_AGENTS } from './agent-runtime/remote
 import { AGENT_RUNTIME_COMMANDS, AGENT_RUNTIME_USAGE, runAgentRuntimeCli } from './agent-runtime/cli.js'
 import driverPackage from './computer/driver-deps/package.json' with { type: 'json' }
 import driverLock from './computer/driver-deps/package-lock.json' with { type: 'json' }
+import packageManifest from './package.json' with { type: 'json' }
+import { createLinkStorageCoreTool, createLinkServicesCoreTool } from './mcp-core-tools.js'
 
-const VERSION = typeof __LINXIQ_VERSION__ === 'string' ? __LINXIQ_VERSION__ : 'dev'
+const VERSION = (typeof __LINXIQ_VERSION__ === 'string' && __LINXIQ_VERSION__ && __LINXIQ_VERSION__ !== 'dev' ? __LINXIQ_VERSION__ : undefined)
+  || process.env.LINXIQ_VERSION || packageManifest.version || '1.0.0'
 // A Mac app updated on disk under this runtime: refusals of Screen Recording then mean restart (problems.js).
 localProblems.versions(VERSION, () => installedAppVersion())
 const DEFAULT_SERVER = typeof __LINXIQ_DEFAULT_SERVER__ === 'string' ? __LINXIQ_DEFAULT_SERVER__ : 'http://127.0.0.1:8080'
@@ -540,7 +542,7 @@ async function finishLogout(settings) {
   // This computer's controller role goes with it.
   const clients = new IdentityStore({ directory: serverStorageDirectory(join(home, 'remote'), server, 'client') })
   if (existsSync(join(clients.directory, 'device.json'))) {
-    const clientApi = new ClientServerApi(server, new ServerCredentialStore(clients.directory))
+    const clientApi = new ClientServerApi(server, new ServerCredentialStore(clients.directory), undefined, false, VERSION)
     try { clientApi.bindIdentity(await clients.loadOrCreate(settings.name || defaultName())); await clientApi.revokeCurrentDevice() } catch { /* removed with the account's device list */ }
     finally { clientApi.close() }
     await clients.reset(settings.name || defaultName())
@@ -562,7 +564,7 @@ async function ensureControllerRole(settings) {
   const directory = serverStorageDirectory(join(home, 'remote'), settings.server, 'client')
   const clients = new IdentityStore({ directory })
   const client = await clients.loadOrCreate(settings.name)
-  const clientApi = new ClientServerApi(settings.server, new ServerCredentialStore(directory))
+  const clientApi = new ClientServerApi(settings.server, new ServerCredentialStore(directory), undefined, false, VERSION)
   clientApi.connectionSource = 'linxiq'
   clientApi.bindIdentity(client)
   try {
@@ -1304,7 +1306,7 @@ async function start() {
   const agentLinks = SERVICE ? null : createAgentLinks({ baseHome, readSettings: file => readSettings(file), serverRequest,
     createLink: async ({ home: agentHome, server, name, agent }) => {
       await reachServer(server)
-      const link = new LinkController({ home: agentHome, server, name: name ?? hostname(), logger: quietLogger(), connectionSource: linkConnectionSource(agent) })
+      const link = new LinkController({ home: agentHome, server, name: name ?? hostname(), logger: quietLogger(), connectionSource: linkConnectionSource(agent), clientVersion: VERSION })
       await link.start()
       return link
     } })
@@ -1538,7 +1540,7 @@ async function start() {
     if (!remoteServer()) return Promise.reject(new Error('请先登录 Remote'))
     desktopLink ??= (async () => {
       await reachServer(remoteServer())
-      const link = new LinkController({ home: remoteHome(), server: remoteServer(), name: settings.name || defaultName(), logger })
+      const link = new LinkController({ home: remoteHome(), server: remoteServer(), name: settings.name || defaultName(), logger, clientVersion: VERSION })
       await link.start()
       gatewaySubscriptions.follow(link)
       return link
@@ -3133,7 +3135,7 @@ async function start() {
       rotatePinnedPeerKey: false, logLevel: 'info', reconnect: { enabled: true, initialDelayMs: 1000, maxDelayMs: 30_000, jitter: 0.2 },
       hostControl: { enabled: true },
     }, hostIdentities(), logger, {
-      clientVersion: LEGACY_CLIENT_VERSION,
+      clientVersion: VERSION,
       connectionSource: deviceHost.connectionSource,
       connectionsPerPeer: DEVICE_HOST_CONNECTIONS_PER_PEER,
       capabilities: deviceHost.capabilities,
@@ -3187,7 +3189,7 @@ async function start() {
     const hosts = new IdentityStore({ directory: serverStorageDirectory(base, server, 'host') })
     const clients = new IdentityStore({ directory: serverStorageDirectory(base, server, 'client') })
     const hostApi = new HostServerApi(server, new ServerCredentialStore(hosts.directory))
-    const clientApi = new ClientServerApi(server, new ServerCredentialStore(clients.directory))
+    const clientApi = new ClientServerApi(server, new ServerCredentialStore(clients.directory), undefined, false, VERSION)
     hostApi.connectionSource = 'linxiq'; clientApi.connectionSource = 'linxiq'
     let host
     try {
@@ -3229,7 +3231,7 @@ async function start() {
       try { agent = JSON.parse(readFileSync(file, 'utf8')) } catch { continue }
       if (agent.controller?.guest !== true || agent.controller.server !== server) continue
       const directory = serverStorageDirectory(join(base, name, 'remote'), server, 'client')
-      const api = new ClientServerApi(server, new ServerCredentialStore(directory))
+      const api = new ClientServerApi(server, new ServerCredentialStore(directory), undefined, false, VERSION)
       try { api.bindIdentity(await new IdentityStore({ directory }).loadOrCreate(agent.controller.name)); await api.revokeCurrentDevice() }
       catch (error) { console.warn(`assist: Agent ${name} kept its guest sign-in (${error?.code ?? error?.message})`) }
       finally { api.close() }
@@ -3378,11 +3380,11 @@ async function start() {
       writeFileAtomic(out, bytes)
       return { ...result, savedTo: out }
     }
-    if (op === 'read') return { path: p.path, text: (await cloud.download(p.path)).toString('utf8') }
-    if (op === 'write') return cloud.putDirect({ path: p.path, baseRev: Number(p.baseRev ?? 0), bytes: Buffer.from(String(p.text ?? ''), 'utf8') })
+    if (op === 'read') return { path: p.path, text: (await cloud.download(p.path, p.rev !== undefined ? { rev: Number(p.rev) } : {})).toString('utf8'), ...(p.rev !== undefined ? { rev: Number(p.rev) } : {}) }
+    if (op === 'write') return cloud.putDirect({ path: p.path, baseRev: Number(p.baseRev ?? 0), bytes: Buffer.isBuffer(p.bytes) ? p.bytes : Buffer.from(String(p.text ?? ''), 'utf8') })
     if (op === 'delete') return cloud.delete({ path: p.path, baseRev: Number(p.baseRev ?? 0) })
     if (op === 'restore') return cloud.restore({ path: p.path, baseRev: Number(p.baseRev ?? 0), ...(p.targetRev !== undefined ? { targetRev: Number(p.targetRev) } : {}) })
-    if (op === 'revisions') return cloud.revisions(p.path)
+    if (op === 'history' || op === 'revisions') return cloud.revisions(p.path)
     throw new Error(`未知的 1.0 云盘操作: ${op}`)
   }
   control.vaultV1 = async ({ op = 'status', ...p } = {}) => {
@@ -3472,27 +3474,7 @@ async function start() {
         return { content: [{ type: 'text', text: JSON.stringify(out) }] }
       },
     },
-    {
-      name: 'link_storage',
-      description: 'Operate on the 1.0 R2 Cloud Drive (status, sync, list, read, write, delete, conflicts, resolve, pin, unpin, quota).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          op: { type: 'string', enum: ['status', 'sync', 'list', 'read', 'write', 'delete', 'conflicts', 'resolve', 'pin', 'unpin', 'quota'] },
-          path: { type: 'string' },
-          prefix: { type: 'string' },
-          text: { type: 'string' },
-          baseRev: { type: 'integer', minimum: 0 },
-          resolution: { type: 'string', enum: ['local', 'cloud', 'agent'] },
-        },
-        required: ['op'],
-        additionalProperties: false,
-      },
-      async call(args) {
-        const out = await control.v1Drive(args)
-        return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
-      },
-    },
+    createLinkStorageCoreTool({ v1Drive: params => control.v1Drive(params) }),
     {
       name: 'link_vault',
       description: 'Inspect 1.0 Account Vault status or item metadata (never leaks raw secrets unprompted).',
@@ -3523,20 +3505,14 @@ async function start() {
         return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
       },
     },
-    {
-      name: 'link_services',
-      description: `${SERVICES_TOOL.description} op list reads the account-wide 1.0 Control Plane service registry; action list/publish/call and the other actions operate through the selected device.`,
-      inputSchema: {
-        ...SERVICES_TOOL.inputSchema,
-        properties: { ...SERVICES_TOOL.inputSchema.properties, op: { type: 'string', enum: ['list'] } },
-        required: [], anyOf: [{ required: ['action'] }, { required: ['op'] }],
-      },
-      async call(args, { agentLabel, sessionId }) {
-        if (!args.op) return mcpDeviceTools.call(sessionId, agentLabel, 'link_services', args)
-        const out = await control.servicesV1({ op: args.op })
-        return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
-      },
-    },
+    createLinkServicesCoreTool({
+      servicesV1: params => control.servicesV1(params),
+      services: () => runtime ? services : undefined,
+      serviceAccess: () => runtime ? serviceAccess : undefined,
+      isLocalDevice: d => d === undefined || d === null || d === '' || ['here', settings.name, hostId, settings.machineId].filter(Boolean).map(String).includes(String(d)),
+      callDevice: ({ args, agentLabel, sessionId, requestId }) => mcpDeviceTools.call(sessionId, agentLabel, 'link_services', args, { requestId }),
+      selfLabel: () => settings.name || defaultName(),
+    }),
   ]
   const withAccountLink = run => async (...args) => run(await desktopController(), ...args)
   const mcpDeviceTools = createMcpDeviceTools({
@@ -3826,7 +3802,7 @@ async function start() {
       try { agentSettings = JSON.parse(readFileSync(agentSettingsFile, 'utf8')) } catch {}
       const displayName = agentSettings.controller?.server === server && agentSettings.controller?.name || `${hostname()}-${name}`
       const directory = serverStorageDirectory(join(agentHome, 'remote'), server, 'client')
-      const credentials = new ServerCredentialStore(directory), clientApi = new ClientServerApi(server, credentials)
+      const credentials = new ServerCredentialStore(directory), clientApi = new ClientServerApi(server, credentials, undefined, false, VERSION)
       clientApi.connectionSource = linkConnectionSource(name)
       try {
         const identities = new IdentityStore({ directory })
@@ -4092,7 +4068,7 @@ async function controller() {
   const role = settings.controller
   if (!role?.server) fail(`Sign in as a controller first: linxiq connect${agentName ? ` --as ${agentName}` : ''}`)
   await reachServer(role.server)
-  const link = new LinkController({ home, server: role.server, name: role.name ?? hostname(), logger: quietLogger(), connectionSource: linkConnectionSource(agentName) })
+  const link = new LinkController({ home, server: role.server, name: role.name ?? hostname(), logger: quietLogger(), connectionSource: linkConnectionSource(agentName), clientVersion: VERSION })
   await link.start()
   return link
 }
@@ -4144,7 +4120,7 @@ async function connect() {
   if (enrollmentToken && !server.startsWith('https://') && !['localhost', '127.0.0.1', '[::1]'].includes(new URL(server).hostname)) fail('Enrollment requires HTTPS')
   // The controller is kept only once signed in: a failed sign-in leaves the settings as they were.
   await reachServer(server)
-  const link = new LinkController({ home, server, name, logger: quietLogger(), connectionSource: linkConnectionSource(agentName) })
+  const link = new LinkController({ home, server, name, logger: quietLogger(), connectionSource: linkConnectionSource(agentName), clientVersion: VERSION })
   await link.start()
   try {
     if (enrollmentToken) {
@@ -4905,7 +4881,7 @@ else if (false) {
       const server = new URL(settings.controller?.server || local.server || local.lastServer || process.env.LINXIQ_SERVER || DEFAULT_SERVER).origin
       const name = settings.controller?.name || `${hostname()}-${agentName ?? 'controller'}`
       await reachServer(server)
-      const pending = new LinkController({ home, server, name, logger: quietLogger(), connectionSource: linkConnectionSource(agentName) })
+      const pending = new LinkController({ home, server, name, logger: quietLogger(), connectionSource: linkConnectionSource(agentName), clientVersion: VERSION })
       const entry = { ended: false, email: mailed }
       entry.request = new Promise((resolve, reject) => {
         void (async () => { await pending.start(); await pending.signInWithBrowser({ onCode: resolve, ...(mailed ? { email: mailed } : {}) }) })()
