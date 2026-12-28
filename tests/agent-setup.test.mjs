@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { agentContext, manualConfig, nativeMcp, refreshSkills, removeAgent, scanAgents, setupAgent, setupShared } from '../products/linxiq-computer/agent-setup.js'
 import { agentFromClient, agentLabel, agentSlug } from '../products/linxiq-computer/agent-names.js'
 
-const skillSource = resolve('products/linxiq-computer/agent-skill/linxiq')
+const skillSource = fileURLToPath(new URL('../products/linxiq-computer/agent-skill/linxiq', import.meta.url))
 
 function home(t) {
   const dir = mkdtempSync(join(tmpdir(), 'linxiq-agents-'))

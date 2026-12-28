@@ -9,6 +9,13 @@ import os from 'node:os'
 
 const run = (file, args, timeoutMs = 15_000) => new Promise((resolve, reject) => execFile(file, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => error ? reject(error) : resolve(String(stdout))))
 
+/** Keep the control plane's two-minute presence window fresh without recollecting hardware information. */
+export function startSystemReports(report, { intervalMs = 60_000, schedule = setInterval } = {}) {
+  const timer = schedule(() => { void report() }, intervalMs)
+  timer.unref?.()
+  return timer
+}
+
 /** Display adapters that are not graphics cards (remote and virtual displays, the basic driver). */
 const VIRTUAL = /basic (?:render|display)|remote display|virtual|parsec|indirect display|idd|meta|citrix|vmware svga|hyper-v/i
 const clean = names => [...new Set(names.map(name => String(name ?? '').trim()).filter(name => name && !VIRTUAL.test(name)))]

@@ -394,6 +394,9 @@ export function migrateDirectory({
 
 export const gatewayFile = dataDir => join(dataDir, 'gateway.json')
 export const cleanQuitFlag = dataDir => join(dataDir, 'clean-quit.flag')
+// Separate from the service's flag: the service may clear its own marker before
+// the interactive tray polls again. Only the tray consumes this one.
+export const trayQuitFlag = dataDir => join(dataDir, 'tray-quit.flag')
 export const controlFile = dataDir => join(dataDir, 'control.json')
 
 export function clearCleanQuitFlag(dataDir) {

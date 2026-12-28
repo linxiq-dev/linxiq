@@ -19,8 +19,9 @@ test('a payment is asked in words: who, where, how much, why, with the picture',
   const me = person(), pay = payments(me, { holdMs: 5000 }), asked = pay.ask({ ...buy, shot: '/9j/x' })
   const [step] = me.steps
   assert.equal(step.title, '小木（Mac 上的 Claude Code）要在淘宝付款 ¥128.00')
-  assert.deepEqual(step.details, ['为什么：你让我买的机械键盘，就是这一款（它自己说的）', '正在做的事：买键盘', '页面：确认订单，buy.taobao.com', '要点的按钮：确认付款', '在哪台电脑：MacBook 的 Edge', '同意只管这一笔，下一笔还会再问你'])
-  assert.equal(step.shot, '/9j/x'); assert.equal(step.kind, 'payment'); assert.equal(step.payment, undefined, 'the Server takes that word for a step of a flow only')
+  assert.deepEqual(step.details, ['原因：你让我买的机械键盘，就是这一款', '任务：买键盘', '页面：确认订单，buy.taobao.com', '按钮：确认付款', '设备：MacBook 的 Edge', '需在已登录网页 /a/<id> 输入邮箱 6 位验证码确认（仅对当前订单生效）'])
+  assert.equal(step.shot, '/9j/x'); assert.equal(step.kind, 'payment_confirm'); assert.equal(step.payment, true)
+  assert.equal(step.requiresEmailOtp, true)
   me.yes(0)
   assert.deepEqual(await asked, { allowed: true })
 })
@@ -75,7 +76,7 @@ test('an order placed with a yes covers the payment after it, on the payment ser
 
 test('an amount nobody could read is said so', () => {
   const me = person(); void payments(me).ask({ ...buy, amount: undefined }).catch(() => {})
-  assert.match(me.steps[0].title, /金额没读出来，看截图/)
+  assert.match(me.steps[0].title, /金额未识别，请核对截图/)
   assert.equal(sum('US$1,280.50'), 1280.5); assert.equal(sum(undefined), undefined)
   assert.deepEqual(siteCalled('https://buy.taobao.com/x'), { host: 'buy.taobao.com', name: '淘宝' })
   assert.equal(asks('Mac 上的 Codex', '要付款'), 'Mac 上的 Codex 要付款')

@@ -210,11 +210,9 @@ DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪
 
 ### Linux 无桌面部署
 
-在自己电脑的灵栖里点 设备 → ＋（添加电脑），复制那条命令到那台电脑上运行：`curl -fsSL <站点>/install/host.sh | sh -s -- --code <接入码>`（[agent-cli/host.sh](agent-cli/host.sh)，随 Agent 包发布，Remote 换成自己的地址后提供）。接入码十分钟内有效、只能用一次，里面写着这台电脑的两个方向：别的电脑能不能连它，它上面的 Agent 能不能操作别的电脑（以后在网页的设备页改）。不带接入码也能装：运行 `login --auth url` 显示确认码，本人在已登录的客户端批准。
+在自己电脑的灵栖里点 设备 → ＋（添加电脑），复制那条命令到那台电脑上运行：`curl -fsSL <站点>/install/host.sh | sh -s -- --code <接入码>`。`host.sh` 与 `agent.sh` 在构建时由同一份 [agent-cli/install.sh](agent-cli/install.sh) 生成，Remote 换成自己的地址后提供。接入码十分钟内有效、只能用一次，里面写着这台电脑的两个方向：别的电脑能不能连它，它上面的 Agent 能不能操作别的电脑（以后在网页的设备页改）。不带接入码时会显示浏览器授权链接，由本人在已登录的灵栖或浏览器里批准。
 
-它以**运行命令的那个人**的身份装，不另建系统用户：程序在 `~/.linxiq/app`（灵栖自带的 Node.js 22 按脚本里写死的 SHA-256 核对，运行时按站点给的核对），状态在 `~/.local/share/linxiq`，命令是 `~/.local/bin/linxiq`。有 systemd 又能 sudo 的装成系统服务（`User=` 写本人）；只有 systemd 的装成用户服务；都没有就在后台运行。程序文件夹归本人，灵栖自己升级自己。`--name <名称>` 指定设备名，`--uninstall [--purge]` 移除。
-
-以前装在 `/opt/linxiq`、以 `linxiq` 用户运行的服务器：本人再运行一次这条命令就搬到自己名下，设备身份、名称和开关都保留，旧的先备份，启动不了会退回去。旧的定时升级只换程序，不搬家。
+它要求 Node.js 22 或更新版本，以运行命令的那个人的身份安装：默认程序在 `~/.linxiq/cli`，状态在 `~/.local/share/linxiq`，命令是 `~/.local/bin/linxiq`。可用 `--install-dir`、`--data-dir`、`--drive-dir` 改目录，`--name` 指定设备名，`--autostart off` 关闭自启。Linux 有用户 systemd 时安装并启动用户单元；没有可用 systemd 时在后台运行。重装保留已有登录，不会再次使用加入码。
 
 发布本机服务：`linxiq service publish <名称> --url http://127.0.0.1:<端口>`；账号里的 Agent 也能用 `link_services` 在这台服务器上发布（只限本机回环地址）。
 

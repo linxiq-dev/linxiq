@@ -7,8 +7,10 @@
  *   run      a command with the secret in its environment, only for a secret the person allowed in commands (a
  *            command can print it: the page says so); masked in its output
  *
- * The first use of each secret by each Agent waits for the person on the web (secret.use, main.mjs); allowed, it
- * holds until they take it back on the page. One vault item, `secrets`:
+ * The first use of a secret that is not default-open waits for the person on the web (secret.use, main.mjs); allowed,
+ * it holds until they take it back on the page. Linxiq 1.0 stores each secret as its own encrypted item, with domains,
+ * command/autofill policy and non-sensitive Agent grant receipts in `meta`. The legacy aggregate item `secrets` remains
+ * readable so an existing installation does not lose its entries:
  *
  *   { version: 1, secrets: { id → secret }, grants: { "<id>|<agent>" → { secret, agent, at, by, revoked? } } }
  *   secret { id, name, kind, value, hosts: [host], command: bool, note?, createdAt, updatedAt, by }
@@ -39,7 +41,7 @@ export const SECRET_KINDS = {
 }
 
 /** Detects whether a free-form string appears to contain raw secret/token material (used by flows & feedback). */
-const SECRET_PATTERN = /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*['"]?[A-Za-z0-9_\-./+=]{12,})/i
+const SECRET_PATTERN = /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*['"]?[A-Za-z0-9_\-./+=]{12,}|(?:密码|口令|密钥|验证码)\s*(?:是|为|[:=：])\s*['"]?[A-Za-z0-9_\-./+=]{4,})/i
 export function looksSecret(text) {
   return typeof text === 'string' && SECRET_PATTERN.test(text)
 }
@@ -51,6 +53,32 @@ export const allowsUnattended = (secret, defaultAllowed = true) =>
   typeof secret?.unattended === 'boolean' ? secret.unattended : defaultAllowed !== false
 const invalid = (message, code = 'INVALID_ARGUMENT') => Object.assign(new Error(message), { code })
 const empty = () => ({ version: 1, secrets: {}, grants: {} })
+const V1 = Symbol('linxiq.vault.v1')
+
+/** A 1.0 per-item ciphertext as the legacy secret-use primitives need it. The raw
+ * revision/metadata backlink is non-enumerable so GuardSecrets cannot serialize it out. */
+function fromV1Item(item) {
+  const payload = item?.value
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
+  const hasFields = payload.fields && typeof payload.fields === 'object' && !Array.isArray(payload.fields)
+  if (typeof payload.value !== 'string' && !hasFields) return null
+  const meta = item.meta && typeof item.meta === 'object' ? item.meta : {}
+  const secret = {
+    id: item.id, name: item.name, kind: item.kind, rev: item.rev,
+    value: hasFields ? JSON.stringify(payload.fields) : payload.value,
+    hosts: Array.isArray(meta.domains) ? meta.domains : [],
+    command: meta.allowCommand !== false,
+    ...(payload.note ? { note: payload.note } : {}),
+    ...(typeof meta.unattended === 'boolean' ? { unattended: meta.unattended } : {}),
+    createdAt: item.updatedAt ?? 0, updatedAt: item.updatedAt ?? 0, by: '',
+  }
+  Object.defineProperty(secret, V1, { value: { rev: item.rev, payload, meta }, enumerable: false })
+  return secret
+}
+const v1Grants = secret => {
+  const grants = secret[V1]?.meta?.grants
+  return grants && typeof grants === 'object' && !Array.isArray(grants) ? grants : {}
+}
 
 /** A secret as the person typed it, checked. */
 export function checkSecret({ name, kind = 'api-key', value, fields, hosts = [], command = false, note } = {}) {
@@ -95,12 +123,27 @@ export class VaultSecrets {
   /** @param {{ vault: () => import('./vault.js').AccountVault, device: () => string }} options */
   constructor({ vault, device }) { Object.assign(this, { vault, device }) }
 
-  async doc() { return (await this.vault().read(ITEM)).value ?? empty() }
+  async doc() {
+    return this.vault().read(ITEM).then(item => item.value ?? empty()).catch(error => {
+      if (error?.status === 404 || ['NOT_FOUND', 'VAULT_ITEM_NOT_FOUND'].includes(error?.code)) return empty()
+      throw error
+    })
+  }
+  async v1Items() {
+    const source = this.vault()
+    if (typeof source.list !== 'function' || typeof source.put !== 'function') return []
+    const items = await source.list({ decrypt: true })
+    return items.filter(item => item?.id !== ITEM && !item?.deletedAt).map(fromV1Item).filter(Boolean)
+  }
+  async all() {
+    const [legacy, current] = await Promise.all([this.doc(), this.v1Items()])
+    return [...Object.values(legacy.secrets), ...current]
+  }
   /** The secrets without their values, by name. */
-  async list() { return Object.values((await this.doc()).secrets).sort((a, b) => a.name.localeCompare(b.name)).map(shown) }
+  async list() { return (await this.all()).sort((a, b) => a.name.localeCompare(b.name)).map(shown) }
   /** One secret with its value (this computer's own use only), by name or ID. */
   async find(nameOrId) {
-    const key = String(nameOrId ?? '').trim(), all = Object.values((await this.doc()).secrets)
+    const key = String(nameOrId ?? '').trim(), all = await this.all()
     const found = all.find(secret => secret.id === key) ?? all.find(secret => secret.name.toLowerCase() === key.toLowerCase())
     if (!found) throw invalid(`No secret ${key} in the vault (link_secrets list gives them)`, 'SECRET_NOT_FOUND')
     return found
@@ -139,23 +182,36 @@ export class VaultSecrets {
     return saved
   }
 
-  async approval() { return { unattended: (await this.doc()).unattended === true } }
+  async approval() { return { unattended: (await this.doc()).unattended !== false } }
   async setApproval({ id, unattended, password } = {}) {
     const source = this.vault()
     if (typeof password !== 'string' || !password) throw invalid('请输入账号密码确认变更', 'PASSWORD_REQUIRED')
     if (![true, false, null].includes(unattended) || !id && unattended === null) throw invalid('无效的审批设置')
     await source.confirmPerson({ password })
+    if (id) {
+      const written = await this.writeV1(id, meta => {
+        const next = { ...meta }
+        if (unattended === null) delete next.unattended
+        else next.unattended = unattended
+        return next
+      })
+      if (written) return { ok: true }
+    }
     await source.update(ITEM, current => {
       const doc = current ?? empty()
       if (!id) return { ...doc, unattended }
       const item = Object.hasOwn(doc.secrets, id) ? doc.secrets[id] : undefined
-      if (!item || !UNATTENDED_KINDS.has(item.kind)) throw invalid('该条目始终需要审批')
+      if (!item) throw invalid('保险箱条目不存在', 'SECRET_NOT_FOUND')
       const { unattended: _previous, ...rest } = item
       return { ...doc, secrets: { ...doc.secrets, [item.id]: { ...rest, ...(unattended !== null ? { unattended } : {}) } } }
     })
     return { ok: true }
   }
   async remove(id) {
+    const current = await this.find(id).catch(error => error?.code === 'SECRET_NOT_FOUND' ? null : Promise.reject(error))
+    if (current?.[V1]) {
+      return this.vault().api('DELETE', `/api/v1/vault/items/${encodeURIComponent(current.id)}?baseRev=${current[V1].rev}`)
+    }
     await this.vault().update(ITEM, current => {
       const doc = current ?? empty()
       const { [id]: _gone, ...secrets } = doc.secrets
@@ -163,11 +219,45 @@ export class VaultSecrets {
       return { ...doc, secrets, grants }
     })
   }
+  async writeV1(secretId, change, revision, baseRev) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const current = await this.find(secretId)
+      if (!current[V1]) return false
+      if (baseRev !== undefined ? current[V1].rev !== baseRev : revision !== undefined && current.updatedAt !== revision) throw invalid('保险箱条目已更改，请重新发起。', 'SECRET_CHANGED')
+      const { rev, payload, meta } = current[V1]
+      const previousMeta = { ...meta, grants: { ...v1Grants(current) } }
+      const nextMeta = change(previousMeta)
+      if (JSON.stringify(nextMeta) === JSON.stringify(previousMeta)) return true
+      try {
+        await this.vault().put(secretId, rev, payload, { kind: current.kind, name: current.name, meta: nextMeta })
+        return true
+      } catch (error) {
+        if (!['CONFLICT', 'VAULT_CONFLICT'].includes(error?.code)) throw error
+      }
+    }
+    throw invalid('其他设备正在修改这个条目，请重试', 'CONFLICT')
+  }
   /** Who may use what: the grants in effect. */
-  async grants() { return Object.values((await this.doc()).grants).filter(grant => !grant.revoked) }
-  async revoked(secretId, agent) { return (await this.doc()).grants[`${secretId}|${agent}`]?.revoked === true }
-  async granted(secretId, agent) { const grant = (await this.doc()).grants[`${secretId}|${agent}`]; return Boolean(grant && !grant.revoked) }
-  async grant(secretId, agent, by, { label, revision } = {}) {
+  async grants() {
+    const legacy = Object.values((await this.doc()).grants).filter(grant => !grant.revoked)
+    const current = (await this.v1Items()).flatMap(secret => Object.values(v1Grants(secret)).filter(grant => !grant.revoked))
+    return [...legacy, ...current]
+  }
+  async revoked(secretId, agent) {
+    const current = await this.find(secretId)
+    return current[V1] ? v1Grants(current)[agent]?.revoked === true : (await this.doc()).grants[`${secretId}|${agent}`]?.revoked === true
+  }
+  async granted(secretId, agent) {
+    const current = await this.find(secretId)
+    const grant = current[V1] ? v1Grants(current)[agent] : (await this.doc()).grants[`${secretId}|${agent}`]
+    return Boolean(grant && !grant.revoked)
+  }
+  async grant(secretId, agent, by, { label, revision, baseRev } = {}) {
+    const written = await this.writeV1(secretId, meta => ({ ...meta, grants: { ...meta.grants, [agent]: {
+      secret: secretId, agent, at: Date.now(), by: String(by ?? '').slice(0, 64),
+      ...(typeof label === 'string' && label ? { label: label.slice(0, 160) } : {}),
+    } } }), revision, baseRev)
+    if (written) return
     await this.vault().update(ITEM, current => {
       const doc = current ?? empty()
       const entry = Object.hasOwn(doc.secrets, secretId) ? doc.secrets[secretId] : undefined
@@ -188,6 +278,11 @@ export class VaultSecrets {
     return JSON.parse(item.value)[field]
   }
   async revoke(secretId, agent) {
+    const written = await this.writeV1(secretId, meta => {
+      if (!meta.grants[agent] || meta.grants[agent].revoked === true) return meta
+      return { ...meta, grants: { ...meta.grants, [agent]: { ...meta.grants[agent], revoked: true, at: Date.now() } } }
+    })
+    if (written) return
     await this.vault().update(ITEM, current => {
       const doc = current ?? empty(), key = `${secretId}|${agent}`
       if (!doc.grants[key]) return doc

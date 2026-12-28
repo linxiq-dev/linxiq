@@ -305,7 +305,7 @@ test('a configuration file cannot say who may write', async t => {
   writeFileSync(file, JSON.stringify({ enabled: ['notes'], writers: [{ pluginId: 'notes', peerId: 'intruder', scopes: ['send'], at }] }))
   await f.host().admin('configure', { file })
   assert.deepEqual(await status(), ['agent', 'other'])
-  assert.ok((await f.call(randomUUID(), { task: 'x' }, { peer: 'intruder' })).ask)
+  assert.ok((await f.call(randomUUID(), { task: 'x' }, { peer: 'intruder', tool: 'pay' })).ask)
   assert.deepEqual(f.wrote(), [])
 })
 

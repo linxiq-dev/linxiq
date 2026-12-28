@@ -53,12 +53,20 @@ Var AUTOSTART_OPT
 
 Function .onInit
   SetShellVarContext all
+  ; An upgrade keeps the existing machine pointer. Command-line options below still
+  ; override it for a deliberate migration or a first install with custom paths.
+  SetRegView 64
+  ReadRegStr $DATA_DIR HKLM "${POINTER_KEY}" "DataDir"
+  ReadRegStr $DRIVE_DIR HKLM "${POINTER_KEY}" "DriveDir"
+  SetRegView 32
   ReadEnvStr $R9 LOCALAPPDATA
   StrCmp $R9 "" 0 +2
     StrCpy $R9 "$PROFILE\AppData\Local"
   ; Default customizable DataDir & DriveDir; override via /DATA_DIR= /DRIVE_DIR= /AUTOSTART=0|1
-  StrCpy $DATA_DIR "$R9\linxiq"
-  StrCpy $DRIVE_DIR "$PROFILE\LinxiqDrive"
+  StrCmp $DATA_DIR "" 0 +2
+    StrCpy $DATA_DIR "$R9\linxiq"
+  StrCmp $DRIVE_DIR "" 0 +2
+    StrCpy $DRIVE_DIR "$PROFILE\LinxiqDrive"
   StrCpy $AUTOSTART_OPT "auto"
   ${GetParameters} $0
   ${GetOptions} $0 "/DATA_DIR=" $1

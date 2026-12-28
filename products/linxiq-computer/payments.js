@@ -127,7 +127,7 @@ export function createPayments({ confirm, device, serverOrigin = () => '', recor
       if (order) agreed(session, cost)
       return {
         allowed: true,
-        authorizationId: open.authorizationId,
+        ...(open.authorizationId ? { authorizationId: open.authorizationId } : {}),
         ...(open.authorizationUrl ? { authorizationUrl: open.authorizationUrl } : {}),
       }
     },

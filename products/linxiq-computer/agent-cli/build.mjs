@@ -38,8 +38,10 @@ cpSync(join(here, 'install.ps1'), join(out, 'install.ps1'))
 cpSync(join(here, '../installer/install.sh'), join(out, 'install-unified.sh'))
 cpSync(join(here, '../installer/install.ps1'), join(out, 'install-unified.ps1'))
 cpSync(join(here, '../linux/linxiq.service'), join(folder, 'linxiq.service'))
-writeFileSync(join(out, 'install.sh'), readFileSync(join(here, 'install.sh'), 'utf8')
-  .replace('__LINXIQ_RELEASE_KEYS__', JSON.stringify(RELEASE_KEYS)), { mode: 0o755 })
+const installer = readFileSync(join(here, 'install.sh'), 'utf8')
+  .replace('__LINXIQ_RELEASE_KEYS__', JSON.stringify(RELEASE_KEYS))
+// One implementation for both public names: host.sh is the existing 添加电脑 URL, agent.sh the Agent CLI URL.
+for (const name of ['install.sh', 'host.sh']) writeFileSync(join(out, name), installer, { mode: 0o755 })
 
 const name = `linxiq-agent-${version}`
 // No macOS metadata or extended attributes in the archive: GNU tar on Linux warns about every one.

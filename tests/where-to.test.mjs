@@ -27,9 +27,9 @@ test('a Linux server is not told to look at a tray, nor to install a driver for 
   assert.match(createProblems({ platform: 'win32', driverInstalled: () => false }).list()[0].fix, /托盘菜单里点“安装桌面驱动”/)
 })
 
-test('a service by command and an upload say where to switch them on, as this computer has it', async () => {
+test('removed stdio publishing says to use a local HTTP URL; an upload says where to switch files on', async () => {
   const here = process.platform === 'linux' ? /control switches/ : /网页「权限」/
-  await assert.rejects(createServicesTool({ services: () => ({}), commands: () => false })({ args: { action: 'publish', name: 'x', command: 'npx x' } }), here)
+  await assert.rejects(createServicesTool({ services: () => ({}), commands: () => false })({ args: { action: 'publish', name: 'x', command: 'npx x' } }), /已删除 stdio-MCP 发布.*url: http:\/\/127\.0\.0\.1/)
   assert.match((await checkUpload(['/Users/me/a.txt'], { filesAllowed: false })).message, here)
 })
 

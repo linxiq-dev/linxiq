@@ -64,7 +64,7 @@ test("the extension refuses linxiq's own pages to an Agent's session", () => {
     assert.equal(protectedPage(url, rule), true, url)
   for (const url of ['https://linxiq.cn/', 'https://linxiq.cn/posts/app', 'https://linxiq.cn/application', 'https://example.com/app', 'not a url'])
     assert.equal(protectedPage(url, rule), false, url)
-  assert.equal(protectedPage('https://linxiq.cn/app', undefined), false, 'an older linxiq names no pages')
+  assert.equal(protectedPage('https://linxiq.cn/app', undefined), true, 'no rule from an older linxiq never disables the built-in protection')
 })
 
 test("linxiq's own sites are always among the pages refused, also when a call names none; only its one-use link opens", () => {

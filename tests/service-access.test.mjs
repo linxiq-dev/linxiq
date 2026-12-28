@@ -3,12 +3,10 @@ import test from 'node:test'
 import { once } from 'node:events'
 import { createServer, request as httpRequest } from 'node:http'
 import { connect as netConnect } from 'node:net'
-import { PassThrough } from 'node:stream'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServiceAccess, stablePort } from '../products/linxiq-computer/service-access.js'
-import { runMcpBridge } from '../products/linxiq-computer/service-mcp-bridge.js'
 
 const HOST = 'kb-abc123-dev.linxiq.test', SERVER = 'https://remote.test:20443'
 const freePort = async () => { const probe = createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening'); const { port } = probe.address(); probe.close(); return port }
@@ -150,37 +148,6 @@ test('本机入口的默认端口：按服务固定；单次调用带着令牌�
   const sent = seen.requests.at(-1)
   assert.equal(sent.method, 'POST'); assert.equal(sent.url, '/mcp')
   assert.equal(sent.headers['linxiq-token'], `svc-token-1-${HOST}`); assert.equal(sent.headers['content-type'], 'application/json')
-})
-
-test('stdio 桥接：一行一条 JSON-RPC；带上令牌、会话号、协议版本；JSON 和事件流的回答都一行一条写回', async () => {
-  const input = new PassThrough(), output = new PassThrough()
-  const lines = []
-  output.on('data', chunk => lines.push(...String(chunk).split('\n').filter(Boolean)))
-  const sent = []
-  const fetch = async (url, init) => {
-    const message = JSON.parse(init.body)
-    sent.push({ url, headers: init.headers, message })
-    if (message.method === 'initialize') {
-      return new Response(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: '2025-06-18', capabilities: {} } }),
-        { headers: { 'content-type': 'application/json', 'mcp-session-id': 'sess-9' } })
-    }
-    if (!('id' in message)) return new Response(null, { status: 202 })
-    return new Response(`event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{"p":1}}\n\ndata: {"jsonrpc":"2.0","id":${message.id},"result":{"done":true}}\n\n`,
-      { headers: { 'content-type': 'text/event-stream' } })
-  }
-  const running = runMcpBridge({ endpoint: `https://${HOST}/mcp`, token: async () => 'svc-token', input, output, fetch })
-  input.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }) + '\n')
-  input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
-  input.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'x' } }) + '\n')
-  input.write('not json\n')
-  input.end()
-  await running
-  const ids = lines.map(line => JSON.parse(line)).map(item => item.method ?? item.id ?? item.error?.code)
-  assert.ok(ids.includes(1) && ids.includes(2) && ids.includes('notifications/progress') && ids.includes(-32700))
-  assert.equal(sent[0].headers['linxiq-token'], 'svc-token')
-  assert.equal(sent[0].headers['mcp-session-id'], undefined)
-  assert.equal(sent[1].headers['mcp-session-id'], 'sess-9'); assert.equal(sent[1].headers['mcp-protocol-version'], '2025-06-18')
-  assert.equal(sent[2].headers['mcp-session-id'], 'sess-9')
 })
 
 test('替 Agent 调服务：换令牌时带上 linxiq_actor，按 Agent 分开缓存；服务器不认这个 Agent 就当电脑自己调；Agent 开的本机入口也算那个 Agent 的', async t => {

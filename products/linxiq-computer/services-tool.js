@@ -75,6 +75,7 @@ export function createServicesTool({ services, access = () => undefined, command
       const { items, reach, channel } = workbench.list()
       result = { items, reach, ...(channel ? { channel } : {}) }
     } else if (action === 'publish') {
+      if (Object.hasOwn(args, 'command')) throw new Error('灵栖 1.0 已删除 stdio-MCP 发布；请先把服务作为本机 HTTP 应用运行，再用 url: http://127.0.0.1:<端口> 发布')
       result = await workbench.publish({ name: args.name, url: args.url,
         ...(typeof args.slug === 'string' && args.slug.trim() ? { slug: args.slug } : {}),
         ...(typeof args.authorization === 'string' ? { authorization: args.authorization } : {}),

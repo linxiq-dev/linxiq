@@ -8,7 +8,7 @@
 //! - Hard-blocked navigation off the isolated local origin and `NewWindowResponse::Deny`;
 //! - Frozen `window.__LINXIQ_LOCAL_BRIDGE__` injected ONLY on the isolated local origin with a
 //!   per-launch random hex nonce;
-//! - Strict origin + constant-time nonce + 13-command allowlist + schema validation in `security.rs`;
+//! - Strict origin + constant-time nonce + 24-command allowlist + schema validation in `security.rs`;
 //! - JSON-lines stdin/stdout bridge forwarding validated IPC commands to `linxiqd`.
 
 mod security;
@@ -110,6 +110,7 @@ fn serve_protocol_request(root: &Path, uri_path: &str) -> Response<Cow<'static, 
         Some((body, mime)) => Response::builder()
             .status(200)
             .header("content-type", mime)
+            .header("access-control-allow-origin", "*")
             .header("content-security-policy", STRICT_CSP)
             .header("x-content-type-options", "nosniff")
             .header("referrer-policy", "no-referrer")
@@ -119,6 +120,7 @@ fn serve_protocol_request(root: &Path, uri_path: &str) -> Response<Cow<'static, 
         None => Response::builder()
             .status(404)
             .header("content-type", "text/plain; charset=utf-8")
+            .header("access-control-allow-origin", "*")
             .header("content-security-policy", STRICT_CSP)
             .header("x-content-type-options", "nosniff")
             .header("cache-control", "no-store")
@@ -164,7 +166,19 @@ fn main() {
 
     let mut web_context = WebContext::new(config.data_dir.clone());
     let root_for_protocol = config.root.clone();
-    let init_script = build_bridge_init_script(origin, &nonce, &callback_key);
+    let mut init_script = build_bridge_init_script(origin, &nonce, &callback_key);
+    if std::env::var("LINXIQ_WEBVIEW_DIAGNOSTICS").as_deref() == Ok("1") {
+        init_script.push_str(r#"
+            window.__linxiqDebugErrors = [];
+            window.addEventListener('error', event => window.__linxiqDebugErrors.push({
+                kind: 'error', message: String(event.message || event.error || 'resource error'),
+                source: String(event.filename || event.target?.src || event.target?.href || ''), line: event.lineno || 0,
+            }), true);
+            window.addEventListener('unhandledrejection', event => window.__linxiqDebugErrors.push({
+                kind: 'rejection', message: String(event.reason?.stack || event.reason || 'unknown'),
+            }));
+        "#);
+    }
     let url = initial_protocol_url(&config.path);
     let devtools = cfg!(debug_assertions)
         && std::env::var("LINXIQ_WEBVIEW_DEVTOOLS").as_deref() == Ok("1");
@@ -204,6 +218,10 @@ fn main() {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {
+                if let Some(win) = window_opt.as_ref() {
+                    win.set_visible(true);
+                    win.set_focus();
+                }
                 emit(json!({ "type": "ready", "origin": origin }));
             }
             Event::WindowEvent {
@@ -252,6 +270,8 @@ fn main() {
                                     "ok": false,
                                     "code": msg["code"].as_str().unwrap_or("INTERNAL_ERROR"),
                                     "message": msg["message"].as_str().unwrap_or("Daemon command failed"),
+                                    "status": msg.get("status").cloned().unwrap_or(Value::Null),
+                                    "details": msg.get("details").cloned().unwrap_or(Value::Null),
                                 })
                             };
                             deliver_ipc_envelope(wv, &cb_loop, &nonce_loop, id, &envelope);
@@ -271,6 +291,19 @@ fn main() {
                             let _ = wv.evaluate_script(&format!(
                                 "window.dispatchEvent(new CustomEvent('linxiq:navigate', {{ detail: {{ path: {path_json} }} }}));"
                             ));
+                        }
+                        if std::env::var("LINXIQ_WEBVIEW_DIAGNOSTICS").as_deref() == Ok("1") {
+                            if let Some(wv) = webview_opt.as_ref() {
+                                let _ = wv.evaluate_script_with_callback(r#"
+                                    JSON.stringify({
+                                        href: location.href, origin: location.origin, ready: document.readyState,
+                                        root: document.getElementById('root')?.innerHTML.slice(0, 12000) ?? null,
+                                        scripts: [...document.scripts].map(s => ({ src: s.src, type: s.type })),
+                                        resources: performance.getEntriesByType('resource').map(r => ({ name: r.name, duration: r.duration, transferSize: r.transferSize })),
+                                        errors: window.__linxiqDebugErrors ?? [],
+                                    })
+                                "#, |result| eprintln!("linxiq-webview diagnostics: {result}"));
+                            }
                         }
                     }
                     Some("close") => {

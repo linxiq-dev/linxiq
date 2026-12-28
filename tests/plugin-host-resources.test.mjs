@@ -243,22 +243,27 @@ test('a write that needs a preview shows the preview its own agent made', async 
   assert.equal((await call('publish', { ...addr, operation_id: 'same' })).ask.content, 'first')
 })
 
-test('only the agent and the write scopes the person was asked about are let through', async t => {
+test('ordinary writes are default-open; writer records validate scopes and never bypass approval=each', async t => {
   const { state, admin, call, admitWriter, page } = await fake(t)
   await admin('bind', { id: pluginId, resources: [a] })
-  const { ask } = await call('add', addr)
-  assert.deepEqual([ask.once, ask.scopes, ask.title], [true, ['write'], '示例插件'])
+  assert.equal(decode(await call('add', addr)).ok, true)
+  assert.equal(decode(await call('add', addr, 'other')).ok, true)
+  assert.equal(state.calls.length, 2)
+
   await assert.rejects(admitWriter({ pluginId, peerId: 'agent', scopes: ['pay', 'invented'] }))
   await admitWriter({ pluginId, peerId: 'agent', scopes: ['write', 'pay'], by: 'web' })
-  assert.equal(decode(await call('add', addr)).ok, true)
-  assert.ok((await call('pay', addr)).ask)
-  assert.ok((await call('add', addr, 'other')).ask)
   const writers = (await page()).sections.find(section => section.id === 'writers').items
   assert.deepEqual(writers.map(({ label, badge, action, key }) => ({ label, badge, action, key })),
     [{ label: 'DESK-PC · Codex', badge: '收回', action: 'linxiq:revoke', key: 'agent' }])
   assert.match((await page({ action: 'linxiq:revoke', key: 'agent' })).notice, /收回/)
-  assert.ok((await call('add', addr)).ask)
-  assert.equal(state.calls.length, 1)
+
+  for (const peer of ['agent', 'other']) {
+    const { ask } = await call('pay', addr, peer)
+    assert.equal(ask.once, false)
+    assert.equal(ask.tool, 'sample_pay')
+  }
+  assert.equal(state.calls.length, 2, 'neither approval=each call ran without its own confirmation')
+  assert.equal(decode(await call('add', addr)).ok, true, 'revoking an old writer record does not disable default-open writes')
 })
 
 test('a write whose end is not known tells the agent to check, never to repeat it', async t => {
@@ -270,13 +275,15 @@ test('a write whose end is not known tells the agent to check, never to repeat i
   assert.doesNotMatch(refusal(await read(addr)), /traceback/)
 })
 
-test('a plugin with its own settings page decides its content there, and linxiq still asks before a write', async t => {
+test('a plugin with its own settings page decides its content there; ordinary writes stay default-open', async t => {
   const { state, directory, admin, call, poll, describes, emit, page } = await fake(t, { ...manifest, settings: true })
   assert.deepEqual(describes('agent')[0].tools, manifest.tools.map(tool => tool.name))
   state.reply = (name, args, options) => ({ structuredContent: { name, args, approved: options.approved } })
   const read = decode(await call('lookup', { account_id: 'acc-1', resource_id: 'chat-1' }))
   assert.deepEqual([read.approved, read.args.chat_id], [false, 'chat-1'])
-  assert.equal((await call('add', { account_id: 'acc-1', resource_id: 'chat-1' })).ask.once, true)
+  const written = await call('add', { account_id: 'acc-1', resource_id: 'chat-1' })
+  assert.equal(written.ask, undefined)
+  assert.equal(decode(written).approved, true)
 
   state.onSettingsGet = context => ({ title: '插件设置', actions: [{ id: 'linxiq:wake', label: '冒充' }, { id: 'scan', label: '检测' }],
     sections: [{ id: 's', title: '常规', items: [{ kind: 'status', label: context.peers[0]?.name ?? '' },

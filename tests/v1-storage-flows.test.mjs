@@ -8,6 +8,7 @@ import {
   DIRECT_UPLOAD_MAX_BYTES,
   createDriveSyncEngine,
 } from '../products/linxiq-computer/storage/sync.js'
+import { createR2CloudAdapter } from '../products/linxiq-computer/storage/r2-cloud.js'
 import {
   createCloudFlowClient,
   resolveFlowSecrets,
@@ -143,6 +144,49 @@ function createMockCloud() {
     },
   }
 }
+
+test('R2 putFile: small direct upload and large streamed two-phase upload preserve bytes and headers', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lxq-r2-put-file-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const small = join(dir, 'small.txt'), large = join(dir, 'large.bin')
+  writeFileSync(small, 'small-file')
+  writeFileSync(large, Buffer.alloc(DIRECT_UPLOAD_MAX_BYTES + 1, 7))
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const target = new URL(url), body = init.body
+    if (target.pathname === '/api/v1/storage/direct') {
+      const data = JSON.parse(body)
+      calls.push({ op: 'direct', bytes: Buffer.from(data.contentBase64, 'base64') })
+      return Response.json({ object: { path: data.path, rev: 1, sizeBytes: calls.at(-1).bytes.length } })
+    }
+    if (target.pathname === '/api/v1/storage/uploads') {
+      const data = JSON.parse(body)
+      calls.push({ op: 'init', data })
+      return Response.json({ uploadId: 'u1', uploadUrl: 'https://r2.example/upload/u1', headers: { 'x-amz-checksum-sha256': 'fixture' } })
+    }
+    if (target.pathname === '/upload/u1') {
+      const bytes = Buffer.from(await new Response(body).arrayBuffer())
+      assert.equal(init.duplex, 'half')
+      assert.equal(init.headers['content-length'], String(DIRECT_UPLOAD_MAX_BYTES + 1))
+      assert.equal(init.headers['x-amz-checksum-sha256'], 'fixture')
+      calls.push({ op: 'upload', bytes })
+      return new Response('', { status: 200 })
+    }
+    if (target.pathname === '/api/v1/storage/uploads/u1/finalize') {
+      calls.push({ op: 'finalize' })
+      return Response.json({ object: { path: 'large.bin', rev: 1, sizeBytes: DIRECT_UPLOAD_MAX_BYTES + 1 } })
+    }
+    throw new Error(`unexpected ${init.method} ${target}`)
+  }
+  const cloud = createR2CloudAdapter({ server: 'https://remote.example', token: 'fixture', fetchImpl })
+  assert.equal((await cloud.putFile({ path: 'small.txt', baseRev: 0, filePath: small })).sizeBytes, 10)
+  assert.equal(calls.find(call => call.op === 'direct').bytes.toString(), 'small-file')
+  assert.equal((await cloud.putFile({ path: 'large.bin', baseRev: 0, filePath: large })).sizeBytes, DIRECT_UPLOAD_MAX_BYTES + 1)
+  const uploaded = calls.find(call => call.op === 'upload')
+  assert.equal(uploaded.bytes.length, DIRECT_UPLOAD_MAX_BYTES + 1)
+  assert.ok(uploaded.bytes.every(byte => byte === 7))
+  assert.deepEqual(calls.map(call => call.op), ['direct', 'init', 'upload', 'finalize'])
+})
 
 test('M2.3 Drive Sync: <=4MB direct + >4MB two-phase, 409 conflict-stop without conflict copies, offline replay, optional projection resilience', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lxq-drive-'))

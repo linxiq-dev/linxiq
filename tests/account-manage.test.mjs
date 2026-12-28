@@ -55,78 +55,61 @@ test('组织邀请：链接和邀请码都认', () => {
   assert.equal(invitationCode(`  ${code} `), code)
 })
 
-test('查看用本机凭据；修改先要密码，确认后用账号会话补做，会话失效时再要', async () => {
-  let sessions = 0
-  const live = new Set()
+test('查看用本机凭据；团队共享通过网页邮箱授权，本机不再接受账号密码', async () => {
   const remote = server({
-    'GET /api/v1/account/devices?identity=application': ({ token }) => [token === 'device' ? 200 : 401, { items: ITEMS }],
-    'GET /api/v1/organizations': ({ token }) => [token === 'device' ? 200 : 401, { items: [{ id: 'org', name: '设计组', role: 'admin', memberCount: 2, deviceCount: 1 }] }],
-    'POST /api/v1/auth/login': ({ body }) => {
-      if (body.password !== 'right-password' || body.email !== 'me@example.test') return [401, { error: { code: 'AUTH_INVALID' } }]
-      const token = `session-${++sessions}`
-      live.add(token)
-      return [200, { token, expiresAt: Date.now() + 8 * 3600_000 }]
-    },
-    'PUT /api/v1/organizations/org/devices/mac': ({ token }) => live.has(token) ? [200, { status: 'shared' }] : [401, { error: { code: 'ACCOUNT_AUTH_REQUIRED' } }],
+    'GET /api/v1/devices': ({ token }) => [token === 'device' ? 200 : 401, { items: ITEMS }],
+    'GET /api/v1/teams': ({ token }) => [token === 'device' ? 200 : 401, { items: [{ id: 'org', name: '设计组', role: 'admin', memberCount: 2, deviceCount: 1 }] }],
   })
+  const changes = []
   const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device',
-    self: () => 'mac-host', fetch: remote.fetch })
+    self: () => 'mac-host', fetch: remote.fetch, sharing: { change: async (path, method, body) => { changes.push({ path, method, body }); return {} } } })
   const states = []
   const panel = manage.clients.open(state => states.push(state))
   await panel.handle({ type: 'refresh' })
   const loaded = states.at(-1)
   assert.equal(loaded.deviceCount, 3); assert.equal(loaded.clientCount, 6)
   assert.deepEqual(loaded.organizations, [{ id: 'org', name: '设计组' }])
-  assert.equal(loaded.unlocked, false)
   assert.ok(remote.requests.filter(r => r.key.startsWith('GET')).every(r => r.token === 'device'))
 
-  // A change without the session asks for the password and keeps the change waiting.
-  const share = { type: 'share', deviceId: 'mac', organizationId: 'org', permissions: { mode: 'control', files: true, commands: false, agents: false } }
-  await panel.handle(share)
-  assert.deepEqual(states.at(-1).password, { action: 'share' })
-  assert.equal(remote.requests.some(r => r.key.startsWith('PUT')), false)
-
-  await panel.handle({ type: 'unlock', password: 'wrong' })
-  assert.equal(states.at(-1).error, '账号密码不正确')
-  assert.deepEqual(states.at(-1).password, { action: 'share' })
-
-  await panel.handle({ type: 'unlock', password: 'right-password' })
-  const put = remote.requests.find(r => r.key.startsWith('PUT'))
-  assert.equal(put.token, 'session-1')
-  assert.deepEqual(put.body, { mode: 'control', files: true, commands: false, agents: false })
+  await panel.handle({ type: 'share', deviceId: 'mac', organizationId: 'org', permissions: { mode: 'control', files: true, commands: false, agents: false } })
+  assert.deepEqual(changes, [{ path: '/api/v1/teams/org/shares', method: 'POST', body: {
+    resourceType: 'device', resourceId: 'mac', permissions: { mode: 'control', files: true, commands: false, agents: false },
+  } }])
   assert.equal(states.at(-1).notice, '已共享')
-  assert.equal(states.at(-1).password, undefined)
-  assert.equal(states.at(-1).unlocked, true)
 
-  // The Server dropped the session (a restart): the next change asks again.
-  live.clear()
-  remote.requests.length = 0
-  await panel.handle({ ...share, permissions: { mode: 'view' } })
-  const refused = remote.requests.find(r => r.key.startsWith('PUT'))
-  assert.equal(refused.token, 'session-1')
-  assert.deepEqual(states.at(-1).password, { action: 'share' })
-  assert.equal(states.at(-1).unlocked, false)
+  const withoutWeb = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device', fetch: remote.fetch })
+  const denied = []
+  const oldPanel = withoutWeb.clients.open(state => denied.push(state))
+  await oldPanel.handle({ type: 'refresh' })
+  await oldPanel.handle({ type: 'share', deviceId: 'mac', organizationId: 'org', permissions: { mode: 'view' } })
+  assert.deepEqual(denied.at(-1).password, { action: 'share' })
+  await oldPanel.handle({ type: 'unlock', password: 'retired-password' })
+  assert.equal(denied.at(-1).error, '灵栖 1.0 已取消账号密码登录，请前往网页端使用邮箱 6 位验证码登录')
+  assert.equal(remote.requests.some(r => r.key === 'POST /api/v1/auth/login'), false)
 })
 
-test('邀请注册与组织：生成的邀请只显示一次，加入组织从链接里取邀请码', async () => {
+test('邀请注册与团队加入沿用网页授权；邀请只显示一次，链接中的邀请码可识别', async () => {
   const code = 'c'.repeat(43)
   const remote = server({
-    'POST /api/v1/auth/login': () => [200, { token: 'session', expiresAt: Date.now() + 3600_000 }],
     'GET /api/v1/account/invites': () => [200, { items: [], limit: 10 }],
-    'POST /api/v1/account/invites': ({ body }) => [200, { inviteId: 'i1', code: 'ABCD-EFGH-IJKL-MNOP', expiresAt: 1, ...body }],
-    'GET /api/v1/organizations': () => [200, { items: [] }],
-    'GET /api/v1/account/devices?identity=application': () => [200, { items: [] }],
-    'POST /api/v1/organizations/join': ({ body }) => body.code === code ? [200, { id: 'org', name: '设计组' }] : [400, { error: { code: 'ORGANIZATION_INVITE_INVALID' } }],
+    'GET /api/v1/teams': () => [200, { items: [] }],
+    'GET /api/v1/devices': () => [200, { items: [] }],
   })
-  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device', fetch: remote.fetch })
-  await manage.unlock('pw')
+  const changes = []
+  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device', fetch: remote.fetch,
+    sharing: { change: async (path, method, body) => {
+      changes.push({ path, method, body })
+      if (path === '/api/v1/account/invites') return { inviteId: 'i1', code: 'ABCD-EFGH-IJKL-MNOP', expiresAt: 1, ...body }
+      if (path === '/api/v1/organizations/join' && body.code === code) return { id: 'org', name: '设计组' }
+      throw Object.assign(new Error('invalid'), { code: 'TEAM_INVITE_INVALID' })
+    } } })
 
   const invites = []
   const invitePanel = manage.invites.open(state => invites.push(state))
   await invitePanel.handle({ type: 'create', email: ' friend@example.test ', days: 99 })
-  const created = remote.requests.find(r => r.key === 'POST /api/v1/account/invites')
-  assert.deepEqual(created.body, { email: 'friend@example.test', days: 30 })
   assert.equal(invites.at(-1).issued.code, 'ABCD-EFGH-IJKL-MNOP')
+  assert.equal(invites.at(-1).issued.email, 'friend@example.test')
+  assert.deepEqual(changes[0], { path: '/api/v1/account/invites', method: 'POST', body: { email: 'friend@example.test', days: 30 } })
   assert.equal(invites.at(-1).signupUrl, `${SERVER}/app/signup`)
 
   const orgs = []
@@ -134,52 +117,7 @@ test('邀请注册与组织：生成的邀请只显示一次，加入组织从�
   await orgPanel.handle({ type: 'join', code: `${SERVER}/app/organizations#invite=${code}` })
   assert.equal(orgs.at(-1).notice, '已加入组织「设计组」')
   await orgPanel.handle({ type: 'join', code: 'not-a-code' })
-  assert.equal(orgs.at(-1).error, '组织邀请无效、已过期或已用过')
-})
-
-test('不知道账号邮箱的电脑：照样能看，确认密码时连邮箱一起问', async () => {
-  const remote = server({
-    'GET /api/v1/account/invites': ({ token }) => [token === 'device' ? 200 : 401, { items: [], limit: 10 }],
-    'POST /api/v1/auth/login': ({ body }) => body.email === 'me@example.test' && body.password === 'pw'
-      ? [200, { token: 'session', expiresAt: Date.now() + 3600_000 }] : [401, { error: { code: 'AUTH_INVALID' } }],
-    'POST /api/v1/account/invites': ({ token }) => token === 'session' ? [200, { inviteId: 'i', code: 'ABCD-EFGH-IJKL-MNOP', expiresAt: 1 }] : [401, { error: { code: 'ACCOUNT_AUTH_REQUIRED' } }],
-  })
-  const manage = createAccountManage({ server: () => SERVER, account: () => undefined, deviceToken: async () => 'device', fetch: remote.fetch })
-  const states = []
-  const panel = manage.invites.open(state => states.push(state))
-  await panel.handle({ type: 'refresh' })
-  assert.equal(states.at(-1).error, undefined)
-  assert.equal(states.at(-1).limit, 10)
-  await panel.handle({ type: 'create', days: 7 })
-  assert.deepEqual(states.at(-1).password, { action: 'create', email: true })
-  await panel.handle({ type: 'unlock', password: 'pw' })
-  assert.equal(states.at(-1).error, '请填写账号邮箱')
-  await panel.handle({ type: 'unlock', password: 'pw', email: ' me@example.test ' })
-  assert.equal(states.at(-1).issued.code, 'ABCD-EFGH-IJKL-MNOP')
-})
-
-test('这台电脑的时钟差了几个小时，确认密码后照样能共享', async () => {
-  const serverNow = Date.UTC(2026, 11, 4, 9, 0, 0)
-  const requests = []
-  const fetch = async (url, init = {}) => {
-    const { pathname } = new URL(url)
-    requests.push(`${init.method ?? 'GET'} ${pathname} ${init.headers?.authorization ?? ''}`)
-    const reply = (status, data) => new Response(JSON.stringify(data), { status, headers: { date: new Date(serverNow).toUTCString() } })
-    if (pathname === '/api/v1/auth/login') return reply(200, { token: 'session', expiresAt: serverNow + 8 * 3600_000 })
-    if (init.method === 'PUT') return init.headers.authorization === 'Bearer session' ? reply(200, { status: 'shared' }) : reply(401, { error: { code: 'ACCOUNT_AUTH_REQUIRED' } })
-    return reply(200, { items: [] })
-  }
-  // This computer's clock runs eight hours ahead of the Server's.
-  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device',
-    fetch, now: () => serverNow + 8 * 3600_000 + 5 * 60_000 })
-  const states = []
-  const panel = manage.clients.open(state => states.push(state))
-  await panel.handle({ type: 'share', deviceId: 'mac', organizationId: 'org', permissions: { mode: 'view' } })
-  assert.deepEqual(states.at(-1).password, { action: 'share' })
-  await panel.handle({ type: 'unlock', password: 'pw' })
-  assert.ok(requests.some(line => line === 'PUT /api/v1/organizations/org/devices/mac Bearer session'), requests.join('\n'))
-  assert.equal(states.at(-1).notice, '已共享')
-  assert.equal(states.at(-1).password, undefined)
+  assert.equal(orgs.at(-1).error, '团队邀请无效、已过期或已用过')
 })
 
 test('开放注册的服务器没有注册邀请：邀请注册页不显示；按邀请码注册的服务器照常显示', async () => {
@@ -208,8 +146,8 @@ test('没有本人确认页了：账号管理不再给出安全增强（确认�
 test('修改整台设备的名称，保存后刷新，并允许恢复原名', async () => {
   const items = structuredClone(ITEMS)
   const remote = server({
-    'GET /api/v1/account/devices': () => [200, { items }],
-    'GET /api/v1/organizations': () => [200, { items: [] }],
+    'GET /api/v1/devices': () => [200, { items }],
+    'GET /api/v1/teams': () => [200, { items: [] }],
     'PATCH /api/v1/account/devices/home/name?identity=application': ({ token, body }) => {
       assert.equal(token, 'host')
       for (const item of items.filter(i => i.deviceGroup?.id === 'g-home')) {

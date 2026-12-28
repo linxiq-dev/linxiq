@@ -1,4 +1,4 @@
-//! Security policy, origin isolation, constant-time nonce verification, strict 13-command IPC
+//! Security policy, origin isolation, constant-time nonce verification, strict 24-command IPC
 //! allowlist, and per-command schema validation for `linxiq-webview-shell` (§3.5, M3.7).
 
 use serde_json::{json, Map, Value};
@@ -11,10 +11,10 @@ pub const BRIDGE_GLOBAL: &str = "__LINXIQ_LOCAL_BRIDGE__";
 pub const BRIDGE_VERSION: &str = "1.0";
 
 /// Strict CSP applied to every response served over the isolated local origin.
-pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://linxiq.com https://dev.linxiq.com http://127.0.0.1:*; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https: http://127.0.0.1:*; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
-/// Complete frozen 13-command allowlist (zero arbitrary shell/fs/eval).
-pub const ALLOWED_COMMANDS: [&str; 13] = [
+/// Complete frozen 24-command allowlist (zero arbitrary shell/fs/eval).
+pub const ALLOWED_COMMANDS: [&str; 24] = [
     "paths.get",
     "paths.migrate",
     "autostart.get",
@@ -27,7 +27,18 @@ pub const ALLOWED_COMMANDS: [&str; 13] = [
     "storage.getConflicts",
     "storage.resolveConflict",
     "daemon.status",
+    "auth.login",
+    "auth.cancel",
+    "auth.logout",
+    "vault.init",
+    "vault.read",
+    "vault.put",
     "shell.openExternal",
+    "system.openPrivacySettings",
+    "system.setToolPermissions",
+    "api.request",
+    "native.openRemote",
+    "native.openFolder",
 ];
 
 /// Platform isolated local origin (`http://linxiq.local` on Windows, `linxiq://local` on macOS/Linux).
@@ -212,7 +223,7 @@ pub struct ValidatedIpcRequest {
 /// 1) trusted native WebView document origin (`native_url`),
 /// 2) declared JS origin (if supplied),
 /// 3) per-launch constant-time nonce,
-/// 4) 13-command allowlist,
+/// 4) 24-command allowlist,
 /// 5) strict per-command payload schema validation (rejecting extra fields & unsafe values).
 pub fn validate_ipc_request(
     native_url: &str,
@@ -231,7 +242,7 @@ pub fn validate_ipc_request(
         ));
     }
 
-    if raw_body.len() > 64 * 1024 {
+    if raw_body.len() > 6 * 1024 * 1024 {
         return Err((
             None,
             IpcError::new("INVALID_REQUEST", "IPC request exceeds maximum size"),
@@ -312,6 +323,13 @@ pub fn validate_ipc_request(
                 IpcError::new("IPC_COMMAND_FORBIDDEN", "Missing IPC command"),
             )
         })?;
+    if command != "api.request" && raw_body.len() > 64 * 1024 {
+        return Err((
+            Some(id),
+            IpcError::new("INVALID_REQUEST", "Non-API IPC request exceeds maximum size"),
+        ));
+    }
+
     if !ALLOWED_COMMANDS.contains(&command) {
         return Err((
             Some(id),
@@ -366,7 +384,11 @@ fn validate_command_payload(
         | "context.getInjectPaths"
         | "plugins.listLocal"
         | "storage.getConflicts"
-        | "daemon.status" => {
+        | "daemon.status"
+        | "auth.login"
+        | "auth.cancel"
+        | "auth.logout"
+        | "vault.init" => {
             require_only_keys(obj, &[])?;
             Ok(json!({}))
         }
@@ -526,11 +548,219 @@ fn validate_command_payload(
             let safe_url = validate_https_url(raw_url)?;
             Ok(json!({ "url": safe_url }))
         }
+        "api.request" => {
+            require_only_keys(obj, &["method", "path", "body"])?;
+            let method = obj.get("method").and_then(Value::as_str)
+                .filter(|m| matches!(*m, "GET" | "POST" | "PUT" | "PATCH" | "DELETE"))
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Unsupported API method"))?;
+            let path = obj.get("path").and_then(Value::as_str)
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "api.request.path must be a string"))?;
+            let safe_path = validate_api_path(path)?;
+            let mut normalized = Map::new();
+            normalized.insert("method".into(), Value::String(method.to_owned()));
+            normalized.insert("path".into(), Value::String(safe_path));
+            if let Some(body) = obj.get("body") {
+                normalized.insert("body".into(), body.clone());
+            }
+            Ok(Value::Object(normalized))
+        }
+        "vault.read" => {
+            require_only_keys(obj, &["id"])?;
+            let id = obj.get("id").and_then(Value::as_str).filter(|id| is_valid_device_id(id))
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid vault item id"))?;
+            Ok(json!({ "id": id }))
+        }
+        "vault.put" => {
+            require_only_keys(obj, &["id", "baseRev", "value", "kind", "name", "meta"])?;
+            let id = obj.get("id").and_then(Value::as_str).filter(|id| is_valid_device_id(id))
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid vault item id"))?;
+            let base_rev = obj.get("baseRev").and_then(Value::as_u64)
+                .filter(|rev| *rev <= 9_007_199_254_740_991)
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid vault base revision"))?;
+            let kind = obj.get("kind").and_then(Value::as_str).filter(|kind| matches!(*kind,
+                "api_key" | "token" | "password" | "db_password" | "private_key" | "other" |
+                "web_login" | "payment_card" | "payment_pin" | "personal_info" | "proxy" | "env_var"))
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid vault item kind"))?;
+            let name = obj.get("name").and_then(Value::as_str).map(str::trim)
+                .filter(|name| !name.is_empty() && name.chars().count() <= 64)
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid vault item name"))?;
+            let value = validate_vault_value(obj.get("value"))?;
+            let meta = validate_vault_meta(obj.get("meta"))?;
+            Ok(json!({ "id": id, "baseRev": base_rev, "value": value, "kind": kind, "name": name, "meta": meta }))
+        }
+        "native.openRemote" => {
+            require_only_keys(obj, &["deviceId", "mode"])?;
+            let device_id = obj.get("deviceId").and_then(Value::as_str)
+                .filter(|id| is_valid_device_id(id))
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid device id"))?;
+            let mode = obj.get("mode").and_then(Value::as_str)
+                .filter(|mode| matches!(*mode, "desktop" | "screen" | "terminal" | "assist"))
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid native remote mode"))?;
+            Ok(json!({ "deviceId": device_id, "mode": mode }))
+        }
+        "native.openFolder" => {
+            require_only_keys(obj, &["target"])?;
+            let target = obj.get("target").and_then(Value::as_str)
+                .filter(|target| matches!(*target, "driveDir" | "dataDir"))
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid local folder target"))?;
+            Ok(json!({ "target": target }))
+        }
+        "system.setToolPermissions" => {
+            require_only_keys(obj, &["exec", "files"])?;
+            let exec = obj.get("exec").map(|value| value.as_bool().ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "exec must be boolean"))).transpose()?;
+            let files = obj.get("files").map(|value| value.as_bool().ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "files must be boolean"))).transpose()?;
+            if exec.is_none() && files.is_none() {
+                return Err(IpcError::new("INVALID_PAYLOAD", "At least one tool permission is required"));
+            }
+            let mut normalized = Map::new();
+            if let Some(value) = exec { normalized.insert("exec".into(), Value::Bool(value)); }
+            if let Some(value) = files { normalized.insert("files".into(), Value::Bool(value)); }
+            Ok(Value::Object(normalized))
+        }
+        "system.openPrivacySettings" => {
+            require_only_keys(obj, &["pane"])?;
+            let pane = obj.get("pane").and_then(Value::as_str)
+                .filter(|pane| matches!(*pane, "screen-recording" | "accessibility"))
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid macOS privacy pane"))?;
+            Ok(json!({ "pane": pane }))
+        }
         _ => Err(IpcError::new(
             "IPC_COMMAND_FORBIDDEN",
             format!("Command is not allowlisted: {command}"),
         )),
     }
+}
+
+fn validate_vault_value(raw: Option<&Value>) -> Result<Value, IpcError> {
+    let obj = raw.and_then(Value::as_object)
+        .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Vault value must be an object"))?;
+    require_only_keys(obj, &["value", "fields", "note"])?;
+    if let Some(value) = obj.get("value") {
+        if !value.as_str().is_some_and(|text| text.len() <= 16_384) {
+            return Err(IpcError::new("INVALID_PAYLOAD", "Invalid vault value"));
+        }
+    }
+    if let Some(fields) = obj.get("fields") {
+        let fields = fields.as_object().ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid vault fields"))?;
+        if fields.len() > 16 || fields.iter().any(|(key, value)| {
+            let mut bytes = key.bytes();
+            !bytes.next().is_some_and(|b| b.is_ascii_alphabetic()) ||
+                !bytes.all(|b| b.is_ascii_alphanumeric()) || key.len() > 32 ||
+                !value.as_str().is_some_and(|text| text.len() <= 16_384)
+        }) {
+            return Err(IpcError::new("INVALID_PAYLOAD", "Invalid vault fields"));
+        }
+    }
+    if let Some(note) = obj.get("note") {
+        if !note.as_str().is_some_and(|text| text.len() <= 1_000) {
+            return Err(IpcError::new("INVALID_PAYLOAD", "Invalid vault note"));
+        }
+    }
+    let has_value = obj.get("value").and_then(Value::as_str).is_some_and(|value| !value.is_empty());
+    let has_fields = obj.get("fields").and_then(Value::as_object).is_some_and(|fields| !fields.is_empty());
+    if !has_value && !has_fields {
+        return Err(IpcError::new("INVALID_PAYLOAD", "Vault secret cannot be empty"));
+    }
+    Ok(Value::Object(obj.clone()))
+}
+
+fn validate_vault_grants(raw: &Value) -> Result<Value, IpcError> {
+    let grants = raw.as_object().ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid vault Agent grants"))?;
+    if grants.len() > 64 {
+        return Err(IpcError::new("INVALID_PAYLOAD", "Too many vault Agent grants"));
+    }
+    for (key, value) in grants {
+        if key.is_empty() || key.len() > 160 {
+            return Err(IpcError::new("INVALID_PAYLOAD", "Invalid vault Agent grant"));
+        }
+        let grant = value.as_object().ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid vault Agent grant"))?;
+        require_only_keys(grant, &["secret", "agent", "at", "by", "label", "revoked"])?;
+        let valid = grant.get("secret").and_then(Value::as_str).is_some_and(|id| is_valid_device_id(id)) &&
+            grant.get("agent").and_then(Value::as_str) == Some(key.as_str()) &&
+            grant.get("at").and_then(Value::as_u64).is_some_and(|at| at <= 9_007_199_254_740_991) &&
+            grant.get("by").and_then(Value::as_str).is_some_and(|by| by.len() <= 64) &&
+            grant.get("label").is_none_or(|label| label.as_str().is_some_and(|label| label.len() <= 160)) &&
+            grant.get("revoked").is_none_or(Value::is_boolean);
+        if !valid {
+            return Err(IpcError::new("INVALID_PAYLOAD", "Invalid vault Agent grant"));
+        }
+    }
+    Ok(Value::Object(grants.clone()))
+}
+
+fn validate_vault_meta(raw: Option<&Value>) -> Result<Value, IpcError> {
+    let Some(raw) = raw else { return Ok(json!({})); };
+    let obj = raw.as_object().ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid vault metadata"))?;
+    require_only_keys(obj, &["domains", "allowCommand", "autoFill", "allowedAgents", "grants", "unattended"])?;
+    if let Some(domains) = obj.get("domains") {
+        let domains = domains.as_array().ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid vault domains"))?;
+        if domains.len() > 10 || domains.iter().any(|domain| !domain.as_str().is_some_and(|domain|
+            !domain.is_empty() && domain.len() <= 253 && !domain.contains(['/', '\\']) &&
+                !domain.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f))) {
+            return Err(IpcError::new("INVALID_PAYLOAD", "Invalid vault domains"));
+        }
+    }
+    for key in ["allowCommand", "autoFill", "unattended"] {
+        if obj.get(key).is_some_and(|value| !value.is_boolean()) {
+            return Err(IpcError::new("INVALID_PAYLOAD", "Invalid vault policy"));
+        }
+    }
+    if let Some(agents) = obj.get("allowedAgents") {
+        let agents = agents.as_array().ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid vault Agent allowlist"))?;
+        if agents.len() > 32 || agents.iter().any(|agent| !agent.as_str().is_some_and(|agent| !agent.trim().is_empty() && agent.len() <= 64)) {
+            return Err(IpcError::new("INVALID_PAYLOAD", "Invalid vault Agent allowlist"));
+        }
+    }
+    if let Some(grants) = obj.get("grants") {
+        validate_vault_grants(grants)?;
+    }
+    Ok(Value::Object(obj.clone()))
+}
+
+fn is_valid_device_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn percent_decode_api(raw: &str) -> Result<String, IpcError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(IpcError::new("INVALID_PAYLOAD", "Invalid percent encoding"));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| IpcError::new("INVALID_PAYLOAD", "Invalid percent encoding"))?;
+            let value = u8::from_str_radix(hex, 16)
+                .map_err(|_| IpcError::new("INVALID_PAYLOAD", "Invalid percent encoding"))?;
+            out.push(value);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| IpcError::new("INVALID_PAYLOAD", "API path is not valid UTF-8"))
+}
+
+pub fn validate_api_path(raw: &str) -> Result<String, IpcError> {
+    if raw.len() < 9 || raw.len() > 4096 || !raw.starts_with("/api/v1/") || raw.contains('\\') || raw.contains("//") || raw.contains('#') || has_control_or_null(raw) || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(IpcError::new("INVALID_PAYLOAD", "Only a safe /api/v1/ path is allowed"));
+    }
+    let pathname = raw.split('?').next().unwrap_or(raw);
+    for segment in pathname.split('/').skip(1) {
+        let decoded = percent_decode_api(segment)?;
+        if decoded.is_empty() || decoded == "." || decoded == ".." || decoded.contains(['/', '\\', ':']) || has_control_or_null(&decoded) {
+            return Err(IpcError::new("INVALID_PAYLOAD", "API path contains an unsafe segment"));
+        }
+    }
+    let query = &raw[pathname.len()..];
+    if !query.is_empty() && !query.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'?' | b'_' | b'.' | b'/' | b'=' | b'&' | b'%' | b':' | b'+' | b',' | b';' | b'-')) {
+        return Err(IpcError::new("INVALID_PAYLOAD", "API query contains an unsafe character"));
+    }
+    percent_decode_api(query)?;
+    Ok(raw.to_owned())
 }
 
 fn is_valid_plugin_id(id: &str) -> bool {
@@ -1017,8 +1247,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_commands_and_accepts_all_13_allowlisted_commands() {
-        assert_eq!(ALLOWED_COMMANDS.len(), 13);
+    fn rejects_unknown_commands_and_accepts_all_24_allowlisted_commands() {
+        assert_eq!(ALLOWED_COMMANDS.len(), 24);
 
         for bad_cmd in [
             "shell.exec",
@@ -1036,7 +1266,7 @@ mod tests {
             assert_eq!(err.code, "IPC_COMMAND_FORBIDDEN", "unknown command must fail: {bad_cmd}");
         }
 
-        // All 13 allowlisted commands succeed with valid payloads.
+        // All 24 allowlisted commands succeed with valid payloads.
         let valid_cases: Vec<(&str, Value)> = vec![
             ("paths.get", json!({})),
             ("paths.migrate", json!({ "target": "dataDir", "newPath": r"D:\LinxiqData" })),
@@ -1060,14 +1290,50 @@ mod tests {
             ("storage.getConflicts", json!({})),
             ("storage.resolveConflict", json!({ "path": "notes/todo.md", "resolution": "local" })),
             ("daemon.status", json!({})),
+            ("auth.login", json!({})),
+            ("auth.cancel", json!({})),
+            ("auth.logout", json!({})),
+            ("vault.init", json!({})),
+            ("vault.read", json!({ "id": "item_1" })),
+            ("vault.put", json!({ "id": "item_1", "baseRev": 0, "value": { "value": "local-only-fixture" }, "kind": "api_key", "name": "Example", "meta": { "domains": ["api.example.com"], "allowCommand": true, "unattended": true, "grants": { "request:device_1": { "secret": "item_1", "agent": "request:device_1", "at": 1, "by": "account", "label": "QA Agent", "revoked": false } } } })),
             ("shell.openExternal", json!({ "url": "https://linxiq.com/docs" })),
+            ("system.openPrivacySettings", json!({ "pane": "screen-recording" })),
+            ("system.setToolPermissions", json!({ "exec": true })),
+            ("api.request", json!({ "method": "GET", "path": "/api/v1/auth/me" })),
+            ("native.openRemote", json!({ "deviceId": "dev_123", "mode": "desktop" })),
+            ("native.openFolder", json!({ "target": "driveDir" })),
         ];
-        assert_eq!(valid_cases.len(), 13);
+        assert_eq!(valid_cases.len(), 24);
         for (cmd, payload) in valid_cases {
             let body = envelope(cmd, payload);
             let validated = validate_ipc_request("http://linxiq.local/", TEST_WIN_ORIGIN, TEST_NONCE, &body)
                 .unwrap_or_else(|e| panic!("command {cmd} should succeed: {:?}", e.1));
             assert_eq!(validated.command, cmd);
+        }
+        let invalid_pane = envelope("system.openPrivacySettings", json!({ "pane": "other" }));
+        let err = validate_ipc_request("http://linxiq.local/", TEST_WIN_ORIGIN, TEST_NONCE, &invalid_pane).unwrap_err().1;
+        assert_eq!(err.code, "INVALID_PAYLOAD");
+        for payload in [json!({}), json!({ "exec": "true" }), json!({ "files": true, "command": "id" })] {
+            let invalid = envelope("system.setToolPermissions", payload);
+            let err = validate_ipc_request("http://linxiq.local/", TEST_WIN_ORIGIN, TEST_NONCE, &invalid).unwrap_err().1;
+            assert_eq!(err.code, "INVALID_PAYLOAD");
+        }
+    }
+
+    #[test]
+    fn api_request_rejects_external_origins_and_encoded_traversal() {
+        for path in [
+            "https://evil.example/api/v1/auth/me",
+            "/api/v1/../admin/users",
+            "/api/v1/%2e%2e/admin/users",
+            "/api/v1/%2e%2e%2fadmin/users",
+            "/api/v1//admin/users",
+            "/api/v1/auth/me#fragment",
+        ] {
+            let body = envelope("api.request", json!({ "method": "GET", "path": path }));
+            let err = validate_ipc_request("http://linxiq.local/", TEST_WIN_ORIGIN, TEST_NONCE, &body)
+                .unwrap_err().1;
+            assert_eq!(err.code, "INVALID_PAYLOAD", "unsafe API path must fail: {path}");
         }
     }
 

@@ -2,7 +2,7 @@
  * Linxiq 1.0 System WebView Shell Host & Privilege Bridge (M3.7, §3.5).
  *
  * Manages the `linxiq-webview` (WebView2 / WKWebView / WebKitGTK) process and dispatches
- * the frozen 13-command local privilege bridge allowlist with defense-in-depth schema
+ * the frozen 24-command local privilege bridge allowlist with defense-in-depth schema
  * validation matching `webview-shell/src/security.rs` and `src/contracts/webview-ipc.ts`.
  */
 import { existsSync } from 'node:fs'
@@ -29,7 +29,18 @@ export const ALLOWED_IPC_COMMANDS = Object.freeze([
   'storage.getConflicts',
   'storage.resolveConflict',
   'daemon.status',
+  'auth.login',
+  'auth.cancel',
+  'auth.logout',
+  'vault.init',
+  'vault.read',
+  'vault.put',
   'shell.openExternal',
+  'system.openPrivacySettings',
+  'system.setToolPermissions',
+  'api.request',
+  'native.openRemote',
+  'native.openFolder',
 ])
 
 const ALLOWED_SET = new Set(ALLOWED_IPC_COMMANDS)
@@ -73,6 +84,96 @@ export function validateHttpsUrl(raw) {
   return raw
 }
 
+const DEVICE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
+const VAULT_KINDS = new Set(['api_key', 'token', 'password', 'db_password', 'private_key', 'other', 'web_login', 'payment_card', 'payment_pin', 'personal_info', 'proxy', 'env_var'])
+const API_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
+const MAX_API_BODY_BYTES = 6 * 1024 * 1024
+
+export function validateApiPath(raw) {
+  if (typeof raw !== 'string' || raw.length < 9 || raw.length > 4096 || !raw.startsWith('/api/v1/') || raw.includes('\\') || raw.includes('//') || /[\x00-\x20\x7f#]/.test(raw)) {
+    throw ipcErr('INVALID_PAYLOAD', 'Only a safe /api/v1/ path is allowed')
+  }
+  try {
+    const pathname = raw.split('?', 1)[0]
+    for (const segment of pathname.split('/').slice(1)) {
+      const decoded = decodeURIComponent(segment)
+      if (!decoded || decoded === '.' || decoded === '..' || /[/\\:\x00-\x1f\x7f]/.test(decoded)) throw new Error('unsafe segment')
+    }
+    const query = raw.slice(pathname.length)
+    if (query && !/^\?[A-Za-z0-9_./?=&%:+,;-]*$/.test(query)) throw new Error('unsafe query')
+    decodeURIComponent(query.replace(/[=&+]/g, ' '))
+    return raw
+  } catch {
+    throw ipcErr('INVALID_PAYLOAD', 'API path contains traversal or invalid encoding')
+  }
+}
+
+function validateVaultValue(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw ipcErr('INVALID_PAYLOAD', 'Vault value must be an object')
+  assertOnlyKeys(raw, ['value', 'fields', 'note'])
+  const out = {}
+  if (raw.value !== undefined) {
+    if (typeof raw.value !== 'string' || raw.value.length > 16384) throw ipcErr('INVALID_PAYLOAD', 'Vault value must be a string of at most 16384 characters')
+    out.value = raw.value
+  }
+  if (raw.fields !== undefined) {
+    if (!raw.fields || typeof raw.fields !== 'object' || Array.isArray(raw.fields)) throw ipcErr('INVALID_PAYLOAD', 'Vault fields must be an object')
+    const entries = Object.entries(raw.fields)
+    if (entries.length > 16) throw ipcErr('INVALID_PAYLOAD', 'Vault entry has too many fields')
+    out.fields = Object.fromEntries(entries.map(([key, value]) => {
+      if (!/^[A-Za-z][A-Za-z0-9]{0,31}$/.test(key) || typeof value !== 'string' || value.length > 16384) throw ipcErr('INVALID_PAYLOAD', 'Invalid vault field')
+      return [key, value]
+    }))
+  }
+  if (raw.note !== undefined) {
+    if (typeof raw.note !== 'string' || raw.note.length > 1000) throw ipcErr('INVALID_PAYLOAD', 'Vault note is too long')
+    out.note = raw.note
+  }
+  if (!out.value && !Object.keys(out.fields ?? {}).length) throw ipcErr('INVALID_PAYLOAD', 'Vault secret cannot be empty')
+  return out
+}
+
+function validateVaultGrants(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw ipcErr('INVALID_PAYLOAD', 'Vault grants must be an object')
+  const entries = Object.entries(raw)
+  if (entries.length > 64) throw ipcErr('INVALID_PAYLOAD', 'Vault entry has too many Agent grants')
+  return Object.fromEntries(entries.map(([key, grant]) => {
+    if (!key || key.length > 160 || !grant || typeof grant !== 'object' || Array.isArray(grant)) throw ipcErr('INVALID_PAYLOAD', 'Invalid vault Agent grant')
+    assertOnlyKeys(grant, ['secret', 'agent', 'at', 'by', 'label', 'revoked'])
+    if (typeof grant.secret !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(grant.secret) || grant.agent !== key ||
+      !Number.isSafeInteger(grant.at) || grant.at < 0 || typeof grant.by !== 'string' || grant.by.length > 64 ||
+      grant.label !== undefined && (typeof grant.label !== 'string' || grant.label.length > 160) ||
+      grant.revoked !== undefined && typeof grant.revoked !== 'boolean') throw ipcErr('INVALID_PAYLOAD', 'Invalid vault Agent grant')
+    return [key, { ...grant }]
+  }))
+}
+
+function validateVaultMeta(raw = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw ipcErr('INVALID_PAYLOAD', 'Vault metadata must be an object')
+  assertOnlyKeys(raw, ['domains', 'allowCommand', 'autoFill', 'allowedAgents', 'grants', 'unattended'])
+  const out = {}
+  if (raw.domains !== undefined) {
+    if (!Array.isArray(raw.domains) || raw.domains.length > 10 || raw.domains.some(domain => typeof domain !== 'string' || !domain || domain.length > 253 || /[\s\x00-\x1f\x7f/\\]/.test(domain))) {
+      throw ipcErr('INVALID_PAYLOAD', 'Invalid vault domain list')
+    }
+    out.domains = [...new Set(raw.domains)]
+  }
+  for (const key of ['allowCommand', 'autoFill', 'unattended']) {
+    if (raw[key] !== undefined) {
+      if (typeof raw[key] !== 'boolean') throw ipcErr('INVALID_PAYLOAD', `${key} must be boolean`)
+      out[key] = raw[key]
+    }
+  }
+  if (raw.allowedAgents !== undefined) {
+    if (!Array.isArray(raw.allowedAgents) || raw.allowedAgents.length > 32 || raw.allowedAgents.some(label => typeof label !== 'string' || !label.trim() || label.length > 64)) {
+      throw ipcErr('INVALID_PAYLOAD', 'Invalid vault Agent allowlist')
+    }
+    out.allowedAgents = [...new Set(raw.allowedAgents.map(label => label.trim()))]
+  }
+  if (raw.grants !== undefined) out.grants = validateVaultGrants(raw.grants)
+  return out
+}
+
 export function validateIpcCommandPayload(command, payload = {}) {
   if (typeof command !== 'string' || !ALLOWED_SET.has(command)) {
     throw ipcErr('IPC_COMMAND_FORBIDDEN', `Command is not allowlisted: ${String(command)}`)
@@ -88,6 +189,10 @@ export function validateIpcCommandPayload(command, payload = {}) {
     case 'plugins.listLocal':
     case 'storage.getConflicts':
     case 'daemon.status':
+    case 'auth.login':
+    case 'auth.cancel':
+    case 'auth.logout':
+    case 'vault.init':
       assertOnlyKeys(payload, [])
       return {}
     case 'paths.migrate': {
@@ -152,9 +257,53 @@ export function validateIpcCommandPayload(command, payload = {}) {
       }
       return { path, resolution: payload.resolution }
     }
+    case 'vault.read': {
+      assertOnlyKeys(payload, ['id'])
+      if (typeof payload.id !== 'string' || !DEVICE_ID_RE.test(payload.id)) throw ipcErr('INVALID_PAYLOAD', 'Invalid vault item id')
+      return { id: payload.id }
+    }
+    case 'vault.put': {
+      assertOnlyKeys(payload, ['id', 'baseRev', 'value', 'kind', 'name', 'meta'])
+      if (typeof payload.id !== 'string' || !DEVICE_ID_RE.test(payload.id)) throw ipcErr('INVALID_PAYLOAD', 'Invalid vault item id')
+      if (!Number.isSafeInteger(payload.baseRev) || payload.baseRev < 0) throw ipcErr('INVALID_PAYLOAD', 'Invalid vault base revision')
+      if (typeof payload.kind !== 'string' || !VAULT_KINDS.has(payload.kind)) throw ipcErr('INVALID_PAYLOAD', 'Invalid vault item kind')
+      if (typeof payload.name !== 'string' || !payload.name.trim() || [...payload.name.trim()].length > 64) throw ipcErr('INVALID_PAYLOAD', 'Vault item name must be 1–64 characters')
+      return { id: payload.id, baseRev: payload.baseRev, value: validateVaultValue(payload.value), kind: payload.kind, name: payload.name.trim(), meta: validateVaultMeta(payload.meta) }
+    }
     case 'shell.openExternal': {
       assertOnlyKeys(payload, ['url'])
       return { url: validateHttpsUrl(payload.url) }
+    }
+    case 'system.setToolPermissions': {
+      assertOnlyKeys(payload, ['exec', 'files'])
+      if (payload.exec === undefined && payload.files === undefined) throw ipcErr('INVALID_PAYLOAD', 'At least one tool permission is required')
+      if (payload.exec !== undefined && typeof payload.exec !== 'boolean') throw ipcErr('INVALID_PAYLOAD', 'exec must be boolean')
+      if (payload.files !== undefined && typeof payload.files !== 'boolean') throw ipcErr('INVALID_PAYLOAD', 'files must be boolean')
+      return { ...(payload.exec !== undefined ? { exec: payload.exec } : {}), ...(payload.files !== undefined ? { files: payload.files } : {}) }
+    }
+    case 'api.request': {
+      assertOnlyKeys(payload, ['method', 'path', 'body'])
+      if (typeof payload.method !== 'string' || !API_METHODS.has(payload.method)) throw ipcErr('INVALID_PAYLOAD', 'Unsupported API method')
+      if (payload.body !== undefined && Buffer.byteLength(JSON.stringify(payload.body) ?? '', 'utf8') > MAX_API_BODY_BYTES) {
+        throw ipcErr('INVALID_PAYLOAD', 'API request body is too large')
+      }
+      return { method: payload.method, path: validateApiPath(payload.path), ...(payload.body !== undefined ? { body: payload.body } : {}) }
+    }
+    case 'native.openRemote': {
+      assertOnlyKeys(payload, ['deviceId', 'mode'])
+      if (typeof payload.deviceId !== 'string' || !DEVICE_ID_RE.test(payload.deviceId)) throw ipcErr('INVALID_PAYLOAD', 'Invalid device id')
+      if (!['desktop', 'screen', 'terminal', 'assist'].includes(payload.mode)) throw ipcErr('INVALID_PAYLOAD', 'Invalid native remote mode')
+      return { deviceId: payload.deviceId, mode: payload.mode }
+    }
+    case 'native.openFolder': {
+      assertOnlyKeys(payload, ['target'])
+      if (payload.target !== 'driveDir' && payload.target !== 'dataDir') throw ipcErr('INVALID_PAYLOAD', 'Invalid local folder target')
+      return { target: payload.target }
+    }
+    case 'system.openPrivacySettings': {
+      assertOnlyKeys(payload, ['pane'])
+      if (!['screen-recording', 'accessibility'].includes(payload.pane)) throw ipcErr('INVALID_PAYLOAD', 'Invalid macOS privacy pane')
+      return { pane: payload.pane }
     }
     default:
       throw ipcErr('IPC_COMMAND_FORBIDDEN', `Command is not allowlisted: ${command}`)
@@ -162,7 +311,7 @@ export function validateIpcCommandPayload(command, payload = {}) {
 }
 
 /**
- * Create the daemon-side dispatcher for the 13 frozen WebView privilege bridge commands.
+ * Create the daemon-side dispatcher for the 24 WebView privilege bridge commands.
  */
 export function createWebViewIpcDispatcher({
   settings,
@@ -172,10 +321,28 @@ export function createWebViewIpcDispatcher({
   getPluginHost = () => null,
   getDriveEngine = () => null,
   openExternalUrl,
+  apiRequest,
+  openRemote,
+  openFolder,
+  openPrivacySettings,
+  setToolPermissions,
+  loginAccount,
+  logoutAccount,
+  initVault,
+  readVaultItem,
+  writeVaultItem,
   onCleanQuit,
   pathsApi = { resolvePaths, migrateDirectory },
   autostartApi = { getAutostart, setAutostart, requestCleanQuit },
 } = {}) {
+  let pairing = null
+  const activePairing = () => pairing && ['starting', 'waiting'].includes(pairing.state)
+  const pairingSnapshot = () => pairing ? {
+    state: pairing.state,
+    code: pairing.code || null,
+    error: pairing.error || null,
+  } : null
+
   return async function dispatch(command, rawPayload = {}) {
     const payload = validateIpcCommandPayload(command, rawPayload)
     switch (command) {
@@ -221,19 +388,23 @@ export function createWebViewIpcDispatcher({
       case 'plugins.listLocal': {
         const host = getPluginHost?.()
         if (!host) return { plugins: [] }
-        const st = await host.status()
-        return { plugins: st.installed ?? [] }
+        const st = typeof host.status === 'function'
+          ? await host.status()
+          : await host.owner({ action: 'status' })
+        return { plugins: st.installed ?? st.plugins ?? [] }
       }
       case 'plugins.action': {
         const host = getPluginHost?.()
         if (!host) throw ipcErr('UNAVAILABLE', 'Plugin host unavailable')
         return host.owner({
-          op: payload.action,
-          id: payload.id,
-          ...(payload.version ? { version: payload.version } : {}),
-          ...(payload.channel ? { channel: payload.channel } : {}),
-          ...(payload.packageUrl ? { packageUrl: payload.packageUrl } : {}),
-          ...(payload.clearData !== undefined ? { clearData: payload.clearData } : {}),
+          action: payload.action,
+          params: {
+            id: payload.id,
+            ...(payload.version ? { version: payload.version } : {}),
+            ...(payload.channel ? { channel: payload.channel } : {}),
+            ...(payload.packageUrl ? { packageUrl: payload.packageUrl } : {}),
+            ...(payload.clearData !== undefined ? { clearData: payload.clearData } : {}),
+          },
         })
       }
       case 'storage.getConflicts': {
@@ -253,14 +424,97 @@ export function createWebViewIpcDispatcher({
           reconnecting: st.reconnecting === true,
           paused: st.paused === true,
           account: st.account ?? null,
+          deviceId: st.deviceId ?? null,
           server: st.server ?? null,
           mcpPort: getMcpPort?.() ?? null,
+          platform: process.platform,
+          problems: Array.isArray(st.problems) ? st.problems.filter(problem =>
+            problem && typeof problem.id === 'string' && typeof problem.text === 'string' && typeof problem.fix === 'string'
+          ).slice(0, 8).map(problem => ({ id: problem.id, text: problem.text, fix: problem.fix })) : [],
+          pairing: pairingSnapshot(),
         }
+      }
+      case 'auth.login': {
+        if (typeof loginAccount !== 'function') throw ipcErr('UNAVAILABLE', 'Device authorization unavailable')
+        const account = getStatus?.()?.account
+        if (account) return { started: false, account }
+        if (activePairing()) return { started: true, code: pairing.code || null }
+        const current = { state: 'starting', code: '', error: '', controller: new AbortController() }
+        pairing = current
+        void Promise.resolve().then(() => loginAccount({
+          signal: current.controller.signal,
+          onCode: code => {
+            if (pairing === current && !current.controller.signal.aborted) {
+              current.code = code
+              current.state = 'waiting'
+            }
+          },
+        })).then(result => {
+          if (pairing === current) {
+            current.state = 'done'
+            current.account = result?.account ?? null
+          }
+        }).catch(error => {
+          if (pairing !== current) return
+          current.state = current.controller.signal.aborted ? 'cancelled' : 'error'
+          current.error = current.controller.signal.aborted ? '' : error?.message ?? String(error)
+        })
+        return { started: true }
+      }
+      case 'auth.cancel': {
+        if (!activePairing()) return { cancelled: false }
+        pairing.state = 'cancelled'
+        pairing.controller.abort(new Error('已取消设备授权'))
+        return { cancelled: true }
+      }
+      case 'auth.logout': {
+        if (typeof logoutAccount !== 'function') throw ipcErr('UNAVAILABLE', 'Device logout unavailable')
+        if (activePairing()) pairing.controller.abort(new Error('已取消设备授权'))
+        await logoutAccount()
+        pairing = null
+        return { ok: true }
+      }
+      case 'vault.init': {
+        if (typeof initVault !== 'function') throw ipcErr('UNAVAILABLE', 'Local vault unavailable')
+        return initVault()
+      }
+      case 'vault.read': {
+        if (typeof readVaultItem !== 'function') throw ipcErr('UNAVAILABLE', 'Local vault unavailable')
+        return readVaultItem(payload.id)
+      }
+      case 'vault.put': {
+        if (typeof writeVaultItem !== 'function') throw ipcErr('UNAVAILABLE', 'Local vault unavailable')
+        // Plaintext is accepted only by this isolated local command. AccountVault encrypts it
+        // before its API client can send anything to the server.
+        return writeVaultItem(payload)
       }
       case 'shell.openExternal': {
         if (typeof openExternalUrl !== 'function') throw ipcErr('UNAVAILABLE', 'External opener unavailable')
         await openExternalUrl(payload.url)
         return { opened: true, url: payload.url }
+      }
+      case 'system.openPrivacySettings': {
+        if (typeof openPrivacySettings !== 'function') throw ipcErr('UNAVAILABLE', 'Privacy settings opener unavailable')
+        await openPrivacySettings(payload.pane)
+        return { opened: true }
+      }
+      case 'system.setToolPermissions': {
+        if (typeof setToolPermissions !== 'function') throw ipcErr('UNAVAILABLE', 'Tool permission manager unavailable')
+        return setToolPermissions(payload)
+      }
+      case 'api.request': {
+        if (typeof apiRequest !== 'function') throw ipcErr('UNAVAILABLE', 'Device API bridge unavailable')
+        return apiRequest(payload)
+      }
+      case 'native.openRemote': {
+        if (typeof openRemote !== 'function') throw ipcErr('UNAVAILABLE', 'Native remote opener unavailable')
+        await openRemote(payload)
+        return { launched: true }
+      }
+      case 'native.openFolder': {
+        if (typeof openFolder !== 'function') throw ipcErr('UNAVAILABLE', 'Local folder opener unavailable')
+        await openFolder(payload.target)
+        return { opened: true }
       }
       default:
         throw ipcErr('IPC_COMMAND_FORBIDDEN', `Command is not allowlisted: ${command}`)
@@ -274,9 +528,14 @@ export function webviewBinary(installDir = resolvePaths().installDir) {
     : ['linxiq-webview-shell', 'linxiq-webview']
   const candidates = []
   for (const exe of names) {
+    candidates.push(join(installDir, exe))
+    if (process.platform === 'darwin') {
+      // The bundled runtime and WebUI live in Contents/Resources; native executables live in Contents/MacOS.
+      candidates.push(join(installDir, '..', 'MacOS', exe))
+    }
+    candidates.push(join(import.meta.dirname, exe))
+    if (process.platform === 'darwin') candidates.push(join(import.meta.dirname, '..', 'MacOS', exe))
     candidates.push(
-      join(installDir, exe),
-      join(import.meta.dirname, exe),
       join(import.meta.dirname, 'webview-shell', 'target', 'release', exe),
       join(import.meta.dirname, 'webview-shell', 'target', 'debug', exe),
     )
@@ -311,8 +570,7 @@ export function createWebViewHost({
       : `/app/${String(page || 'settings').replace(/^\/+/, '')}`
 
     if (child && child.exitCode === null) {
-      send({ type: 'navigate', path: safePath })
-      send({ type: 'focus' })
+      send({ type: 'focus', path: safePath })
       return { opened: true, reused: true, path: safePath }
     }
 
@@ -347,6 +605,8 @@ export function createWebViewHost({
           ok: false,
           code: err?.code || 'INTERNAL_ERROR',
           message: String(err?.message || err),
+          ...(Number.isInteger(err?.status) ? { status: err.status } : {}),
+          ...(err?.details && typeof err.details === 'object' ? { details: err.details } : {}),
         })
       }
     })

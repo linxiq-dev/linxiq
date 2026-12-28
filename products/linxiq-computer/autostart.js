@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
-import { cleanQuitFlag, resolvePaths } from './paths.js'
+import { cleanQuitFlag, trayQuitFlag, resolvePaths } from './paths.js'
 
 export const WINDOWS_SERVICE_NAME = 'Linxiq'
 export const WINDOWS_RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
@@ -212,11 +212,9 @@ export async function requestCleanQuit({
   const flagPath = cleanQuitFlag(effectiveDataDir)
 
   mkdirSync(effectiveDataDir, { recursive: true, mode: 0o700 })
-  writeFileAtomic(
-    flagPath,
-    JSON.stringify({ requestedAt: Date.now(), pid: process.pid, reason: 'clean-quit' }) + '\n',
-    0o600,
-  )
+  const payload = JSON.stringify({ requestedAt: Date.now(), pid: process.pid, reason: 'clean-quit' }) + '\n'
+  writeFileAtomic(flagPath, payload, 0o600)
+  writeFileAtomic(trayQuitFlag(effectiveDataDir), payload, 0o600)
 
   if (typeof stopDaemon === 'function') {
     await Promise.resolve(stopDaemon()).catch(() => {})

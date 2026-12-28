@@ -188,7 +188,7 @@ test('网关：边生成边发的回应，连上就先送出状态和头，之�
   assert.equal(empty.status, 204); assert.equal(empty.body, '')
 })
 
-test('发布：先建国内流式发布通道再登记，支持可选 slug 与 directPaths 回显，移除后清掉本机记录', async t => {
+test('发布：先建国内流式发布通道再登记，支持可选 slug；directPaths 不再下发，移除后清掉本机记录', async t => {
   const home = await mkdtemp(join(tmpdir(), 'linxiq-services-'))
   const calls = []
   const fetch = async (url, init = {}) => {
@@ -213,7 +213,8 @@ test('发布：先建国内流式发布通道再登记，支持可选 slug 与 d
   const published = await services.publish({ name: 'OpenGame', url: 'http://127.0.0.1:3000', slug: 'xiaoshuo', directPaths: ['/assets/'] })
   assert.equal(published.url, 'https://xiaoshuo.app.linxiq.cn:20444/')
   assert.equal(published.slug, 'xiaoshuo')
-  assert.deepEqual(published.directPaths, ['/assets/'])
+  assert.equal(published.directPaths, undefined)
+  assert.equal(calls.find(([method, path]) => method === 'PUT' && path.endsWith('/opengame'))[2].directPaths, undefined)
   assert.equal(calls.find(([method, path]) => method === 'PUT' && path.endsWith('/opengame'))[2].entry, undefined)
   assert.equal(calls.find(([method, path]) => method === 'PUT' && path.endsWith('/opengame'))[2].slug, 'xiaoshuo')
   assert.equal(published.key, 'opengame')
@@ -223,7 +224,7 @@ test('发布：先建国内流式发布通道再登记，支持可选 slug 与 d
   const listed = services.list()
   assert.equal(listed.items[0].target, 'http://127.0.0.1:3000')
   assert.equal(listed.items[0].slug, 'xiaoshuo')
-  assert.deepEqual(listed.items[0].directPaths, ['/assets/'])
+  assert.equal(listed.items[0].directPaths, undefined)
   assert.equal(listed.reach, 'workbench')
   assert.equal(listed.channel.connected, true)
   // Publisher ticket stays in memory only — never written into the local list JSON or any .tunnel file.
@@ -341,7 +342,7 @@ test('服务模块的一次性打开链接：只认 /app/service-open#<43位令�
   await rm(dir, { recursive: true, force: true })
 })
 
-test('Agent 的服务工具：发布本机应用并记下是哪个 Agent，支持可选 slug、directPaths 只读回显，暂停、恢复、移除；每台电脑最多 10 个，局域网地址不行', async t => {
+test('Agent 的服务工具：发布本机应用并记下是哪个 Agent，支持可选 slug，暂停、恢复、移除；每台电脑最多 10 个，局域网地址不行', async t => {
   const { createServicesTool, agentName } = await import('../products/linxiq-computer/services-tool.js')
   const home = await mkdtemp(join(tmpdir(), 'linxiq-services-tool-'))
   const calls = []
@@ -373,13 +374,13 @@ test('Agent 的服务工具：发布本机应用并记下是哪个 Agent，支�
   assert.deepEqual(published.by, { kind: 'agent', name: 'Claude Code' })
   assert.equal(published.url, 'https://myweb.app.linxiq.cn:20444/')
   assert.deepEqual(calls.find(([method, path]) => method === 'PUT' && path === '/api/v1/services/items/web')[2], { name: 'web', target: 'http://127.0.0.1:3000', slug: 'myweb', by: { kind: 'agent', name: 'Claude Code' } })
-  // Owner configures directPaths on the host; link_services list read-only echoes canonical url, status & directPaths.
+  // Browser WebRTC directPaths are removed in 1.0: neither published nor echoed back to Agents.
   await services.publish({ name: 'web', url: 'http://127.0.0.1:3000', slug: 'myweb', directPaths: ['/media/'] })
   await assert.rejects(run({ action: 'publish', name: 'router', url: 'http://192.168.1.1' }), /本机|127\.0\.0\.1|localhost/)
   const listed = await run({ action: 'list' })
   assert.equal(listed.items[0].by.name, 'Claude Code')
   assert.equal(listed.items[0].url, 'https://myweb.app.linxiq.cn:20444/')
-  assert.deepEqual(listed.items[0].directPaths, ['/media/'])
+  assert.equal(listed.items[0].directPaths, undefined)
   assert.equal((await run({ action: 'pause', name: 'web' })).key, 'web')
   assert.equal((await run({ action: 'resume', key: 'web' })).key, 'web')
   await assert.rejects(run({ action: 'pause' }), /key 或 name/)
@@ -395,73 +396,6 @@ test('Agent 的服务工具：发布本机应用并记下是哪个 Agent，支�
   assert.equal(await services.agentOpenLink('https://example.com/'), undefined)
   assert.equal(await services.agentOpenLink('http://web.app.linxiq.cn:20444/'), undefined)
   assert.equal(calls.filter(([method, path]) => method === 'GET' && path === '/api/v1/workbench/services').length, 1, 'the hostnames are kept a minute')
-})
-
-test('stdio 的 MCP 服务：发布前试运行，服务器只记 stdio://localhost/<哈希>（不含命令）；经网关走通 MCP；Agent 发布命令要这台电脑开了远程命令', async t => {
-  const { createServicesTool } = await import('../products/linxiq-computer/services-tool.js')
-  const home = await mkdtemp(join(tmpdir(), 'linxiq-services-stdio-'))
-  const fake = join(home, 'fake-mcp.mjs')
-  await writeFile(fake, `import { createInterface } from 'node:readline'
-createInterface({ input: process.stdin }).on('line', line => { const m = JSON.parse(line)
-  if (m.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'fake-fs', version: '1' } } }) + '\\n')
-  else if (m.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { echoed: m.method } }) + '\\n') })
-`)
-  const command = `"${process.execPath}" "${fake}" --token=secret-123`
-  const calls = []
-  let record
-  const fetch = async (url, init = {}) => {
-    const { pathname } = new URL(url), method = init.method ?? 'GET', body = init.body ? JSON.parse(init.body) : undefined
-    calls.push([method, pathname, body])
-    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json(publisherPayload())
-    if (method === 'POST' && pathname === '/api/v1/services/workbench-ticket') return Response.json(publisherPayload('r'.repeat(43)))
-    if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) { record = { key: pathname.split('/').pop(), id: 'svc-1', name: body.name, host: HOST, url: `https://${HOST}/`, version: 1, paused: false, disabled: false, target: body.target }; return Response.json(record) }
-    if (method === 'DELETE') { record = undefined; return Response.json({ status: 'removed' }) }
-    if (pathname === '/api/v1/services/device') { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: record ? [record] : [] }) }
-    if (pathname === '/api/v1/services/heartbeat') return Response.json({ status: 'ok' })
-    throw new Error(`unexpected ${method} ${pathname}`)
-  }
-  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch, WebSocketImpl: StubPublisherSocket })
-  t.after(async () => { services.close(); await rm(home, { recursive: true, force: true }) })
-
-  // A command that does not come up: nothing reaches the Server.
-  await assert.rejects(services.publish({ name: 'broken', command: 'linxiq-no-such-command-xyz' }), error => error.code === 'SERVICE_COMMAND_FAILED')
-  assert.equal(calls.length, 0)
-  await assert.rejects(services.publish({ name: 'both', command: 'x', url: 'http://127.0.0.1:3000' }), /只能给一个/)
-
-  // The Agent's tool: no command without remote commands on here.
-  let commandsOn = false
-  const tool = createServicesTool({ services: () => services, commands: () => commandsOn })
-  const run = args => tool({ args, options: { caller: { name: 'MacBook-claude', assistant: 'Claude Code' } } }).then(result => JSON.parse(result.text))
-  await assert.rejects(run({ action: 'publish', name: 'fs', command }), /远程命令/)
-  commandsOn = true
-  const published = await run({ action: 'publish', name: 'fs', command })
-  assert.equal(published.mcp, 'stdio')
-  assert.equal(published.command, command)
-  const sent = calls.find(([method, path]) => method === 'PUT' && path === '/api/v1/services/items/fs')[2]
-  assert.match(sent.target, /^stdio:\/\/localhost\/[0-9a-f]{16}$/)
-  assert.ok(!JSON.stringify(calls).includes('secret-123'), 'the command (and what it holds) stays on this computer')
-
-  // Through the gateway with the edge assertion: MCP's initialize, then a request in the session.
-  const port = calls.find(([, path]) => path === '/api/v1/services/publisher')[2].gatewayPort
-  const fetch_ = globalThis.fetch
-  const call = (body, headers = {}) => fetch_(`http://127.0.0.1:${port}/mcp`, { method: 'POST', headers: { 'linxiq-assertion': assertion({ v: 1 }), 'content-type': 'application/json', accept: 'application/json', ...headers }, body: JSON.stringify(body) })
-  const opened = await call({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } })
-  assert.equal(opened.status, 200)
-  const session = opened.headers.get('mcp-session-id')
-  assert.equal((await opened.json()).result.serverInfo.name, 'fake-fs')
-  const listed = await call({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { 'mcp-session-id': session })
-  assert.deepEqual((await listed.json()).result, { echoed: 'tools/list' })
-  assert.equal(services.list().items[0].sessions, 1)
-  assert.equal((await call({ jsonrpc: '2.0', id: 3, method: 'tools/list' }, { 'linxiq-assertion': 'forged.x' })).status, 403)
-
-  // The same command again: no new trial, the same target (its grants stay).
-  const again = await services.publish({ name: 'fs', command })
-  assert.equal(calls.filter(([method, path]) => method === 'PUT' && path === '/api/v1/services/items/fs').at(-1)[2].target, sent.target)
-  assert.equal(again.sessions, 1, 'sessions go on')
-  assert.deepEqual(await services.remove('fs'), { removed: 'fs' })
-  // The last service gone: the gateway closes, and the command's sessions end with it.
-  await assert.rejects(call({ jsonrpc: '2.0', id: 4, method: 'tools/list' }, { 'mcp-session-id': session }))
-  assert.equal(services.list().items.length, 0)
 })
 
 test('服务自己的 Authorization：存在这台电脑上，列表只说“有”；网关替每个访客补上（云端连接器的 Authorization 被灵栖的令牌占了）；给空值就去掉', async t => {

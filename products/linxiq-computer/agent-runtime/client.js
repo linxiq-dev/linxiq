@@ -35,7 +35,7 @@ const memory = () => { const agents = new Set(); return { has: agent => agents.h
 export function createAgentRuntime({ home: where, keeperFile, version, limit = () => undefined, pluginContext = () => undefined, confirm, allowed = memory(), each = () => false, trusting = () => false, device = hostname(), log = () => {}, record, ask = askKeeper,
   launch = home => spawn(process.execPath, [keeperFile, home], { detached: true, stdio: 'ignore', windowsHide: true }).unref() }) {
   const homeNow = typeof where === 'function' ? where : () => where
-  let starting, watching, closed = false
+  let starting, watching, quitting, closed = false
 
   async function start(home) {
     // One left by an earlier version of linxiq goes as soon as none of its Agents is at work.
@@ -190,6 +190,14 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     },
     /** Whether an Agent is at work (linxiq then does not update where that would end it). */
     get working() { return !!watching },
+    /** An explicit clean quit also ends the keeper; ordinary updates leave its Agents running. */
+    async shutdown() {
+      closed = true
+      quitting ??= Promise.resolve().then(() => ask(homeNow(), 'quit')).catch(error => {
+        if (error.code !== 'KEEPER_GONE') log(`agents: ${error.message}`)
+      })
+      return quitting
+    },
     close() { closed = true },
   }
 }

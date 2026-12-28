@@ -9,16 +9,14 @@
  *   6. 64 KiB bidirectional credit window backpressure (`<= 16 KiB` DATA chunks, `ack` pacing, overflow cancel)
  *   7. Stream `cancel` cleanup (upstream aborted, `activeStreams === 0`, `queuedBytes === 0`)
  *   8. Disconnect & `4001` ticket rejection reconnect with `ticket(true)` refresh
- *   9. `rtc.offer` -> `rtc.answer` / `rtc.candidates` / `rtc.close` bridging to `createBrowserDirectBridge`
+ *   9. reconnect and one-time ticket refresh
  */
 import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import test from 'node:test'
-import { RTCPeerConnection } from 'werift'
 import { createGateway } from '../products/linxiq-computer/service-gateway.js'
-import { createBrowserDirectBridge } from '../products/linxiq-computer/service-browser-direct.js'
 import {
   WORKBENCH_CHUNK,
   WORKBENCH_PUBLISHER_HOST,
@@ -136,7 +134,7 @@ function createMockEdge() {
   }
 }
 
-async function setupHarness(t, appHandler, { onUpgrade, direct } = {}) {
+async function setupHarness(t, appHandler, { onUpgrade } = {}) {
   const app = createServer(appHandler)
   if (onUpgrade) app.on('upgrade', onUpgrade)
   app.listen(0, '127.0.0.1')
@@ -161,7 +159,6 @@ async function setupHarness(t, appHandler, { onUpgrade, direct } = {}) {
   const edge = createMockEdge()
   const ticketCalls = []
   let currentTicket = 'a'.repeat(43)
-  let bridge = direct ? createBrowserDirectBridge({ gateway, addresses: () => ({ udp4: '127.0.0.1' }), iceServers: [] }) : undefined
   const channel = createWorkbenchChannel({
     url: `wss://${WORKBENCH_PUBLISHER_HOST}${WORKBENCH_PUBLISHER_PATH}`,
     ticket: async fresh => {
@@ -170,13 +167,11 @@ async function setupHarness(t, appHandler, { onUpgrade, direct } = {}) {
       return { ticket: currentTicket, url: `wss://${WORKBENCH_PUBLISHER_HOST}${WORKBENCH_PUBLISHER_PATH}` }
     },
     gatewayPort: () => gwPort,
-    direct: () => bridge,
     WebSocketImpl: edge.WebSocketImpl,
     timing: { retryMs: [20, 40] },
   })
   t.after(() => {
     channel.stop()
-    bridge?.close()
     gateway.close()
     app.closeAllConnections()
     app.close()
@@ -195,10 +190,10 @@ async function setupHarness(t, appHandler, { onUpgrade, direct } = {}) {
     assert.equal(channel.status().connected, true)
   }
 
-  return { app, appPort, gateway, gwPort, edge, channel, ticketCalls, bridge, waitConn, handshake }
+  return { app, appPort, gateway, gwPort, edge, channel, ticketCalls, waitConn, handshake }
 }
 
-test('线协议编解码与边界校验：hello/ready/open/head/ack/end/cancel/rtc.* 与二进制 DATA 帧', () => {
+test('线协议编解码与边界校验：hello/ready/open/head/ack/end/cancel 与二进制 DATA 帧', () => {
   const hello = parseWorkbenchMessage(JSON.stringify({ t: 'hello', v: 1, ticket: 'x'.repeat(43) }))
   assert.equal(hello.t, 'hello')
   const open = parseWorkbenchMessage(JSON.stringify({ t: 'open', id: 7, method: 'GET', path: '/ws', headers: [['upgrade', 'websocket']], upgrade: 'websocket' }))
@@ -445,8 +440,8 @@ test('64 KiB 信用窗口背压：每帧不超过 16 KiB，耗尽窗口后暂停
   assert.equal(h.channel.status().queuedBytes, 0)
 })
 
-test('断链与 4001 票据失效自动重连刷新票据，并正确桥接 rtc.offer 到浏览器直连', async t => {
-  const h = await setupHarness(t, (_req, res) => { res.writeHead(200); res.end('reconnected-ok') }, { direct: true })
+test('断链与 4001 票据失效自动重连刷新票据，重连后请求照常工作', async t => {
+  const h = await setupHarness(t, (_req, res) => { res.writeHead(200); res.end('reconnected-ok') })
   h.channel.start()
   const first = await h.waitConn(0)
   await h.handshake(first, 'a'.repeat(43))
@@ -458,55 +453,10 @@ test('断链与 4001 票据失效自动重连刷新票据，并正确桥接 rtc.
   await h.handshake(second, 'b'.repeat(43))
   assert.deepEqual(h.ticketCalls, [false, true])
 
-  // Requests work cleanly after reconnect.
   second.sendJson({ t: 'open', id: 40, method: 'GET', path: '/ping', headers: [['linxiq-assertion', signAssertion()]] })
   second.sendJson({ t: 'end', id: 40 })
   await second.nextFrame(f => f.kind === 'json' && f.msg.t === 'head' && f.msg.id === 40)
   const body = await second.nextFrame(f => f.kind === 'data' && f.id === 40)
   assert.equal(body.data.toString('utf8'), 'reconnected-ok')
   await second.nextFrame(f => f.kind === 'json' && f.msg.t === 'end' && f.msg.id === 40)
-
-  // rtc.offer bridged via WSS to createBrowserDirectBridge -> rtc.answer emitted back over WSS!
-  const browserPc = new RTCPeerConnection({ iceServers: [] })
-  t.after(() => browserPc.close())
-  browserPc.createDataChannel('linxiq-resource-v1', { ordered: true, protocol: 'linxiq-resource-v1' })
-  const offer = await browserPc.createOffer()
-  await browserPc.setLocalDescription(offer)
-
-  const rtcId = 'rtc_channel_bridge_01'
-  second.sendJson({
-    t: 'rtc.offer',
-    id: rtcId,
-    service: SERVICE_ID,
-    host: HOST,
-    version: 1,
-    user: USER_ID,
-    expiresAt: Date.now() + 60_000,
-    sdp: offer.sdp,
-    candidates: [],
-  })
-  const answer = await second.nextFrame(f => f.kind === 'json' && f.msg.t === 'rtc.answer' && f.msg.id === rtcId)
-  assert.match(answer.msg.sdp, /v=0/)
-  assert.ok(Array.isArray(answer.msg.candidates))
-  assert.equal(h.bridge.stats().peers, 1)
-
-  // rtc.close tears down the direct peer cleanly.
-  second.sendJson({ t: 'rtc.close', id: rtcId })
-  for (let i = 0; i < 50 && h.bridge.stats().peers > 0; i++) await new Promise(r => setTimeout(r, 10))
-  assert.equal(h.bridge.stats().peers, 0)
-
-  // Unknown service rtc.offer receives immediate rtc.close.
-  second.sendJson({
-    t: 'rtc.offer',
-    id: 'rtc_unknown_service_01',
-    service: '99999999-9999-4999-8999-999999999999',
-    host: HOST,
-    version: 1,
-    user: USER_ID,
-    expiresAt: Date.now() + 60_000,
-    sdp: offer.sdp,
-    candidates: [],
-  })
-  const closed = await second.nextFrame(f => f.kind === 'json' && f.msg.t === 'rtc.close' && f.msg.id === 'rtc_unknown_service_01')
-  assert.equal(closed.msg.id, 'rtc_unknown_service_01')
 })

@@ -31,10 +31,12 @@ test('legacy vault policy remains on-demand', async () => {
 
 test('none blocks both background handoff and local vault material; workers stay out of the owner approval queue', async () => {
   const { AccountVault } = await import('../products/linxiq-computer/vault.js')
-  const vault = new AccountVault({ vaultPolicy: () => 'none', api: async () => assert.fail('no server call') })
-  assert.equal((await vault.status()).open, false)
-  await assert.rejects(vault.vaultKey(), { code: 'VAULT_NOT_ALLOWED' })
-  await assert.rejects(vault.askHandoff(), { code: 'VAULT_NOT_ALLOWED' })
+  const vault = new AccountVault({ account: () => 'owner@example.test', vaultPolicy: () => 'none', api: async () => assert.fail('no server call') })
+  assert.equal(vault.isDeviceEnabled(), false)
+  assert.equal(vault.shouldPoll(), false)
+  assert.throws(() => vault.checkScope(), { code: 'VAULT_DISABLED_ON_DEVICE' })
+  await assert.rejects(vault.syncStatus(), { code: 'VAULT_DISABLED_ON_DEVICE' })
+  await assert.rejects(vault.vaultKey(), { code: 'VAULT_DISABLED_ON_DEVICE' })
   const notifications = []
   const reviewed = {
       api: async () => ({ devices: [{ deviceId: 'new', vaultPolicy: 'none' }, { deviceId: 'explicit', vaultPolicy: 'on_demand' }] }),

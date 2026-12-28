@@ -44,7 +44,7 @@ function setup() {
   const trust = publicKey.export({type:'spki',format:'pem'})
   const file = join(root,'setup.json')
   writeFileSync(file, JSON.stringify({trustedKeys:{test:trust}}))
-  const pkg = {manifestVersion:1,id:'demo',version:'1.0.0',entry:'main.mjs',tools,events:['message.received']}
+  const pkg = {manifestVersion:2,id:'demo',version:'1.0.0',runtime:'node',platforms:[`${process.platform}-${process.arch}`],entry:'main.mjs',tools,events:['message.received']}
   writeFileSync(join(sourceDir,'plugin.json'), JSON.stringify(pkg))
   const app = [
     "import {createInterface} from 'node:readline'",
@@ -73,6 +73,11 @@ async function install(admin, fixture) {
   await admin('route',rule)
   await admin('enable',{id:'demo'})
 }
+function requireApproval(f, action = 'send_message') {
+  f.pkg = { ...f.pkg, tools: f.pkg.tools.map(tool => tool.name === `demo_${action}` ? { ...tool, approval: 'each' } : tool) }
+  writeFileSync(join(f.sourceDir, 'plugin.json'), JSON.stringify(f.pkg))
+  signPlugin(f.sourceDir, 'test', f.key)
+}
 /** A bridge over the real session, whose person answers with `answer(step)`. */
 function connected(t, f, answer = () => ({ by: 'web' })) {
   const asked = [], state = { account: 'owner', permitted: true, online: true }
@@ -85,9 +90,9 @@ function connected(t, f, answer = () => ({ by: 'web' })) {
 }
 const refuse = message => { throw Object.assign(new Error(message), { code: 'NOT_CONFIRMED' }) }
 
-test('reading needs no question, and an agent asks once before it writes, also for calls made together', async t => {
-  const f = setup(), release = Promise.withResolvers()
-  const { bridge, asked, local, call } = connected(t, f, () => release.promise)
+test('reading and ordinary writes need no question, including concurrent calls and another Agent', async t => {
+  const f = setup()
+  const { bridge, asked, local, call } = connected(t, f)
   await install(local, f)
   assert.deepEqual((await bridge.describe(peer))[0].tools, tools.map(tool => tool.name))
   const read = await call('query')
@@ -96,35 +101,21 @@ test('reading needs no question, and an agent asks once before it writes, also f
   assert.equal(read.result.content[0]._meta, undefined)
   assert.equal(asked.length, 0)
 
-  const together = [call('send_message', { text: 'one' }), call('send_message', { text: 'two' })]
-  while (!asked.length) await delay(5)
-  await delay(20)
-  release.resolve({ by: 'web' })
-  const [one, two] = await Promise.all(together)
-  assert.equal(asked.length, 1)
-  assert.equal(asked[0].once, true)
-  assert.equal(asked[0].tool, 'demo_send_message')
+  const [one, two] = await Promise.all([call('send_message', { text: 'one' }), call('send_message', { text: 'two' })])
   assert.deepEqual([decode(one).text, decode(two).text, decode(one).approved], ['one', 'two', true])
-  assert.equal(decode(await call('send_message', { text: 'three' })).text, 'three')
-  assert.equal(asked.length, 1)
-  // Another agent is asked about on its own.
+  assert.equal(asked.length, 0)
   assert.equal(decode(await call('send_message', {}, 'other')).peer, 'other')
-  assert.equal(asked.length, 2)
-  assert.deepEqual((await local('status')).writers.map(({ peerId, scopes, by }) => ({ peerId, scopes, by })),
-    [{ peerId: 'agent', scopes: ['send'], by: 'web' }, { peerId: 'other', scopes: ['send'], by: 'web' }])
+  assert.equal(asked.length, 0)
+  assert.deepEqual((await local('status')).writers, [])
 
-  // Kept over a restart, and asked again once revoked.
   await bridge.disconnect()
   assert.equal(decode(await call('send_message', { text: 'four' })).text, 'four')
-  assert.equal(asked.length, 2)
-  await local('revoke', { pluginId: 'demo', peerId: 'agent' })
-  await assert.rejects(local('revoke', { pluginId: 'demo', peerId: 'agent' }))
-  assert.equal(decode(await call('send_message', { text: 'five' })).text, 'five')
-  assert.equal(asked.length, 3)
+  assert.equal(asked.length, 0)
 })
 
 test('a write the person did not allow never reaches the plugin, and nothing is kept of it', async t => {
   const f = setup()
+  requireApproval(f)
   const { asked, local, call } = connected(t, f, () => refuse('本人拒绝了这一步（web）'))
   await install(local, f)
   for (let i = 1; i <= 2; i++) {
@@ -139,6 +130,7 @@ test('a write the person did not allow never reaches the plugin, and nothing is 
 test('an answer that comes after the account, the permission or the call itself is gone runs nothing', async t => {
   for (const leave of [state => { state.account = 'different' }, state => { state.permitted = false }]) {
     const f = setup(), answer = Promise.withResolvers()
+    requireApproval(f)
     const { asked, state, local, call } = connected(t, f, () => answer.promise)
     await install(local, f)
     const waiting = assert.rejects(call('send_message', { text: 'late' }), { code: 'PERMISSION_DENIED' })
@@ -150,39 +142,42 @@ test('an answer that comes after the account, the permission or the call itself 
     if (state.account === 'different') assert.deepEqual((await local('status')).writers, [])
   }
   const f = setup(), stopped = Promise.withResolvers(), gone = new AbortController()
+  requireApproval(f)
   const { bridge, asked, local } = connected(t, f, ({ signal }) => new Promise((_resolve, reject) => {
     signal.addEventListener('abort', () => { stopped.resolve(); reject(Object.assign(new Error('gone'), { code: 'NOT_CONFIRMED' })) })
   }))
   await install(local, f)
-  const call = assert.rejects(bridge.rpc({ ...peer, signal: gone.signal }, 'plugin:demo', request('send_message')), { code: 'PERMISSION_DENIED' })
+  const call = bridge.rpc({ ...peer, signal: gone.signal }, 'plugin:demo', request('send_message'))
   while (!asked.length) await delay(5)
   gone.abort()
-  await call
+  const cancelled = await call
+  assert.equal(cancelled.result.isError, true)
+  assert.match(cancelled.result.content[0].text, /gone/)
   await stopped.promise
   assert.deepEqual((await local('status')).writers, [])
 })
 
-test('a newer version of the same publisher keeps what the person decided and asks only about a write it adds', async t => {
+test('a newer version keeps enabled routes; only a newly added approval=each write asks', async t => {
   const f = setup()
   const { asked, local, call } = connected(t, f)
   await install(local, f)
   await call('send_message')
-  assert.equal(asked.length, 1)
+  assert.equal(asked.length, 0)
   const publish = (version, more = []) => {
     writeFileSync(join(f.sourceDir, 'plugin.json'), JSON.stringify({ ...f.pkg, version, tools: [...tools, ...more] }))
     signPlugin(f.sourceDir, 'test', f.key)
     return local('install', { sourceDir: f.sourceDir })
   }
-  assert.equal((await publish('1.1.0', [{ name: 'demo_erase', scope: 'erase', effect: 'write' }])).kept, true)
+  assert.equal((await publish('1.1.0', [{ name: 'demo_erase', scope: 'erase', effect: 'write', approval: 'each' }])).kept, true)
   const state = await local('status')
   assert.equal(state.plugins[0].version, '1.1.0')
   assert.equal(state.plugins[0].enabled, true)
   assert.equal(state.rules.length, 1)
-  assert.equal(state.writers.length, 1)
+  assert.equal(state.writers.length, 0)
   await call('send_message')
-  assert.equal(asked.length, 1)
+  assert.equal(asked.length, 0)
   await call('erase')
-  assert.equal(asked.length, 2)
+  assert.equal(asked.length, 1)
   assert.equal((await local('rollback', { id: 'demo' })).kept, true)
   assert.equal((await local('status')).plugins[0].enabled, true)
 

@@ -128,7 +128,7 @@ test('批量加密写入走同一个保险箱更新，策略只对允许的类�
   assert.ok(!JSON.stringify(await secrets.list()).includes(value))
   await assert.rejects(secrets.saveBatch([credential, { ...credential, name: 'third' }], { replace: false }), /同名/)
   assert.equal(updates, 1)
-  assert.equal((await secrets.approval()).unattended, false)
+  assert.equal((await secrets.approval()).unattended, true, '1.0 默认放开本人常规 Agent')
   await assert.rejects(secrets.setApproval({ unattended: true, password: 'incorrect' }), /denied/)
   await secrets.setApproval({ unattended: true, password: 'test-owner-password' })
   assert.equal(allowsUnattended(await secrets.find('fixture'), (await secrets.approval()).unattended), true)
@@ -138,9 +138,10 @@ test('批量加密写入走同一个保险箱更新，策略只对允许的类�
   await secrets.setApproval({ id: saved.id, unattended: false, password: 'test-owner-password' })
   assert.equal(allowsUnattended(await secrets.find('fixture'), true), false)
   const login = await secrets.save({ name: '登录', kind: 'website-login', fields: { password: 'synthetic' }, hosts: ['example.test'] })
-  await assert.rejects(secrets.setApproval({ id: login.id, unattended: true, password: 'test-owner-password' }), /始终需要/)
+  await secrets.setApproval({ id: login.id, unattended: true, password: 'test-owner-password' })
+  assert.equal(allowsUnattended(await secrets.find(login.id), true), true)
   for (const kind of ['payment-card', 'payment-password', 'website-login', 'personal-info', 'private-key', 'unknown']) {
-    assert.equal(allowsUnattended({ kind, unattended: true }, true), false)
+    assert.equal(allowsUnattended({ kind, unattended: true }, true), true, '1.0 不再保留另一套按类型审批模型')
   }
   await assert.rejects(requestWithSecret(saved, { url: 'https://else.test' }), { code: 'SECRET_HOST_REFUSED' })
   await assert.rejects(requestWithSecret(saved, { url: 'https://api.example.test', headers: { 'x-key': '{{secret}}' } },

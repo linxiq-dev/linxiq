@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { execFileSync, spawn } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
@@ -516,40 +515,4 @@ test('an idle Agent asks for nothing, and its link closes after ten minutes', as
   // Used again, it looks again.
   await one.rpc('tools/call', { name: 'link_devices', arguments: {} })
   assert.ok(asked.includes('devices'))
-})
-
-test('`linxiq mcp`: linxiq on this computer starts again, and the Agent\'s subscriptions with it', { skip: process.platform === 'win32' && 'unix socket paths' }, async t => {
-  const { root, pc, here } = await setting(t), app = join(root, 'app', 'linxiq.mjs')
-  execFileSync(process.execPath, ['products/linxiq-computer/build.mjs', '--out', app], { stdio: 'ignore' })
-  // linxiq here, as its control pipe: the same home again after each start.
-  const start = async () => {
-    const own = agentSide(t, root, pc), sockets = new Set()
-    const control = new OwnerControl({ home: own.base, version: 'test', settings: { server: SERVER }, writeSettings() {}, runtime: () => null, agentLink: own.links.handle, agentLinkWatch: own.links.watch })
-    control.audit = () => {}
-    await control.start()
-    control.server.on('connection', socket => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)) })
-    return { ...own, stop: async () => { const closed = new Promise(resolve => control.server.close(resolve)); for (const socket of sockets) socket.destroy(); await closed; own.links.close() } }
-  }
-  let running = await start()
-  t.after(() => running.stop())
-  const child = spawn(process.execPath, [app, 'mcp', '--as', 'codex'], { env: { ...process.env, LINXIQ_HOME: here.base, JEV_API_KEY: '' }, stdio: ['pipe', 'pipe', 'inherit'] })
-  t.after(() => child.kill())
-  const one = mcpClient(child.stdin, child.stdout)
-  await one.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codex', version: '1' } })
-  assert.deepEqual((await one.rpc('resources/subscribe', { uri: NOTES })).result, {})
-  await reaches(pc, one)
-  // Back after a moment, as after an update; twice.
-  for (const away of [0, 1_500]) {
-    await running.stop()
-    const before = one.updates()
-    await delay(away)
-    running = await start()
-    await until(() => one.updates() > before, 'restored', 15_000)
-    await delay(100)
-    assert.equal(one.updates(), before + 1, 'told once')
-    await reaches(pc, one)
-  }
-  // A code of JSON-RPC comes through the pipe too.
-  assert.equal((await one.rpc('resources/subscribe', { uri: 'notes://another-computer/x' })).error.code !== 0, true)
-  child.stdin.end()
 })

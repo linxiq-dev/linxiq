@@ -97,9 +97,9 @@ node products/linxiq-computer/agent-cli/build.mjs     # → .artifacts/linxiq/ag
 产物：
 
 - `linxiq-agent-<版本>.tar.gz` 和 `.zip`
-- `install.sh` 和 `install.ps1`
+- `install.sh`、`host.sh`（同一统一安装脚本的两个公开名称）和 `install.ps1`
 
-发布时把这四个文件作为资源 `linxiq-agent` 的同一个版本上传到 Remote。Remote 会在 `/install/agent.sh|ps1` 提供两个脚本，并把里面的 `__LINXIQ_SERVER__` 换成站点地址。
+发布时把这五个文件作为资源 `linxiq-agent` 的同一个版本上传到 Remote。Remote 会在 `/install/agent.sh|ps1` 和兼容添加电脑的 `/install/host.sh` 提供脚本，并把里面的 `__LINXIQ_SERVER__` 换成站点地址。
 
 ## 工具
 

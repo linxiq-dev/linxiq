@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const CLEAN_QUIT_FLAG: &str = "clean-quit.flag";
+pub const TRAY_QUIT_FLAG: &str = "tray-quit.flag";
 #[cfg(windows)]
 const REGISTRY_SUBKEY: &str = "SOFTWARE\\Linxiq";
 
@@ -346,6 +347,10 @@ pub fn clean_quit_flag_path(home: &Path) -> PathBuf {
     home.join(CLEAN_QUIT_FLAG)
 }
 
+pub fn tray_quit_flag_path(home: &Path) -> PathBuf {
+    home.join(TRAY_QUIT_FLAG)
+}
+
 pub fn write_clean_quit_flag(home: &Path) {
     let _ = fs::create_dir_all(home);
     let now = std::time::SystemTime::now()
@@ -358,6 +363,10 @@ pub fn write_clean_quit_flag(home: &Path) {
 
 pub fn clear_clean_quit_flag(home: &Path) {
     let _ = fs::remove_file(clean_quit_flag_path(home));
+}
+
+pub fn clear_tray_quit_flag(home: &Path) {
+    let _ = fs::remove_file(tray_quit_flag_path(home));
 }
 
 #[cfg(test)]
@@ -486,9 +495,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("linxiq-tray-flag-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         write_clean_quit_flag(&dir);
+        fs::write(tray_quit_flag_path(&dir), "ui-clean-quit").unwrap();
         assert!(clean_quit_flag_path(&dir).is_file());
+        assert!(tray_quit_flag_path(&dir).is_file());
         clear_clean_quit_flag(&dir);
+        clear_tray_quit_flag(&dir);
         assert!(!clean_quit_flag_path(&dir).exists());
+        assert!(!tray_quit_flag_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

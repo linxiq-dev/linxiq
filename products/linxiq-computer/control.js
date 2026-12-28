@@ -416,13 +416,13 @@ export class OwnerControl {
       if (!this.account) throw new Error('Account changes are not available')
       return this.account[method](params)
     }
-    // Local 1.0 system WebView shell & privilege bridge (webview-bridge.js)
+    // System WebView client and its fixed local privilege bridge.
     if (method === 'openWebView') {
       if (!this.openWebView) throw new Error('WebView 窗口不可用')
       return this.openWebView(params ?? {})
     }
     if (method === 'webviewIpc') {
-      if (!this.webviewIpc) throw new Error('WebView 本地桥接不可用')
+      if (!this.webviewIpc) throw new Error('本机命令桥接不可用')
       return this.webviewIpc(params ?? {})
     }
     if (method === 'agentPolicy' && this.agentPolicy) return this.agentPolicy(params)

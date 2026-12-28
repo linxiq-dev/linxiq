@@ -80,7 +80,8 @@ test('长期授权限定本人常规条目，分开记录网页请求和命令�
   assert.equal(allowsRememberedSecretUse(first, true), true)
   assert.equal(allowsRememberedSecretUse(first, false), false)
   for (const kind of ['password', 'private-key', 'website-login', 'payment-card', 'payment-password', 'personal-info', 'proxy']) {
-    assert.equal(allowsRememberedSecretUse({ kind }, true), false)
+    assert.equal(allowsRememberedSecretUse({ kind }, true), true, '1.0 本人常规 Agent 默认放开')
+    assert.equal(allowsRememberedSecretUse({ kind }, false), false, '非本人常规 Agent 不获得长期授权')
   }
   const request = 'request:fixture-agent', run = 'run:fixture-agent'
   await secrets.grant(first.id, request, 'account', { label: '测试 Agent · 发请求', revision: first.updatedAt })

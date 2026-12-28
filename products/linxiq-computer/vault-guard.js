@@ -46,7 +46,7 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
   const pinned = () => { try { return JSON.parse(readFileSync(pins, 'utf8')) } catch { return {} } }
   const engines = new Map()
   const context = new AsyncLocalStorage()
-  const ownerActions = new Set(['initVault', 'requestHandoff', 'fulfillPendingHandoffs', 'receiveHandoff', 'export', 'forget'])
+  const ownerActions = new Set(['initVault', 'requestHandoff', 'fulfillPendingHandoffs', 'receiveHandoff', 'adopt', 'export', 'forget'])
 
   /** The vault of one Server and device: kept in the guard's own folder (root only). */
   function engine(origin, deviceId, ownerId, account, name) {
@@ -68,7 +68,8 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
         if (!response.ok) throw fail(data?.error?.code ?? `HTTP ${response.status}`, data?.error?.code ?? (response.status === 404 ? 'METHOD_NOT_FOUND' : `HTTP_${response.status}`))
         return data
       }
-      const vault = new AccountVault({ file: vaultFile(home, origin, account), account: () => account, server: () => origin, name: () => context.getStore()?.name ?? name, api,
+      const vault = new AccountVault({ file: vaultFile(home, origin, account), account: () => account, userId: () => ownerId, deviceId: () => deviceId,
+        server: () => origin, name: () => context.getStore()?.name ?? name, api,
         keeper: localKeeper({ home, platform: 'linux' }), log })
       found = { vault, secrets: new VaultSecrets({ vault: () => vault, device: () => context.getStore()?.name ?? name }), account, origin, deviceId }
       engines.set(scope, found)
@@ -81,11 +82,28 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
     status: ({ vault }) => vault.syncStatus(),
     directory: ({ vault }) => vault.api('GET', '/api/v1/devices'),
     read: ({ vault }, { id }) => { if (withheld(id)) throw fail('The secrets stay in the guard', 'SECRET_WITHHELD'); return vault.read(id) },
-    write: async ({ vault }, { id, baseVersion, baseRev, value }) => {
+    write: async ({ vault }, { id, baseVersion, baseRev, value, kind, name, meta }) => {
       if (withheld(id)) throw fail('The secrets stay in the guard', 'SECRET_WITHHELD')
-      return vault.put(id, baseRev ?? baseVersion ?? 0, value)
+      return vault.put(id, baseRev ?? baseVersion ?? 0, value, { kind, name, meta })
     },
     initVault: ({ vault }) => vault.initVault(),
+    adopt: async ({ vault }, { key }) => {
+      const masterKey = Buffer.from(String(key ?? ''), 'base64')
+      if (masterKey.length !== 32 || masterKey.toString('base64') !== key) throw fail('Invalid vault key', 'INVALID_ARGUMENT')
+      const status = await vault.syncStatus()
+      if (status.vaultEpoch < 1) throw fail('Vault is not initialized', 'VAULT_NOT_INITIALIZED')
+      const raw = await vault.api('GET', '/api/v1/vault/items')
+      const items = Array.isArray(raw?.items) ? raw.items : []
+      try {
+        for (const item of items) {
+          if (item.deletedAt) continue
+          const box = typeof item.ciphertextB64 === 'string' ? JSON.parse(Buffer.from(item.ciphertextB64, 'base64').toString('utf8')) : item.box
+          openItem(masterKey, { id: box?.aadId ?? item.id, epoch: status.vaultEpoch }, box)
+        }
+      } catch { throw fail('The key does not open this vault', 'VAULT_TAMPERED') }
+      await vault.storeMasterKey(masterKey, status.vaultEpoch)
+      return { adopted: true }
+    },
     requestHandoff: ({ vault }) => vault.requestHandoff(),
     receiveHandoff: ({ vault }, { handoffId }) => vault.receiveHandoff(handoffId),
     fulfillPendingHandoffs: ({ vault }) => vault.fulfillPendingHandoffs(),
@@ -100,19 +118,21 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
     'secrets.grants': ({ secrets }) => secrets.grants(),
     'secrets.revoked': ({ secrets }, { secret, agent }) => secrets.revoked(secret, agent),
     'secrets.granted': ({ secrets }, { secret, agent }) => secrets.granted(secret, agent),
-    'secrets.grant': ({ secrets }, { secret, agent, by, label, revision }) => secrets.grant(secret, agent, by, { label, revision }),
+    'secrets.grant': ({ secrets }, { secret, agent, by, label, revision, baseRev }) => secrets.grant(secret, agent, by, { label, revision, baseRev }),
     'secrets.browserField': ({ secrets }, { id, field }) => secrets.browserField(id, field),
     'secrets.revoke': ({ secrets }, { secret, agent }) => secrets.revoke(secret, agent),
     /** The request made here, with the secret where {{secret}} is; only to its hosts; the answer masked. */
-    'secrets.request': async ({ secrets }, { name, revision, request: asked }) => {
+    'secrets.request': async ({ secrets }, { name, revision, baseRev, request: asked }) => {
       const secret = await secrets.find(name)
-      if (revision !== undefined && revision !== secret.updatedAt) throw fail('保险箱条目已更改，请重试', 'SECRET_CHANGED')
+      if (baseRev !== undefined ? baseRev !== secret.rev : revision !== undefined && revision !== secret.updatedAt) throw fail('保险箱条目已更改，请重试', 'SECRET_CHANGED')
       return requestWithSecret(secret, asked ?? {})
     },
     /** Values only of secrets the person allowed in commands (a command can show them anyway: the page says so). */
-    'secrets.values': async ({ secrets }, { names, revisions }) => {
+    'secrets.values': async ({ secrets }, { names, revisions, baseRevs }) => {
       const found = await Promise.all((Array.isArray(names) ? names : []).slice(0, 8).map(name => secrets.find(name)))
-      if (revisions !== undefined && (!Array.isArray(revisions) || found.some((secret, index) => secret.updatedAt !== revisions[index]))) {
+      if (baseRevs !== undefined) {
+        if (!Array.isArray(baseRevs) || found.some((secret, index) => baseRevs[index] === 0 ? secret.rev !== undefined : secret.rev !== baseRevs[index])) throw fail('保险箱条目已更改，请重试', 'SECRET_CHANGED')
+      } else if (revisions !== undefined && (!Array.isArray(revisions) || found.some((secret, index) => secret.updatedAt !== revisions[index]))) {
         throw fail('保险箱条目已更改，请重试', 'SECRET_CHANGED')
       }
       const refused = found.find(secret => !secret.command)
@@ -158,33 +178,34 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
           const origin = new URL(String(params.origin)).origin, account = String(params.account ?? '').trim().toLowerCase()
           if (!account) throw fail('No account', 'INVALID_ARGUMENT')
           const probe = { call, name: String(params.name ?? 'linxiq').slice(0, 128) }
-          // The authenticated vault endpoint, not the claimed email, identifies this socket's owner and endpoint.
-          const url = new URL('/api/v1/device/vault?vaultProtocol=2', origin)
+          // The authenticated 1.0 status endpoint binds this socket to the token's user and device.
+          // The claimed email is only the legacy local-key migration scope, never the server identity.
+          const url = new URL('/api/v1/vault/status', origin)
           const auth = await call('auth', { method: 'GET', url: url.href })
           const response = await request(url, { signal: AbortSignal.timeout(30_000), headers: { authorization: String(auth?.authorization ?? ''), ...(auth?.dpop ? { dpop: String(auth.dpop) } : {}) } })
           if (!response.ok) throw fail('The Server did not identify this vault', 'VAULT_BINDING_UNAVAILABLE')
           const me = await response.json()
-          const deviceId = String(me?.deviceId ?? ''), ownerId = String(me?.ownerId ?? '')
-          if (!deviceId || !ownerId || me.account !== account) throw fail('This device belongs to another account here', 'GUARD_ACCOUNT_MISMATCH')
+          const deviceId = String(me?.deviceId ?? ''), ownerId = String(me?.userId ?? '')
+          if (!deviceId || !ownerId) throw fail('The Server did not identify this vault', 'VAULT_BINDING_UNAVAILABLE')
           const pins_ = pinned(), pinKey = `${origin} ${deviceId}`, prior = pins_[pinKey]
           if (prior?.ownerId && prior.ownerId !== ownerId) throw fail('This device belongs to another account here', 'GUARD_ACCOUNT_MISMATCH')
           const selected = { ...probe, engine: engine(origin, deviceId, ownerId, account, probe.name) }
           const { vault } = selected.engine
-          await context.run(selected, () => vault.ready())
-          if (vault.identity?.ownerId !== ownerId || vault.identity?.deviceId !== deviceId) throw fail('The vault changed during connection', 'GUARD_ACCOUNT_MISMATCH')
+          await context.run(selected, () => vault.syncStatus())
+          if (vault.identity?.userId !== ownerId || vault.identity?.deviceId !== deviceId) throw fail('The vault changed during connection', 'GUARD_ACCOUNT_MISMATCH')
           if (prior?.ownerId !== ownerId) writeFileAtomic(pins, JSON.stringify({ ...pins_, [pinKey]: { ownerId } }) + '\n', 0o600)
           session = selected
-          return send({ id, result: { device: deviceId, open: vault.isOpen(), expected: vault.expected(), version } })
+          return send({ id, result: { device: deviceId, open: vault.isOpen(), expected: vault.state === 'awaiting_handoff', version } })
         }
         if (!session) throw fail('Say hello first', 'INVALID_MESSAGE')
         const run = Object.hasOwn(methods, method) ? methods[method] : undefined
         if (!run) throw fail(`No method ${method}`, 'METHOD_NOT_FOUND')
         const { vault } = session.engine
         const result = await context.run({ ...session, windowAction: ownerActions.has(method) }, async () => {
-          await vault.api('GET', '/api/v1/device/vault')
+          await vault.api('GET', '/api/v1/vault/status')
           return run(session.engine, params, session)
         })
-        send({ id, result: result === undefined ? null : result, open: vault.isOpen(), expected: vault.expected() })
+        send({ id, result: result === undefined ? null : result, open: vault.isOpen(), expected: vault.state === 'awaiting_handoff' })
       } catch (error) { send({ id, error: { code: error.code ?? 'FAILED', message: String(error.message ?? error).slice(0, 500) } }) }
     }
     connection.setEncoding('utf8')

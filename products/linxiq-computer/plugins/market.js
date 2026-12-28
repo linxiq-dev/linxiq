@@ -16,6 +16,7 @@ import { join } from 'node:path'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 import { verifyPluginLease } from './lease.js'
 import { LXP_MAX_BYTES, SIGNATURE_FILE, decodeLxp } from './lxp.js'
+import { readPluginPackage } from './runner.js'
 
 const fail = (code, message) => Object.assign(new Error(message), { code })
 
@@ -230,17 +231,18 @@ export async function installFromMarket({
   if (sha256 !== String(active.packageSha256).toLowerCase()) {
     throw fail('PLUGIN_SHA256_MISMATCH', '下载包与目录 SHA-256 不一致')
   }
-  if (effectivePublisherKeys.length > 0) {
-    const okSig = verifyMarketSignature({
-      pluginId,
-      version: active.version,
-      packageSha256: sha256,
-      signatureB64: meta.signatureB64 ?? active.signatureB64,
-      publicKeys: effectivePublisherKeys,
-    })
-    if (!okSig) {
-      throw fail('PLUGIN_SIGNATURE_INVALID', '插件包 Ed25519 发布者签名校验失败')
-    }
+  if (effectivePublisherKeys.length === 0) {
+    throw fail('PLUGIN_UNTRUSTED_SIGNER', '服务器未配置受信任的插件发布者公钥')
+  }
+  const okSig = verifyMarketSignature({
+    pluginId,
+    version: active.version,
+    packageSha256: sha256,
+    signatureB64: meta.signatureB64 ?? active.signatureB64,
+    publicKeys: effectivePublisherKeys,
+  })
+  if (!okSig) {
+    throw fail('PLUGIN_SIGNATURE_INVALID', '插件包 Ed25519 发布者签名校验失败')
   }
 
   // Request & verify 24h Ed25519 entitlement lease
@@ -268,12 +270,26 @@ export async function installFromMarket({
     const lxpFile = join(staging, `${pluginId}-${active.version}.lxp`)
     writeFileSync(lxpFile, bytes, { flag: 'wx', mode: 0o600 })
 
-    // If caller supplied an explicit publisher PEM matching the inner LXP keyId, trust it first
-    const keyId = readLxpSignatureKeyId(bytes)
-    if (publisherPublicKeyPem && keyId && typeof host?.admin === 'function') {
-      await host.admin('trust', { keyId, publicKey: publisherPublicKeyPem })
+    // Verify the inner package with each trusted candidate, then register only
+    // the key that actually verified it under the package's own keyId. This
+    // keeps multi-publisher site configuration from overwriting one keyId.
+    let innerPublisherPem = null
+    let keyId = null
+    const innerCandidates = publisherPublicKeyPem ? [publisherPublicKeyPem] : effectivePublisherKeys
+    for (const candidate of innerCandidates) {
+      try {
+        const pem = toEd25519PublicKey(candidate).export({ type: 'spki', format: 'pem' }).toString()
+        const inspected = readPluginPackage(lxpFile, pem)
+        innerPublisherPem = pem
+        keyId = inspected.keyId
+        break
+      } catch { /* try the next explicitly trusted publisher */ }
+    }
+    if (!innerPublisherPem || !keyId) {
+      throw fail('PLUGIN_UNTRUSTED_SIGNER', '插件内层签名与受信任的发布者公钥不匹配')
     }
     if (typeof host?.admin === 'function') {
+      await host.admin('trust', { keyId, publicKey: innerPublisherPem })
       await host.admin('install', { sourceDir: lxpFile })
       if (enable) await host.admin('enable', { id: pluginId })
     }

@@ -118,7 +118,11 @@ export class GuardVault {
   expected() { return this.active() && this.state.expected }
   readLocal() { return this.active() && this.asked && this.asked.at + 10 * 60_000 > Date.now() ? { asked: this.asked } : undefined }
   async status() { const status = await this.call('status'); this.asked = status.asked; return status }
+  async syncStatus() { return this.status() }
   async read(id) { return this.call('read', { id }) }
+  async put(id, baseRev, value, { kind = 'other', name = id, meta = {} } = {}) {
+    return this.call('write', { id, baseRev, value, kind, name, meta })
+  }
   async update(id, merge) {
     for (let attempt = 0; attempt < 4; attempt++) {
       const { version, value } = await this.read(id)
@@ -133,6 +137,7 @@ export class GuardVault {
     throw fail('Other computers kept writing this vault item; try again', 'VAULT_CONFLICT')
   }
   initVault() { return this.call('initVault') }
+  adopt(key, keyVersion = 1) { return this.call('adopt', { key: Buffer.from(key).toString('base64'), keyVersion }) }
   requestHandoff() { return this.call('requestHandoff') }
   receiveHandoff(handoffId) { return this.call('receiveHandoff', { handoffId }) }
   fulfillPendingHandoffs() { return this.call('fulfillPendingHandoffs') }
@@ -156,8 +161,8 @@ export class GuardSecrets {
   grant(secret, agent, by, options) { return this.vault().call('secrets.grant', { secret, agent, by, ...options }) }
   revoke(secret, agent) { return this.vault().call('secrets.revoke', { secret, agent }) }
   /** The request made by the guard (only to the secret's hosts), answered masked. */
-  request(secret, request) { return this.vault().call('secrets.request', { name: secret.id, revision: secret.updatedAt, request }) }
+  request(secret, request) { return this.vault().call('secrets.request', { name: secret.id, revision: secret.updatedAt, baseRev: secret.rev, request }) }
   /** The values of secrets allowed in commands, for a command's environment and to mask its output. */
-  values(secrets) { return this.vault().call('secrets.values', { names: secrets.map(secret => secret.id), revisions: secrets.map(secret => secret.updatedAt) }) }
+  values(secrets) { return this.vault().call('secrets.values', { names: secrets.map(secret => secret.id), revisions: secrets.map(secret => secret.updatedAt), baseRevs: secrets.map(secret => secret.rev ?? 0) }) }
   browserField(id, field) { return this.vault().call('secrets.browserField', { id, field }) }
 }

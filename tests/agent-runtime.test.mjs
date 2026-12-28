@@ -728,23 +728,6 @@ test('linxiq agent run follows to the end; wait tells the outcome', async t => {
   assert.deepEqual([asked[0].depth, asked[0].ref], [1, 'ACME-12'])
 })
 
-test('an Agent sees link_agent where linxiq here runs Agents, and commands under its own name', async t => {
-  const asked = [], input = new PassThrough(), output = new PassThrough(), waiting = new Map()
-  createInterface({ input: output }).on('line', line => { const message = JSON.parse(line); waiting.get(message.id)?.(message.result) })
-  const serve = ({ caller, ...controller }) => {
-    const served = serveLocalMcp({ caller, controller: { devices: async () => [], tools: async () => ({ tools: [] }), resolve: async () => undefined, call: async () => ({ content: [] }), ...controller }, version: 'test', input, output })
-    after(t, () => { input.end(); return served })
-  }
-  let next = 1
-  const request = (method, params) => new Promise(resolve => { waiting.set(next, resolve); input.write(JSON.stringify({ jsonrpc: '2.0', id: next++, method, params }) + '\n') })
-  serve({ caller: 4242, agents: async params => { asked.push(params); return { agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit', session: { id: 'aaaabbbb', agentName: 'Codex', state: 'running', access: 'edit', cwd: '/work', turns: 1, signal: 0, queued: 0, asks: [] } } } })
-  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '1' } })
-  assert.ok((await request('tools/list', {})).tools.some(tool => tool.name === 'link_agent'))
-  assert.match((await request('tools/call', { name: 'link_agent', arguments: { action: 'agents' } })).content[0].text, /- this computer \(this computer\): codex \(Codex\); access up to "edit"/)
-  await request('tools/call', { name: 'link_agent', arguments: { action: 'start', agent: 'codex', cwd: '/work', task: 'look' } })
-  assert.deepEqual(asked[1], { action: 'start', agent: 'codex', cwd: '/work', task: 'look', by: 'claude-code', caller: 4242 })
-})
-
 test('windows of one Agent share a process, and each asks as the Agent it belongs to', posix, async t => {
   const { keeper: made, ask, home } = keeper(t), hubHome = folder(t)
   const pidOf = async () => { const { id } = await start(ask, home, 'env'); return { id, pid: Number(/pid (\d+)/.exec((await done(ask, id)).last.reply)[1]) } }

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   cleanQuitFlag,
+  trayQuitFlag,
   migrateDirectory,
   resolvePaths,
   validateTargetDirectory,
@@ -177,14 +178,15 @@ test('M3.2 autostart.js toggles Windows service Manual/Auto & Run key, and clean
     })
     assert.equal(quitRes.quitting, true)
     assert.equal(existsSync(cleanQuitFlag(dir)), true)
+    assert.equal(existsSync(trayQuitFlag(dir)), true)
     assert.ok(quitCmds.some(c => c.includes('sc.exe stop Linxiq')))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('M3.7 §3.5 webview-bridge.js enforces 13-command allowlist & hardened payload schemas', async () => {
-  assert.equal(ALLOWED_IPC_COMMANDS.length, 13)
+test('M3.7 §3.5 webview-bridge.js enforces 24-command allowlist & hardened payload schemas', async () => {
+  assert.equal(ALLOWED_IPC_COMMANDS.length, 24)
 
   // Unknown command rejected
   assert.throws(() => validateIpcCommandPayload('shell.exec', { cmd: 'whoami' }), { code: 'IPC_COMMAND_FORBIDDEN' })
@@ -202,19 +204,126 @@ test('M3.7 §3.5 webview-bridge.js enforces 13-command allowlist & hardened payl
     validateIpcCommandPayload('plugins.action', { id: 'wechat', action: 'install', packageUrl: 'https://linxiq.com/plugins/wechat.lxp' }).packageUrl,
     'https://linxiq.com/plugins/wechat.lxp',
   )
+  assert.deepEqual(validateIpcCommandPayload('system.openPrivacySettings', { pane: 'screen-recording' }), { pane: 'screen-recording' })
+  assert.throws(() => validateIpcCommandPayload('system.openPrivacySettings', { pane: 'other' }), { code: 'INVALID_PAYLOAD' })
+  assert.throws(() => validateIpcCommandPayload('system.openPrivacySettings', { pane: 'accessibility', url: 'file:///etc/passwd' }), { code: 'INVALID_PAYLOAD' })
+  assert.deepEqual(validateIpcCommandPayload('system.setToolPermissions', { exec: true }), { exec: true })
+  assert.deepEqual(validateIpcCommandPayload('system.setToolPermissions', { files: false }), { files: false })
+  assert.throws(() => validateIpcCommandPayload('system.setToolPermissions', {}), { code: 'INVALID_PAYLOAD' })
+  assert.throws(() => validateIpcCommandPayload('system.setToolPermissions', { exec: 'true' }), { code: 'INVALID_PAYLOAD' })
+  assert.throws(() => validateIpcCommandPayload('system.setToolPermissions', { files: true, command: 'id' }), { code: 'INVALID_PAYLOAD' })
+
+  // Vault plaintext has a dedicated local command with strict limits, never an arbitrary daemon method.
+  assert.deepEqual(validateIpcCommandPayload('vault.init', {}), {})
+  assert.deepEqual(validateIpcCommandPayload('vault.read', { id: 'item_1' }), { id: 'item_1' })
+  const grantMeta = { domains: ['api.example.com'], allowCommand: true, unattended: true, grants: { 'request:device_1': {
+    secret: 'item_1', agent: 'request:device_1', at: 1, by: 'account', label: 'QA Agent', revoked: false,
+  } } }
+  assert.deepEqual(validateIpcCommandPayload('vault.put', {
+    id: 'item_1', baseRev: 0, value: { value: 'local-fixture' }, kind: 'api_key', name: 'Example', meta: grantMeta,
+  }), {
+    id: 'item_1', baseRev: 0, value: { value: 'local-fixture' }, kind: 'api_key', name: 'Example', meta: grantMeta,
+  })
+  assert.throws(() => validateIpcCommandPayload('vault.read', { id: '../item' }), { code: 'INVALID_PAYLOAD' })
+  assert.throws(() => validateIpcCommandPayload('vault.put', { id: 'item_1', baseRev: -1, value: { value: 'x' }, kind: 'api_key', name: 'Example' }), { code: 'INVALID_PAYLOAD' })
+  assert.throws(() => validateIpcCommandPayload('vault.put', { id: 'item_1', baseRev: 0, value: { value: 'x', extra: true }, kind: 'api_key', name: 'Example' }), { code: 'INVALID_PAYLOAD' })
+  assert.throws(() => validateIpcCommandPayload('vault.put', { id: 'item_1', baseRev: 0, value: { value: 'x' }, kind: 'api_key', name: 'Example', command: 'env' }), { code: 'INVALID_PAYLOAD' })
+  assert.throws(() => validateIpcCommandPayload('vault.put', { id: 'item_1', baseRev: 0, value: { value: 'x' }, kind: 'api_key', name: 'Example', meta: { grants: { 'request:device_1': { secret: 'item_1', agent: 'run:other', at: 1, by: 'account' } } } }), { code: 'INVALID_PAYLOAD' })
 
   // End-to-end dispatch test
   const settings = { contextInjectPaths: ['AGENTS.md'] }
+  const privacyOpened = []
+  const permissionWrites = []
+  const problem = { id: 'screen-recording', text: '没有允许灵栖录制屏幕', fix: '打开系统设置并允许灵栖' }
   const dispatch = createWebViewIpcDispatcher({
     settings,
     writeSettings: () => {},
-    getStatus: () => ({ version: '1.0.0', online: true }),
+    getStatus: () => ({ version: '1.0.0', online: true, problems: [problem, { unexpected: true }] }),
     getMcpPort: () => 48123,
     openExternalUrl: async () => {},
+    openPrivacySettings: async pane => { privacyOpened.push(pane) },
+    setToolPermissions: async patch => {
+      permissionWrites.push(patch)
+      return { exec: patch.exec ?? false, files: patch.files ?? false, revision: 1, appliedRevision: 0 }
+    },
   })
   const st = await dispatch('daemon.status', {})
   assert.equal(st.online, true)
   assert.equal(st.mcpPort, 48123)
+  assert.deepEqual(st.problems, [problem])
+  assert.equal(st.platform, process.platform)
+  assert.deepEqual(await dispatch('system.openPrivacySettings', { pane: 'screen-recording' }), { opened: true })
+  assert.deepEqual(privacyOpened, ['screen-recording'])
+  assert.deepEqual(await dispatch('system.setToolPermissions', { exec: true }), { exec: true, files: false, revision: 1, appliedRevision: 0 })
+  assert.deepEqual(permissionWrites, [{ exec: true }])
   const updated = await dispatch('context.setInjectPaths', { paths: ['AGENTS.md', 'docs/RULES.md'] })
   assert.deepEqual(updated.paths, ['AGENTS.md', 'docs/RULES.md'])
+})
+
+test('vault bridge routes plaintext only to the dedicated local vault writer', async () => {
+  const writes = []
+  const dispatch = createWebViewIpcDispatcher({
+    getStatus: () => ({ online: true }),
+    initVault: async () => ({ epoch: 1, open: true }),
+    readVaultItem: async id => ({ id, version: 2, kind: 'api_key', name: 'Example', value: { value: 'fixture' }, meta: {} }),
+    writeVaultItem: async input => { writes.push(input); return { id: input.id, rev: input.baseRev + 1 } },
+    apiRequest: async () => { throw new Error('plaintext must not enter the generic API bridge') },
+  })
+  assert.deepEqual(await dispatch('vault.init', {}), { epoch: 1, open: true })
+  assert.equal((await dispatch('vault.read', { id: 'item_1' })).version, 2)
+  const input = { id: 'item_1', baseRev: 2, value: { value: 'fixture' }, kind: 'api_key', name: 'Example', meta: { allowCommand: true } }
+  assert.deepEqual(await dispatch('vault.put', input), { id: 'item_1', rev: 3 })
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].value.value, 'fixture')
+})
+
+test('desktop auth bridge starts real daemon pairing, reports its code, cancels and completes once', async () => {
+  const status = { online: false, account: null, deviceId: 'device-1' }
+  let calls = 0
+  let finishLogin
+  let attempts = []
+  const dispatch = createWebViewIpcDispatcher({
+    getStatus: () => status,
+    loginAccount: ({ signal, onCode }) => {
+      calls += 1
+      const attempt = { signal, onCode }
+      attempts.push(attempt)
+      return new Promise((resolve, reject) => {
+        finishLogin = resolve
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    },
+    logoutAccount: async () => { status.account = null; status.online = false },
+  })
+
+  assert.deepEqual(await dispatch('auth.login', {}), { started: true })
+  assert.deepEqual(await dispatch('auth.login', {}), { started: true, code: null })
+  await Promise.resolve()
+  assert.equal(calls, 1)
+  attempts[0].onCode('123456')
+  let current = await dispatch('daemon.status', {})
+  assert.equal(current.pairing.state, 'waiting')
+  assert.equal(current.pairing.code, '123456')
+  assert.deepEqual(await dispatch('auth.cancel', {}), { cancelled: true })
+  await new Promise(resolve => setImmediate(resolve))
+  current = await dispatch('daemon.status', {})
+  assert.equal(current.pairing.state, 'cancelled')
+
+  await dispatch('auth.login', {})
+  await Promise.resolve()
+  assert.equal(calls, 2)
+  attempts[1].onCode('654321')
+  status.account = 'owner@example.test'
+  status.online = true
+  finishLogin({ account: status.account })
+  await new Promise(resolve => setImmediate(resolve))
+  current = await dispatch('daemon.status', {})
+  assert.equal(current.pairing.state, 'done')
+  assert.equal(current.account, status.account)
+  assert.deepEqual(await dispatch('auth.login', {}), { started: false, account: status.account })
+
+  assert.deepEqual(await dispatch('auth.logout', {}), { ok: true })
+  assert.equal(status.account, null)
+  assert.equal((await dispatch('daemon.status', {})).pairing, null)
+  assert.throws(() => validateIpcCommandPayload('auth.login', { email: 'not-allowed@example.test' }), { code: 'INVALID_PAYLOAD' })
 })

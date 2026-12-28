@@ -342,7 +342,10 @@ export class AccountVault {
 
   /**
    * Synchronize status with Control Plane (`GET /api/v1/vault/status`) and update state machine.
+   * The same readiness entry point as GuardVault, so local MCP works with or without the Mac guard.
    */
+  async ready() { return this.syncStatus() }
+
   async syncStatus() {
     this.checkScope()
     const server = await this.api('GET', '/api/v1/vault/status')
@@ -658,6 +661,7 @@ export class AccountVault {
         name: item.name,
         rev: item.rev,
         meta: item.meta ?? {},
+        updatedAt: item.updatedAt ?? 0,
         value: openItem(key, { id: box?.aadId ?? item.id, epoch: this.identity.vaultEpoch }, box),
       })
     }

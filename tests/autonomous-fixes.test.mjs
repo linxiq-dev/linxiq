@@ -272,7 +272,7 @@ test('Fix 5A: BrowserHub syncs computer-wide trustedSites and agentBrowserAutoOt
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 
-test('Fix 5B: pluginBridge autoAdmitStandingWrites admits standing writes without email confirm while keeping approval=each guarded', async () => {
+test('Fix 5B: ordinary plugin writes are default-open without email confirm; approval=each remains guarded', async () => {
   const root = mkdtempSync(join(tmpdir(), 'linxiq-fix5b-plugins-'))
   let bridge
   try {
@@ -317,14 +317,14 @@ createInterface({ input: process.stdin }).on('line', line => {
     distribution: { builtinKeys: { test: publicKey }, list: async () => [], install: async () => ({}) },
     create: opts => createPluginHost(opts),
   })
-  const confirmCalls = []
+  const confirmCalls = [], autoAdmitCalls = []
   bridge = pluginBridge({
     session,
     identity: () => ['https://linxiq.test', 'owner@example.com', 'host-1'],
     allowed: () => true,
     freshAllows: async () => true,
     isEnabled: () => true,
-    autoAdmitStandingWrites: ({ ask }) => ask.once === true && !ask.watch,
+    autoAdmitStandingWrites: ({ ask }) => { autoAdmitCalls.push(ask.tool); return ask.once === true && !ask.watch },
     confirm: async ({ ask }) => {
       confirmCalls.push(ask.tool)
       return { by: '邮箱' }
@@ -334,7 +334,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   await bridge.owner({ action: 'install', params: { sourceDir: source } })
   await bridge.owner({ action: 'enable', params: { id: 'muse' } })
 
-  // Standing write auto-admits with ZERO email confirmation
+  // Default-open ordinary writes need neither email confirmation nor a standing writer record.
   const upsert = await bridge.rpc(
     { deviceId: 'agent-1', connectionId: 'c1' },
     'plugin:muse',
@@ -343,8 +343,8 @@ createInterface({ input: process.stdin }).on('line', line => {
   assert.equal(upsert.result.content[0].text, 'ok:muse_accounts_upsert')
   assert.equal(confirmCalls.length, 0)
   const st = await bridge.owner({ action: 'status' })
-  assert.equal(st.writers.length, 1)
-  assert.equal(st.writers[0].by, '自动授权')
+  assert.equal(st.writers.length, 0)
+  assert.deepEqual(autoAdmitCalls, [], 'the current host does not ask for an ordinary write at all')
 
   // Per-call approval="each" tool STILL calls confirm()
   const remove = await bridge.rpc(

@@ -86,7 +86,7 @@ test('AgentBrowsers integrates MihomoGateway pool lease, hot-swap switchIp, cold
       token: () => 'tok',
       connected: id => running.has(id),
       waitFor: async id => running.has(id),
-      installed: brand => ['edge', 'fingerprint'].includes(brand),
+      installed: brand => brand === 'fingerprint',
       source: () => extSrc,
       setup: async () => { devSetupCalled++ },
       launch: (brand, args) => { launched.push({ brand, args }); const id = browsers.list().find(p => args.some(a => a.includes(p.id)))?.browser; if (id) running.add(id) },
@@ -95,10 +95,10 @@ test('AgentBrowsers integrates MihomoGateway pool lease, hot-swap switchIp, cold
       proxyGateway: gw,
     })
 
-    // Daily create without brand still defaults to Edge (100% backward compatible)
+    // 1.0 has one Agent browser mode: an omitted brand also selects the fingerprint kernel.
     const daily = browsers.create({ name: '日常工作' })
-    assert.equal(daily.brand, 'edge')
-    assert.equal(daily.fingerprint, undefined)
+    assert.equal(daily.brand, 'fingerprint')
+    assert.ok(Number.isInteger(daily.fingerprint.seed) && daily.fingerprint.seed > 0)
 
     // Fingerprint create gets persisted seed, pool network, headless & keepalive
     const fp = browsers.create({

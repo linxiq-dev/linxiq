@@ -10,11 +10,13 @@ import { OwnerControl } from '../products/linxiq-computer/control.js'
 // linxiq: readline passes its input's errors on, and nobody listened (12-13, linxiq restarted under an Agent's test).
 test('控制管道：调用方在回复前断开，灵栖不崩', { skip: process.platform === 'win32' && 'unix socket paths' }, async t => {
   const base = mkdtempSync(join(tmpdir(), 'lx-caller-gone-'))
-  const control = new OwnerControl({ home: base, settings: {}, runtime: () => null })
+  const control = new OwnerControl({ home: base, settings: {}, runtime: () => null, agentLink: async () => {
+    answered(); await new Promise(resolve => setTimeout(resolve, 300))
+    return { entries: Array.from({ length: 2000 }, (_, i) => ({ id: `e${i}`, text: 'x'.repeat(200) })) }
+  } })
   control.audit = () => {}
   let answered
   const asked = new Promise(resolve => { answered = resolve })
-  control.conventions = { conventions: async () => { answered(); await new Promise(resolve => setTimeout(resolve, 300)); return { entries: Array.from({ length: 2000 }, (_, i) => ({ id: `e${i}`, text: 'x'.repeat(200) })) } } }
   await control.start()
   t.after(() => { control.server?.close(); rmSync(base, { recursive: true, force: true }) })
   let crashed
@@ -26,7 +28,7 @@ test('控制管道：调用方在回复前断开，灵栖不崩', { skip: proces
   for (let round = 0; round < 5; round++) {
     const socket = connect(join(base, 'control.sock'))
     await new Promise(resolve => socket.once('connect', resolve))
-    socket.write(JSON.stringify({ id: round, method: 'conventions', params: {} }) + '\n')
+    socket.write(JSON.stringify({ id: round, method: 'agentLink', params: {} }) + '\n')
     await asked
     socket.destroy()
     await new Promise(resolve => setTimeout(resolve, 400))
@@ -34,7 +36,7 @@ test('控制管道：调用方在回复前断开，灵栖不崩', { skip: proces
   assert.equal(crashed, undefined, String(crashed))
   // And it still answers the next caller.
   const socket = connect(join(base, 'control.sock'))
-  const reply = await new Promise(resolve => { let data = ''; socket.on('data', chunk => { data += chunk; if (data.includes('\n')) resolve(JSON.parse(data.split('\n')[0])) }); socket.once('connect', () => socket.write(JSON.stringify({ id: 9, method: 'conventions', params: {} }) + '\n')) })
+  const reply = await new Promise(resolve => { let data = ''; socket.on('data', chunk => { data += chunk; if (data.includes('\n')) resolve(JSON.parse(data.split('\n')[0])) }); socket.once('connect', () => socket.write(JSON.stringify({ id: 9, method: 'agentLink', params: {} }) + '\n')) })
   socket.destroy()
   assert.equal(reply.result.entries.length, 2000)
 })

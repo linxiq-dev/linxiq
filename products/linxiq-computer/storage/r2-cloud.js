@@ -7,9 +7,11 @@
  * Preserves exact 409 CONFLICT metadata (`currentRev`, `sha256`, `updatedAt`, `updatedByDevice`)
  * so `storage/sync.js` pauses ONLY the conflicting path without creating conflict copies.
  */
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { Readable } from 'node:stream'
 import { createHash } from 'node:crypto'
-import { createDriveSyncEngine } from './sync.js'
+import { createDriveSyncEngine, DIRECT_UPLOAD_MAX_BYTES } from './sync.js'
 
 function parseConflictError(status, payload, fallbackMessage) {
   const errObj = payload?.error ?? payload ?? {}
@@ -58,7 +60,7 @@ export function createR2CloudAdapter({
     return payload
   }
 
-  return {
+  const adapter = {
     async list({ prefix, includeDeleted = true } = {}) {
       const items = []
       let cursor = null
@@ -85,6 +87,19 @@ export function createR2CloudAdapter({
       return res?.object ?? res
     },
 
+    /** CLI/local file upload: small files use direct PUT; large files use the two-phase streaming upload. */
+    async putFile({ path, baseRev, filePath }) {
+      const info = await stat(filePath)
+      if (!info.isFile()) throw Object.assign(new Error('请选择普通文件'), { code: 'STORAGE_NOT_FILE' })
+      const hash = createHash('sha256')
+      for await (const chunk of createReadStream(filePath)) hash.update(chunk)
+      const sha256 = hash.digest('hex')
+      if (info.size <= DIRECT_UPLOAD_MAX_BYTES) return adapter.putDirect({ path, baseRev, bytes: await readFile(filePath) })
+      const upload = await adapter.initUpload({ path, baseRev, sizeBytes: info.size, sha256 })
+      await adapter.uploadToPresignedUrl(upload.putUrl ?? upload.uploadUrl, filePath, { sizeBytes: info.size, sha256, headers: upload.headers ?? {} })
+      return adapter.finalizeUpload(upload.uploadId)
+    },
+
     async initUpload({ path, baseRev, sizeBytes, sha256 }) {
       const res = await api('POST', '/api/v1/storage/uploads', {
         path,
@@ -100,18 +115,22 @@ export function createR2CloudAdapter({
     },
 
     async uploadToPresignedUrl(putUrl, filePath, { sizeBytes, sha256, headers = {} } = {}) {
-      const bytes = await readFile(filePath)
-      const putHeaders = { ...headers }
-      if (sizeBytes !== undefined && !putHeaders['content-length'] && !putHeaders['Content-Length']) {
-        putHeaders['content-length'] = String(bytes.byteLength)
+      const fileStat = await stat(filePath)
+      if (!fileStat.isFile()) {
+        throw Object.assign(new Error(`Storage upload is not a regular file: ${filePath}`), { code: 'STORAGE_UPLOAD_FAILED' })
       }
-      if (sha256 && !putHeaders['x-amz-content-sha256'] && !putHeaders['X-Amz-Content-Sha256']) {
-        // Only pass custom headers returned by Control Plane unless absent
+      if (sizeBytes !== undefined && Number(sizeBytes) !== fileStat.size) {
+        throw Object.assign(new Error('File changed between hashing and upload; retry the sync'), { code: 'STORAGE_FILE_CHANGED' })
+      }
+      const putHeaders = { ...headers }
+      if (!putHeaders['content-length'] && !putHeaders['Content-Length']) {
+        putHeaders['content-length'] = String(fileStat.size)
       }
       const res = await fetchImpl(putUrl, {
         method: 'PUT',
         headers: putHeaders,
-        body: bytes,
+        body: Readable.toWeb(createReadStream(filePath)),
+        duplex: 'half',
         redirect: 'error',
         signal: AbortSignal.timeout(10 * 60_000),
       })
@@ -176,6 +195,7 @@ export function createR2CloudAdapter({
       return api('GET', `/api/v1/storage/revisions?path=${encodeURIComponent(path)}`)
     },
   }
+  return adapter
 }
 
 /**

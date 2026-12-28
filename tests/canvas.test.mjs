@@ -141,17 +141,10 @@ test('notes and answers are there again after a restart, in a file of the person
   assert.deepEqual(await after.call({ id: 'done' }), { id: 'done', button: '好' })
 })
 
-test('closing them all from the tray answers nothing', async () => {
-  const { made, notes, call } = fixture()
-  const asked = call({ id: 'a', text: '发布？', buttons: ['发布'], wait: 5 }); await turn()
-  for (let i = 0; i < 6; i++) await call({ text: `第 ${i} 件` })
+test('1.0 owner control does not expose the deferred canvas', async () => {
   const control = new OwnerControl({ home: tmpdir(), version: 'test', settings: {}, writeSettings: () => {}, runtime: () => undefined })
-  control.audit = () => {}; control.canvas = notes
-  assert.equal(notes.count(), 7)
-  assert.deepEqual(await control.handle('canvas', { close: true }), { closed: 7 })
-  assert.equal((await asked).closed, true)
-  await turn()
-  assert.deepEqual([made.open.size, notes.count()], [0, 0])
+  control.audit = () => {}
+  await assert.rejects(control.handle('canvas', { close: true }), /Unknown method canvas/)
 })
 
 test('linxiq’s own note: urgent before the others, answered once, taken back', async () => {
@@ -258,17 +251,17 @@ test('marks are out of a screenshot, and notes take no input, for as long as any
   await until(() => steps().at(-1) === '{"deaf":false}')
 })
 
-test('the computer connector takes its pictures without the marks, and keeps whole-screen input from the notes', async () => {
+test('the computer connector keeps pictures and input guards, but does not expose deferred note/canvas tools', async () => {
   const seen = [], aside = name => async () => { seen.push(name); return { ok: true, text: '', data: {} } }
-  const connectors = createConnectors({ canvas: { call: async (args, options) => ({ text: JSON.stringify({ args, by: options.caller.name }) }), note: async (args, options) => ({ text: JSON.stringify({ args, by: options.caller.name }) }) }, pages: { unseen: aside('unseen'), deaf: aside('deaf') } })
-  assert.ok(connectors.connectors.get('computer').tools.has('note') && connectors.connectors.get('computer').tools.has('canvas'))
-  assert.equal(createConnectors({}).connectors.get('computer').tools.has('note'), false)
+  const connectors = createConnectors({ canvas: { call: async () => ({ text: '{}' }), note: async () => ({ text: '{}' }) }, pages: { unseen: aside('unseen'), deaf: aside('deaf') } })
+  for (const name of ['note', 'canvas']) {
+    assert.equal(connectors.connectors.get('computer').tools.has(name), false)
+    await assert.rejects(connectors.call('computer', name, {}, { caller: CODEX }), new RegExp(`Unknown tool computer/${name}`))
+  }
   await connectors.call('computer', 'computer', { action: 'get_desktop_state', args: {} })
   await connectors.call('computer', 'computer', { action: 'click', args: { x: 10, y: 10, capture_id: 'c' } })
   await connectors.call('computer', 'computer', { action: 'press_key', args: { key: 'return', scope: 'desktop' } })
   assert.deepEqual(seen, ['unseen', 'deaf', 'deaf'], 'input that names no window is kept from the notes')
-  assert.equal(JSON.parse((await connectors.call('computer', 'note', { text: '一' }, { caller: CODEX })).text).by, 'Codex')
-  await assert.rejects(connectors.call('computer', 'note', { text: '一' }, { caller: CODEX, grantId: 'g' }), /not available/, 'not for someone from outside the account')
 })
 
 test('an Agent cannot press a note: not by its process, and a note does not hold up whole-screen input', async () => {

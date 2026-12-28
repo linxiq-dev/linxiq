@@ -253,7 +253,7 @@ const PLUGIN_EVENTS_TOOL = {
     additionalProperties: false,
   },
 }
-const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'show_card', 'devices', 'assist', 'browser_profiles', 'proxies', 'conventions', 'preview', 'feedback', 'plugin_events', 'wechat_watch', 'online'])
+const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'show_card', 'devices', 'agent', 'assist', 'browser_profiles', 'proxies', 'conventions', 'preview', 'feedback', 'plugin_events', 'wechat_watch', 'online'])
 const ASSIST_TOOL = {
   name: ASSIST,
   description: [
@@ -306,7 +306,7 @@ export function compactResult(content) {
 
 const isPlugin = connector => typeof connector === 'string' && connector.startsWith('plugin:')
 /** Tools of linxiq itself here (link_devices …): a computer's tool never goes by the same name. */
-const OWN_TOOLS = new Set(['devices', ...[PREVIEW, ASSIST, PLUGIN_EVENTS, WECHAT_WATCH.name, BROWSER_PROFILES, PROXIES, FLOWS, SECRETS, FEEDBACK_TOOL.name].map(name => name.slice(PREFIX.length))])
+const OWN_TOOLS = new Set(['devices', 'agent', ...[PREVIEW, ASSIST, PLUGIN_EVENTS, WECHAT_WATCH.name, BROWSER_PROFILES, PROXIES, FLOWS, SECRETS, FEEDBACK_TOOL.name].map(name => name.slice(PREFIX.length))])
 /** A tool of linxiq on a computer or in a browser, also one a newer linxiq there has and this one does not know. */
 const isBuiltinTool = (name, connector) => typeof name === 'string' && (Object.hasOwn(CONNECTOR_OF, name) ? CONNECTOR_OF[name] === connector
   : (connector === 'computer' || connector === 'browser') && /^[a-z][a-z0-9_]{0,63}$/.test(name) && !OWN_TOOLS.has(name))
@@ -1280,9 +1280,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         const seen = devices.map(device => `${device.name} (${device.platform}): ${(device.describe?.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`)
         return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\n离线缓存，设备在线状态未核实：\n${seen.join('\n')}` : ''}` }], isError: true }
       }
-      // The conventions as one computer of the account has them: this one when it is the Agent's, else one online.
-      const source = conventionsSource(devices)
-      const brief = source?.describe?.conventions, purpose = brief?.purposes ?? {}
+      // 1.0 has no independent account notebook. Cloud-drive AGENTS.md is injected by mcp-gateway.js.
+      const purpose = {}
       const text = devices.length
         ? devices.map(device => {
           const line = `${device.name} (${!device.browser && device.ownName ? `原名 ${device.ownName}, ` : ''}${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`
@@ -1298,12 +1297,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         : 'No linxiq device is online in this account.'
       const library = flowsSource(devices)?.describe?.flows
       const flowsText = library?.count ? `\n做法库 (the account's flows, ${library.count}; ${FLOWS} list, then run instead of doing them step by step): ${library.flows.map(item => `${item.name} (${item.sites.join(', ')})`).join('; ')}` : ''
-      const conventionsText = brief && (brief.text || brief.pending) ? [`\n账号记事本 (the account notebook, from ${source.name}; follow it, what your user says now goes first):`,
-        ...(brief.text ? [brief.text] : []), ...(brief.more ? [`(${brief.more} more: ${CONVENTIONS} read)`] : []),
-        ...(brief.pending ? [`${brief.pending} proposal(s) wait for the person to allow on the web (权限).`] : [])].join('\n') : ''
-      // Jev may have been turned on or off here since the tools were listed.
-      toolsChanged()
-      return { content: [{ type: 'text', text: `${text}${conventionsText}${flowsText}${jev ? `\n${jevLine()}` : ''}` }] }
+      return { content: [{ type: 'text', text: `${text}${flowsText}` }] }
     }
     if (name === AGENT_TOOL.name && (controller.agents || controller.agentsElsewhere)) {
       const isHere = item => !!masterId && item?.describe?.machineId === masterId

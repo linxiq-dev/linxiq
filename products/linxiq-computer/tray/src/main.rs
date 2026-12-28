@@ -307,6 +307,15 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
             misses = 0;
         } else {
             misses += 1;
+            // WebView's app.cleanQuit stops the daemon directly. Once it has stayed gone,
+            // the tray must finish too instead of treating that intentional stop as a crash.
+            if misses >= 3 && paths::tray_quit_flag_path(&p.home).is_file() {
+                paths::clear_tray_quit_flag(&p.home);
+                paths::clear_clean_quit_flag(&p.home);
+                shared.lock().unwrap().exit = ExitState::Finished;
+                let _ = wake.send_event(());
+                return;
+            }
             if misses >= 3 && last_start.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) &&
                 start_background_if_allowed(&p, &shared) {
                 last_start = Some(Instant::now());
@@ -947,18 +956,19 @@ fn close_refused_icons() {
     unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), 0); }
 }
 
-fn open_device_window(p: &Paths, shared: &Mutex<Shared>, tab: &str) {
+fn open_drive_folder(p: &Paths, shared: &Mutex<Shared>) {
     if shared.lock().unwrap().exiting() { return; }
-    if ask(&p.home, "desktopWindow", json!({ "tab": tab })).is_some() { return }
+    let request = json!({ "command": "native.openFolder", "payload": { "target": "driveDir" } });
+    if ask(&p.home, "webviewIpc", request.clone()).is_some() { return }
     if ask(&p.home, "status", json!({})).is_some() { return }
     if !start_background_if_allowed(p, shared) { return; }
     for _ in 0..30 {
         thread::sleep(Duration::from_millis(150));
-        if shared.lock().unwrap().exiting() || ask(&p.home, "desktopWindow", json!({ "tab": tab })).is_some() { return }
+        if shared.lock().unwrap().exiting() || ask(&p.home, "webviewIpc", request.clone()).is_some() { return }
     }
 }
 
-/// Ask the daemon to open the system WebView shell (M3.7) instead of old Rust settings tabs.
+/// The single management UI: React in the system WebView. Rust remains the remote-session renderer.
 fn open_webview(p: &Paths, shared: &Mutex<Shared>, page: &str) {
     if shared.lock().unwrap().exiting() { return; }
     if ask(&p.home, "openWebView", json!({ "page": page })).is_some() { return }
@@ -1005,6 +1015,10 @@ fn main() {
     }
     let p = Arc::new(paths);
     let _ = fs::create_dir_all(&p.home);
+    // Opening linxiq is an explicit start request; do not let a previous clean-quit
+    // marker terminate the new tray before its runtime has started.
+    paths::clear_clean_quit_flag(&p.home);
+    paths::clear_tray_quit_flag(&p.home);
     // A panic aborts (panic = "abort"); record it first.
     {
         let log = p.home.join("logs").join("tray-panic.log");
@@ -1040,11 +1054,11 @@ fn main() {
     let take_item = MenuItem::new("接管", true, None);
     let return_item = MenuItem::new("交还给 AI", true, None);
     let pause_item = CheckMenuItem::new("暂停接入", false, false, None);
-    let open_item = MenuItem::new("打开灵栖", true, None);
-    let devices_item = MenuItem::new("打开设备窗口", true, None);
+    let open_item = MenuItem::new("打开灵栖（主界面）", true, None);
+    let drive_item = MenuItem::new("打开云盘目录", true, None);
     let recent_item = MenuItem::new("", true, None);
-    let settings_item = MenuItem::new("设置…", true, None);
-    let permissions_item = MenuItem::new("权限（网页）…", true, None);
+    let settings_item = MenuItem::new("本机设置…", true, None);
+    let permissions_item = MenuItem::new("权限与访问…", true, None);
     let diagnostics_item = MenuItem::new("打开日志文件夹", true, None);
     let account_item = MenuItem::new("登录灵栖…", true, None);
     let connections_item = MenuItem::new("管理本机连接…", true, None);
@@ -1075,7 +1089,7 @@ fn main() {
     let quit_name = if p.lab { "退出联调版" } else { "退出灵栖" };
     let quit = MenuItem::new(quit_name, true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[&title, &open_item, &devices_item]);
+    let _ = menu.append_items(&[&title, &open_item, &drive_item]);
     #[cfg(windows)]
     let _ = menu.append(&plugins_item);
     let _ = menu.append_items(&[&pause_item, &settings_item, &quit]);
@@ -1145,7 +1159,7 @@ fn main() {
             if matches!(event, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
                 let p = p.clone();
                 let shared = shared.clone();
-                thread::spawn(move || open_webview(&p, &shared, "home"));
+                thread::spawn(move || open_webview(&p, &shared, "devices"));
             }
         }
 
@@ -1230,17 +1244,17 @@ fn main() {
             } else if id == *open_item.id() {
                 let p = p.clone();
                 let shared = shared.clone();
-                thread::spawn(move || open_webview(&p, &shared, "home"));
-            } else if id == *devices_item.id() {
+                thread::spawn(move || open_webview(&p, &shared, "devices"));
+            } else if id == *drive_item.id() {
                 let p = p.clone();
                 let shared = shared.clone();
-                thread::spawn(move || open_device_window(&p, &shared, "devices"));
+                thread::spawn(move || open_drive_folder(&p, &shared));
             } else if id == *settings_item.id() || id == *connections_item.id() || id == *account_item.id() || id == *assist_item.id() || id == *agents_item.id() {
-                let page = if id == *settings_item.id() { "settings" }
-                    else if id == *connections_item.id() { "settings" }
+                let page = if id == *settings_item.id() { "local-settings" }
+                    else if id == *connections_item.id() { "access" }
                     else if id == *assist_item.id() { "assist" }
-                    else if id == *agents_item.id() { "agents" }
-                    else { "account" };
+                    else if id == *agents_item.id() { "local-settings" }
+                    else { "login" };
                 let p = p.clone();
                 let shared = shared.clone();
                 thread::spawn(move || open_webview(&p, &shared, page));
@@ -1263,7 +1277,7 @@ fn main() {
             if runtime == Runtime::SignedOut {
                 let p = p.clone();
                 let shared = shared.clone();
-                thread::spawn(move || open_webview(&p, &shared, "account"));
+                thread::spawn(move || open_webview(&p, &shared, "login"));
             }
         }
         if first { first = false; hud::debug("main loop first iteration"); }
@@ -1276,7 +1290,7 @@ fn main() {
             }).map(str::to_owned);
             if pending.is_some() && pending != notified_help {
                 let p = p.clone(); let shared = shared.clone();
-                thread::spawn(move || open_device_window(&p, &shared, "devices"));
+                thread::spawn(move || open_webview(&p, &shared, "assist"));
             }
             notified_help = pending;
         }
@@ -1365,7 +1379,7 @@ fn main() {
             if input_fix.is_some() { let _ = menu.append(&input_fix_item); }
             if driver_fix.is_some() { let _ = menu.append(&driver_item); }
             if restart_fix.is_some() { let _ = menu.append(&restart_item); }
-            let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &open_item, &devices_item]);
+            let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &open_item, &drive_item]);
             if canvas.is_some() { let _ = menu.append(&draw_item); }
             if notes > 0 { let _ = menu.append(&notes_item); }
             if !gone.is_empty() { let _ = menu.append(&gone_menu); }

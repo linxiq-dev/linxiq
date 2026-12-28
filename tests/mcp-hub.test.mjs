@@ -207,18 +207,6 @@ test('a shared process that cannot start is not waited for', built, async t => {
   assert.ok(Date.now() - began < 30_000)
 })
 
-// The real linxiq takes the command linxiq-mcp starts it with (the sessions are another matter).
-test('linxiq runs as the shared process', async t => {
-  const home = folder(t), runtime = join(home, 'linxiq.mjs')
-  const build = spawn(process.execPath, [join(root, 'products/linxiq-computer/build.mjs'), '--out', runtime], { stdio: 'ignore' })
-  assert.equal((await once(build, 'exit'))[0], 0)
-  const hub = spawn(process.execPath, [runtime, 'mcp-hub', '--as', 'codex', '--key', 'codex-1'], { stdio: 'ignore', env: { ...process.env, LINXIQ_HOME: home } })
-  t.after(() => hub.kill('SIGKILL'))
-  await until(() => existsSync(join(home, 'mcp-hub', 'codex-1.json')), 'the shared process')
-  hub.kill('SIGTERM')
-  if (process.platform !== 'win32') { assert.equal((await once(hub, 'exit'))[0], 0); assert.equal(existsSync(join(home, 'mcp-hub', 'codex-1.json')), false) }
-})
-
 test('without an Agent name, or told not to share, it is linxiq mcp itself', built, async t => {
   const { agent } = fakeRuntime(t)
   for (const one of [agent([]), agent(['--as', 'codex'], { LINXIQ_MCP_HUB: '0' }), agent(['mcp', '--as', 'codex', '--verbose'])]) {

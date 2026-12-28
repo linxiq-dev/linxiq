@@ -12,26 +12,38 @@ MARK='# linxiq shim'
 INSTALL_DIR=''
 DATA_DIR=''
 DRIVE_DIR=''
-AUTOSTART=''
-
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --install-dir) INSTALL_DIR="$2"; shift 2 ;;
-    --install-dir=*) INSTALL_DIR="${1#*=}"; shift ;;
-    --data-dir) DATA_DIR="$2"; shift 2 ;;
-    --data-dir=*) DATA_DIR="${1#*=}"; shift ;;
-    --drive-dir) DRIVE_DIR="$2"; shift 2 ;;
-    --drive-dir=*) DRIVE_DIR="${1#*=}"; shift ;;
-    --autostart) AUTOSTART="$2"; shift 2 ;;
-    --autostart=*) AUTOSTART="${1#*=}"; shift ;;
-    --upgrade-only) break ;;
-    *) shift ;;
-  esac
-done
+AUTOSTART='on'
+CODE=''
+NAME=''
 
 say() { printf '%s\n' "$*"; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+need_value() { [ $# -ge 2 ] && [ -n "$2" ] || die "$1 后面要写值"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --install-dir) need_value "$@"; INSTALL_DIR="$2"; shift 2 ;;
+    --install-dir=*) INSTALL_DIR="${1#*=}"; shift ;;
+    --data-dir) need_value "$@"; DATA_DIR="$2"; shift 2 ;;
+    --data-dir=*) DATA_DIR="${1#*=}"; shift ;;
+    --drive-dir) need_value "$@"; DRIVE_DIR="$2"; shift 2 ;;
+    --drive-dir=*) DRIVE_DIR="${1#*=}"; shift ;;
+    --autostart) need_value "$@"; AUTOSTART="$2"; shift 2 ;;
+    --autostart=*) AUTOSTART="${1#*=}"; shift ;;
+    --code) need_value "$@"; CODE="$2"; shift 2 ;;
+    --code=*) CODE="${1#*=}"; shift ;;
+    --name) need_value "$@"; NAME="$2"; shift 2 ;;
+    --name=*) NAME="${1#*=}"; shift ;;
+    --upgrade-only) break ;;
+    *) die "不认识的参数：$1" ;;
+  esac
+done
+case "$(printf '%s' "$AUTOSTART" | tr '[:upper:]' '[:lower:]')" in
+  on|true|1) AUTOSTART='on' ;;
+  off|false|0) AUTOSTART='off' ;;
+  *) die "--autostart 只接受 on 或 off" ;;
+esac
 
 write_shim() { # <node> <linxiq.mjs>
   mkdir -p "$(dirname "$SHIM")"
@@ -154,13 +166,41 @@ if [ -z "$linxiq" ]; then
   linxiq="$SHIM"
 fi
 
-if [ "$AUTOSTART" = "on" ] || [ "$AUTOSTART" = "true" ] || [ "$AUTOSTART" = "1" ]; then
-  "$linxiq" autostart on || true
-elif [ "$AUTOSTART" = "off" ] || [ "$AUTOSTART" = "false" ] || [ "$AUTOSTART" = "0" ]; then
-  "$linxiq" autostart off || true
+# 3. 加入账号。已登录的机器重装时保留原身份，加入码不会再次使用。
+if "$linxiq" status 2>/dev/null | grep -q '"device": {'; then
+  [ -z "$CODE" ] || say '这台电脑已经登录，加入码没有用到。'
+else
+  set -- login --server "$SERVER"
+  if [ -n "$CODE" ]; then set -- "$@" --code "$CODE"; else set -- "$@" --auth url; fi
+  if [ -n "$NAME" ]; then set -- "$@" --name "$NAME"; fi
+  "$linxiq" "$@" </dev/null
+fi
+
+# 4. 同一套常驻逻辑：有用户 systemd 就安装并启动单元，否则在当前安装结束后后台运行。
+STATE_DIR="${DATA_DIR:-${XDG_STATE_HOME:-$HOME/.local/share}/linxiq}"
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR" 2>/dev/null || true
+started=''
+if [ "$AUTOSTART" = 'on' ] && [ "$(uname -s)" = 'Linux' ] && command -v systemctl >/dev/null 2>&1; then
+  unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  mkdir -p "$unit_dir"
+  "$linxiq" systemd-unit > "$unit_dir/linxiq.service.tmp"
+  chmod 644 "$unit_dir/linxiq.service.tmp"
+  mv "$unit_dir/linxiq.service.tmp" "$unit_dir/linxiq.service"
+  if systemctl --user daemon-reload && systemctl --user enable --now linxiq.service; then
+    started=systemd
+    loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || true
+  else
+    say '用户 systemd 暂时不可用，先让灵栖在后台运行；下次登录后可再运行这条安装命令。'
+  fi
+elif [ "$AUTOSTART" = 'off' ] && [ "$(uname -s)" = 'Linux' ] && command -v systemctl >/dev/null 2>&1; then
+  systemctl --user disable linxiq.service >/dev/null 2>&1 || true
+fi
+if [ "$started" != systemd ] && ! "$linxiq" control status >/dev/null 2>&1; then
+  mkdir -p "$STATE_DIR/logs"
+  nohup "$linxiq" daemon </dev/null >>"$STATE_DIR/logs/daemon.log" 2>&1 &
 fi
 
 "$linxiq" agent setup
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) say "提示：把 ~/.local/bin 加进 PATH，就能直接运行 linxiq。" ;; esac
 say "完成。请在各个 Agent 里重新加载 MCP 服务（或重启它们），然后让它调用 link_devices。"
-say "还没登录灵栖时，Agent 会提示你在灵栖里登录。"

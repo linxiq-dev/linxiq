@@ -24,9 +24,9 @@ import { createServer, request as httpRequest } from 'node:http'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, watch } from 'node:fs'
 import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
-import { createInterface } from 'node:readline'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { gatewayFile, resolvePaths } from './paths.js'
+import { linesOf } from './lines.js'
 
 export const MCP_PROTOCOL_VERSION = '2025-06-18'
 export const CONTEXT_URI = 'linxiq://context'
@@ -752,9 +752,8 @@ export async function runStdioBridge({
     sseReq.end()
   }
 
-  const rl = createInterface({ input, crlfDelay: Infinity })
   try {
-    for await (const rawLine of rl) {
+    for await (const rawLine of linesOf(input)) {
       const trimmed = rawLine.trim()
       if (!trimmed) continue
       const resp = await sendHttp(targetUrl, {

@@ -12,6 +12,21 @@ import { fetchAndVerifyLease, installFromMarket, pluginSigningPayload, verifyMar
 import { createLocalMcpGateway } from '../products/linxiq-computer/mcp-gateway.js'
 import { bindPluginHostToMcpGateway } from '../products/linxiq-computer/plugins/mcp-provider.js'
 import { packPlugin, signPlugin } from '../products/linxiq-computer/plugins/runner.js'
+import { webviewBinary } from '../products/linxiq-computer/webview-bridge.js'
+
+test('the sole local MCP gateway registers link_secrets through the shared permission handler', () => {
+  const source = readFileSync(join(import.meta.dirname, '../products/linxiq-computer/main.mjs'), 'utf8')
+  assert.match(source, /'link\.secrets': secretsOperation,/)
+  assert.match(source, /name: 'link_secrets',[\s\S]*?secretsOperation\(args, \{ deviceId: `local-mcp:\$\{sessionId\}` \}, \{ localAgent: agentLabel \}\)/)
+  assert.match(source, /本机 MCP 的保险箱操作只能指定这台电脑/)
+  assert.match(source, /persist: !local/)
+  assert.match(source, /let pluginMcpBridge = null/)
+  assert.match(source, /pluginMcpBridge = bindPluginHostToMcpGateway\(/)
+  assert.match(source, /if \(existsSync\(cleanQuitFlag\(home\)\) \|\| existsSync\(trayQuitFlag\(home\)\)\) await agentRuntime\?\.shutdown\(\)/)
+  assert.match(source, /else agentRuntime\?\.close\(\)/)
+  assert.match(source, /openPrivacySettings: async pane =>/)
+  assert.match(source, /Privacy_ScreenCapture/)
+})
 
 function localRpc(port, body) {
   return new Promise((resolve, reject) => {
@@ -116,6 +131,55 @@ test('R2 cloud adapter + DriveSyncEngine: direct PUT, download checksum, and 409
   }
 })
 
+test('R2 presigned upload streams the file with an exact content length', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lxq-r2-stream-'))
+  try {
+    const bytes = Buffer.alloc(2 * 1024 * 1024 + 17)
+    for (let i = 0; i < bytes.length; i += 4096) bytes[i] = i % 251
+    const file = join(dir, 'large.bin')
+    writeFileSync(file, bytes)
+    let uploaded = null
+    let uploadInit = null
+    const cloud = createR2CloudAdapter({
+      server: 'https://dev.linxiq.com', token: 'tok-1',
+      fetchImpl: async (_input, init) => {
+        uploadInit = init
+        const chunks = []
+        for await (const chunk of init.body) chunks.push(Buffer.from(chunk))
+        uploaded = Buffer.concat(chunks)
+        return new Response(null, { status: 200 })
+      },
+    })
+    await cloud.uploadToPresignedUrl('https://r2.invalid/upload', file, {
+      sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+      headers: { 'x-amz-checksum-sha256': 'test-checksum' },
+    })
+    assert.ok(uploadInit.body instanceof ReadableStream)
+    assert.equal(Buffer.isBuffer(uploadInit.body), false)
+    assert.equal(uploadInit.duplex, 'half')
+    assert.equal(uploadInit.headers['content-length'], String(bytes.length))
+    assert.equal(uploadInit.headers['x-amz-checksum-sha256'], 'test-checksum')
+    assert.deepEqual(uploaded, bytes)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('packaged macOS WebView resolves Contents/MacOS beside Contents/Resources', { skip: process.platform !== 'darwin' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lxq-webview-path-'))
+  try {
+    const resources = join(dir, 'linxiq.app', 'Contents', 'Resources')
+    const macos = join(dir, 'linxiq.app', 'Contents', 'MacOS')
+    mkdirSync(resources, { recursive: true })
+    mkdirSync(macos, { recursive: true })
+    const binary = join(macos, 'linxiq-webview-shell')
+    writeFileSync(binary, '')
+    assert.equal(webviewBinary(resources), binary)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('Plugin Market client + bindPluginHostToMcpGateway: Ed25519 signature, 24h lease, instructions & bridge status', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lxq-market-'))
   const pubKeyPair = generateKeyPairSync('ed25519')
@@ -159,7 +223,10 @@ test('Plugin Market client + bindPluginHostToMcpGateway: Ed25519 signature, 24h 
 
     const fakeFetch = async (input, init = {}) => {
       const url = new URL(String(input))
-      if (url.pathname === '/api/v1/site') return new Response(JSON.stringify({ pluginLeasePublicKey: leasePubRawB64u }), { status: 200 })
+      if (url.pathname === '/api/v1/site') return new Response(JSON.stringify({
+        pluginLeasePublicKey: leasePubRawB64u,
+        trustedPluginPublicKeys: [pubKeyPair.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url')],
+      }), { status: 200 })
       if (url.pathname === '/api/v1/plugins') {
         return new Response(JSON.stringify({
           items: [{
@@ -205,6 +272,33 @@ test('Plugin Market client + bindPluginHostToMcpGateway: Ed25519 signature, 24h 
     assert.equal(res.version, '1.8.0')
     assert.equal(res.lease.tier, 'pro')
     assert.deepEqual(adminCalls.map(c => c.action), ['trust', 'install', 'enable'])
+
+    // A clean client needs no hand-entered PEM: the site's raw trusted key must
+    // verify the inner package and become the publisher trust record.
+    const siteTrustCalls = []
+    const siteInstall = await installFromMarket({
+      host: { admin: async (action, params) => { siteTrustCalls.push({ action, params }); return { ok: true } } },
+      server: 'https://dev.linxiq.com', token: 'tok-1', directory: join(dir, 'market-site'),
+      pluginId: 'wechat', channel: 'dev', userId: 'u-1', deviceId: 'dev-1', fetchImpl: fakeFetch,
+    })
+    assert.equal(siteInstall.ok, true)
+    assert.equal(siteTrustCalls[0].action, 'trust')
+    assert.equal(siteTrustCalls[0].params.keyId, 'wechat-pub-1')
+    assert.equal(siteTrustCalls[0].params.publicKey, pubPem)
+
+    await assert.rejects(
+      () => installFromMarket({
+        host: { admin: async () => ({ ok: true }) }, server: 'https://dev.linxiq.com', token: 'tok-1',
+        directory: join(dir, 'market-untrusted'), pluginId: 'wechat', channel: 'dev', userId: 'u-1', deviceId: 'dev-1',
+        fetchImpl: async (input, init) => {
+          if (new URL(String(input)).pathname === '/api/v1/site') {
+            return new Response(JSON.stringify({ pluginLeasePublicKey: leasePubRawB64u, trustedPluginPublicKeys: [] }), { status: 200 })
+          }
+          return fakeFetch(input, init)
+        },
+      }),
+      err => err.code === 'PLUGIN_UNTRUSTED_SIGNER',
+    )
 
     // Verify pluginBridge-shaped host (owner({action:'status'}) -> plugins:[{state:'ready', instructions}]) + rpc()
     const driveDir = join(dir, 'drive')

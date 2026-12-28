@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createAddPage } from '../products/linxiq-computer/add-window.js'
 import { awaitDeviceApproval } from '../products/linxiq-computer/access-receipt.js'
 
@@ -65,8 +68,15 @@ test('原生添加电脑：待邮件确认时不显示加入码，批准后才�
   }
 })
 
-test('the installer is a script any sh reads, and refuses what it does not know', { skip: process.platform === 'win32' && 'a POSIX shell' }, () => {
-  const script = new URL('../products/linxiq-computer/agent-cli/host.sh', import.meta.url).pathname
-  execFileSync('/bin/sh', ['-n', script])
-  assert.throws(() => execFileSync('/bin/sh', [script, '--nonsense'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }), error => /不认识的参数：--nonsense/.test(error.stderr))
+test('the unified installer builds both public names, is valid sh, and refuses unknown arguments', { skip: process.platform === 'win32' && 'a POSIX shell' }, async t => {
+  const out = mkdtempSync(join(tmpdir(), 'linxiq-agent-installer-'))
+  t.after(() => rmSync(out, { recursive: true, force: true }))
+  execFileSync(process.execPath, [new URL('../products/linxiq-computer/agent-cli/build.mjs', import.meta.url).pathname, '--out', out], { stdio: 'pipe' })
+  const agent = readFileSync(join(out, 'install.sh'), 'utf8'), host = readFileSync(join(out, 'host.sh'), 'utf8')
+  assert.equal(host, agent, '添加电脑 and Agent CLI use the same installer implementation')
+  for (const name of ['install.sh', 'host.sh']) {
+    const script = join(out, name)
+    execFileSync('/bin/sh', ['-n', script])
+    assert.throws(() => execFileSync('/bin/sh', [script, '--nonsense'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }), error => /不认识的参数：--nonsense/.test(error.stderr))
+  }
 })
