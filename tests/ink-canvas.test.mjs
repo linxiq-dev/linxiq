@@ -7,7 +7,8 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { createPages } from '../products/linxiq-computer/pages.js'
 import { createCanvas, LINK_CANVAS } from '../products/linxiq-computer/canvas.js'
-import { keepHere, seconds } from '../products/linxiq-computer/canvas/inking.js'
+import { createInking, keepHere, seconds } from '../products/linxiq-computer/canvas/inking.js'
+import { createInkBoards } from '../products/linxiq-computer/canvas/inkboards.js'
 
 const turn = () => new Promise(resolve => setTimeout(resolve, 30))
 /** linxiq-pages as its lines say (pages/src/main.rs), without windows: one display of 1800 × 1169 points at twice. */
@@ -88,7 +89,30 @@ test('a board over a window has the pixels of the Agent\'s screenshot of it; mar
   const away = await draw({ id: 'gone', near: 'Gone', ink: [{ points: [[0, 0]] }] }).catch(error => error)
   assert.match(String(away), /near: that window is not on the screen/)
   const blind = await fixture().draw({ id: 'b', near: 'Figma', ink: [{ points: [[0, 0]] }] })
-  assert.deepEqual([blind.size, blind.counted], [[1600, 1200], 'the display\'s scale: no screenshot of that window through this connection yet'])
+  const expectedBlindSize = process.platform === 'win32' ? [800, 600] : [1600, 1200]
+  assert.deepEqual([blind.size, blind.counted], [expectedBlindSize, 'the display\'s scale: no screenshot of that window through this connection yet'])
+
+  // Explicitly test both macOS Retina point-to-pixel scaling and Windows physical pixel sizing regardless of host OS.
+  const runBlindPlatform = async platform => {
+    const made = program(), pages = createPages({ data: () => '/data', binary: () => 'linxiq-pages', spawn: made.spawn })
+    const inking = createInking({
+      pages,
+      boards: createInkBoards({ folder: mkdtempSync(join(tmpdir(), `ink-${platform}-`)) }),
+      find: async () => ({ problem: 'unused' }),
+      color: () => ['#2563EB', '#1D4ED8'],
+      nearOf: near => typeof near === 'string' ? { name: near } : undefined,
+      platform,
+    })
+    const res = await inking.call(
+      { id: `p-${platform}`, near: 'Figma', ink: [{ points: [[0, 0]] }], speed: 0 },
+      { owner: 'claude', about: { from: 'Claude Code' }, op: { key: 'claude:1', deviceId: 'claude' }, images: [], reply: body => body },
+    )
+    return res
+  }
+  const macBlind = await runBlindPlatform('darwin')
+  assert.deepEqual([macBlind.size, macBlind.counted], [[1600, 1200], 'the display\'s scale: no screenshot of that window through this connection yet'])
+  const winBlind = await runBlindPlatform('win32')
+  assert.deepEqual([winBlind.size, winBlind.counted], [[800, 600], 'the display\'s scale: no screenshot of that window through this connection yet'])
 })
 
 test('an Agent undoes and erases only its own, reads its points, and forgets a board; another Agent has its own boards', async () => {

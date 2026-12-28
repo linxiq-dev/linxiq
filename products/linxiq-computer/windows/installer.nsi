@@ -14,6 +14,8 @@
 Unicode true
 !include "MUI2.nsh"
 !include "WinMessages.nsh"
+!include "nsDialogs.nsh"
+!include "LogicLib.nsh"
 ; linxiq's icon (brand/, make-icons.py) for the installer and the uninstaller.
 !define MUI_ICON "${__FILEDIR__}\..\brand\generated\linxiq.ico"
 !define MUI_UNICON "${__FILEDIR__}\..\brand\generated\linxiq.ico"
@@ -38,10 +40,15 @@ BrandingText "linxiq ${VERSION}"
 Var DATA_DIR
 Var DRIVE_DIR
 Var AUTOSTART_OPT
+Var hDataDlg
+Var hDataEdit
+Var hDriveEdit
+Var hAutoChk
 !define HOME "$DATA_DIR"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
+Page custom dataDirsPage dataDirsPageLeave
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -68,6 +75,13 @@ Function .onInit
   StrCmp $DRIVE_DIR "" 0 +2
     StrCpy $DRIVE_DIR "$PROFILE\LinxiqDrive"
   StrCpy $AUTOSTART_OPT "auto"
+  SetRegView 64
+  ClearErrors
+  ReadRegDWORD $R8 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE}" "Start"
+  IfErrors +3 0
+    StrCmp $R8 "3" 0 +2
+      StrCpy $AUTOSTART_OPT "demand"
+  SetRegView 32
   ${GetParameters} $0
   ${GetOptions} $0 "/DATA_DIR=" $1
   StrCmp $1 "" +2 0
@@ -80,6 +94,191 @@ Function .onInit
     StrCpy $AUTOSTART_OPT "demand"
   StrCmp $3 "false" 0 +2
     StrCpy $AUTOSTART_OPT "demand"
+  StrCmp $3 "1" 0 +2
+    StrCpy $AUTOSTART_OPT "auto"
+  StrCmp $3 "true" 0 +2
+    StrCpy $AUTOSTART_OPT "auto"
+FunctionEnd
+
+Function trimTrailingBackslashes
+  Exch $0
+  Push $1
+  Push $2
+  ${Do}
+    StrLen $1 $0
+    ${If} $1 <= 3
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $2 $0 1 -1
+    ${If} $2 != "\"
+      ${ExitDo}
+    ${EndIf}
+    IntOp $1 $1 - 1
+    StrCpy $0 $0 $1
+  ${Loop}
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+Function isAbsoluteDirValid
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  StrLen $1 $0
+  ${If} $1 < 4
+    StrCpy $0 "0"
+    Goto validDone
+  ${EndIf}
+  ; Reject characters invalid in Windows paths or single-quoted PowerShell paths
+  StrCpy $2 0
+  ${DoWhile} $2 < $1
+    StrCpy $3 $0 1 $2
+    ${If} $3 == "*"
+    ${OrIf} $3 == "?"
+    ${OrIf} $3 == '"'
+    ${OrIf} $3 == "<"
+    ${OrIf} $3 == ">"
+    ${OrIf} $3 == "|"
+    ${OrIf} $3 == "'"
+      StrCpy $0 "0"
+      Goto validDone
+    ${EndIf}
+    IntOp $2 $2 + 1
+  ${Loop}
+  ; Accept UNC paths (\\server\share) or drive-letter paths (X:\folder)
+  StrCpy $2 $0 2
+  ${If} $2 == "\\"
+    StrCpy $0 "1"
+    Goto validDone
+  ${EndIf}
+  StrCpy $2 $0 2 1
+  ${If} $2 == ":\"
+    StrCpy $0 "1"
+    Goto validDone
+  ${EndIf}
+  StrCpy $0 "0"
+validDone:
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+Function browseDataDir
+  ${NSD_GetText} $hDataEdit $0
+  nsDialogs::SelectFolderDialog "选择灵栖数据目录" "$0"
+  Pop $1
+  ${If} $1 != "error"
+    ${NSD_SetText} $hDataEdit "$1"
+  ${EndIf}
+FunctionEnd
+
+Function browseDriveDir
+  ${NSD_GetText} $hDriveEdit $0
+  nsDialogs::SelectFolderDialog "选择灵栖云盘本地同步目录" "$0"
+  Pop $1
+  ${If} $1 != "error"
+    ${NSD_SetText} $hDriveEdit "$1"
+  ${EndIf}
+FunctionEnd
+
+Function dataDirsPage
+  ${If} ${Silent}
+    Abort
+  ${EndIf}
+  !insertmacro MUI_HEADER_TEXT "数据目录与启动选项" "自定义灵栖数据目录、云盘本地同步目录与开机自启设置。"
+  nsDialogs::Create 1018
+  Pop $hDataDlg
+  ${If} $hDataDlg == error
+    Abort
+  ${EndIf}
+
+  ${NSD_CreateLabel} 0 4u 100% 12u "数据目录（配置、日志、本地凭据与插件状态）："
+  Pop $0
+  ${NSD_CreateText} 0 18u 235u 14u "$DATA_DIR"
+  Pop $hDataEdit
+  ${NSD_CreateBrowseButton} 241u 17u 54u 15u "浏览(&B)..."
+  Pop $0
+  ${NSD_OnClick} $0 browseDataDir
+
+  ${NSD_CreateLabel} 0 44u 100% 12u "云盘本地同步目录（账号云盘双向同步文件夹）："
+  Pop $0
+  ${NSD_CreateText} 0 58u 235u 14u "$DRIVE_DIR"
+  Pop $hDriveEdit
+  ${NSD_CreateBrowseButton} 241u 57u 54u 15u "浏览(&R)..."
+  Pop $0
+  ${NSD_OnClick} $0 browseDriveDir
+
+  ${NSD_CreateCheckbox} 0 88u 100% 14u "开机自动启动灵栖后台服务（可随时在客户端「本机设置」中关闭）"
+  Pop $hAutoChk
+  ${If} $AUTOSTART_OPT != "demand"
+    ${NSD_Check} $hAutoChk
+  ${EndIf}
+
+  nsDialogs::Show
+FunctionEnd
+
+Function dataDirsPageLeave
+  ${NSD_GetText} $hDataEdit $R0
+  ${NSD_GetText} $hDriveEdit $R1
+
+  Push $R0
+  Call trimTrailingBackslashes
+  Pop $R0
+  Push $R1
+  Call trimTrailingBackslashes
+  Pop $R1
+
+  Push $R0
+  Call isAbsoluteDirValid
+  Pop $0
+  ${If} $0 != "1"
+    MessageBox MB_ICONEXCLAMATION|MB_OK "请输入有效的数据目录绝对路径（例如 D:\LinxiqData，不支持根目录或非法字符）。"
+    Abort
+  ${EndIf}
+
+  Push $R1
+  Call isAbsoluteDirValid
+  Pop $0
+  ${If} $0 != "1"
+    MessageBox MB_ICONEXCLAMATION|MB_OK "请输入有效的云盘本地同步目录绝对路径（例如 D:\LinxiqDrive，不支持根目录或非法字符）。"
+    Abort
+  ${EndIf}
+
+  ${If} $R0 == $R1
+    MessageBox MB_ICONEXCLAMATION|MB_OK "数据目录与云盘本地同步目录不能相同，请分别指定。"
+    Abort
+  ${EndIf}
+
+  ; Reject nested DataDir / DriveDir overlap
+  StrLen $2 $R0
+  StrCpy $3 $R1 $2
+  StrCpy $4 $R1 1 $2
+  ${If} $3 == $R0
+  ${AndIf} $4 == "\"
+    MessageBox MB_ICONEXCLAMATION|MB_OK "云盘本地同步目录不能位于数据目录内部，请分别指定。"
+    Abort
+  ${EndIf}
+
+  StrLen $2 $R1
+  StrCpy $3 $R0 $2
+  StrCpy $4 $R0 1 $2
+  ${If} $3 == $R1
+  ${AndIf} $4 == "\"
+    MessageBox MB_ICONEXCLAMATION|MB_OK "数据目录不能位于云盘本地同步目录内部，请分别指定。"
+    Abort
+  ${EndIf}
+
+  StrCpy $DATA_DIR "$R0"
+  StrCpy $DRIVE_DIR "$R1"
+  ${NSD_GetState} $hAutoChk $R2
+  ${If} $R2 == ${BST_CHECKED}
+    StrCpy $AUTOSTART_OPT "auto"
+  ${Else}
+    StrCpy $AUTOSTART_OPT "demand"
+  ${EndIf}
 FunctionEnd
 
 Function un.onInit
