@@ -93,7 +93,7 @@ test('with only Agent browsers, none running, link_browser is still offered (a s
   await request('tools/call', { name: 'link_devices', arguments: {} })
   const tool = (await request('tools/list', {})).result.tools.find(item => item.name === 'link_browser')
   assert.match(tool.description, /HOME\/Agent·小红书/)
-  assert.deepEqual(tool.inputSchema.required, ['device', 'session', 'action'])
+  assert.deepEqual(tool.inputSchema.required, ['device', 'action'])
   await request('tools/call', { name: 'link_browser', arguments: { device: 'HOME/Agent·小红书', session: 's', action: 'open', url: 'https://example.com' } })
   assert.equal(calls[0].connector, 'browser:edge-agent-3f9a2c')
 })
