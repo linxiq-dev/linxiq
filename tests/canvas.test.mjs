@@ -251,13 +251,21 @@ test('marks are out of a screenshot, and notes take no input, for as long as any
   await until(() => steps().at(-1) === '{"deaf":false}')
 })
 
-test('the computer connector keeps pictures and input guards, but does not expose deferred note/canvas tools', async () => {
-  const seen = [], aside = name => async () => { seen.push(name); return { ok: true, text: '', data: {} } }
-  const connectors = createConnectors({ canvas: { call: async () => ({ text: '{}' }), note: async () => ({ text: '{}' }) }, pages: { unseen: aside('unseen'), deaf: aside('deaf') } })
-  for (const name of ['note', 'canvas']) {
-    assert.equal(connectors.connectors.get('computer').tools.has(name), false)
-    await assert.rejects(connectors.call('computer', name, {}, { caller: CODEX }), new RegExp(`Unknown tool computer/${name}`))
-  }
+test('the computer connector keeps pictures and input guards and exposes restored canvas/note tools', async () => {
+  const seen = [], drawn = [], aside = name => async () => { seen.push(name); return { ok: true, text: '', data: {} } }
+  const withoutCanvas = createConnectors({ pages: { unseen: aside('unseen'), deaf: aside('deaf') } })
+  for (const name of ['note', 'canvas']) assert.equal(withoutCanvas.connectors.get('computer').tools.has(name), false)
+  const connectors = createConnectors({
+    canvas: {
+      call: async (args, opts) => { drawn.push(['canvas', args]); return { text: '{}' } },
+      note: async (args, opts) => { drawn.push(['note', args]); return { text: '{}' } },
+    },
+    pages: { unseen: aside('unseen'), deaf: aside('deaf') },
+  })
+  for (const name of ['note', 'canvas']) assert.equal(connectors.connectors.get('computer').tools.has(name), true)
+  await connectors.call('computer', 'canvas', { text: 'hi' }, { caller: CODEX })
+  await connectors.call('computer', 'note', { text: 'n' }, { caller: CODEX })
+  assert.deepEqual(drawn, [['canvas', { text: 'hi' }], ['note', { text: 'n' }]])
   await connectors.call('computer', 'computer', { action: 'get_desktop_state', args: {} })
   await connectors.call('computer', 'computer', { action: 'click', args: { x: 10, y: 10, capture_id: 'c' } })
   await connectors.call('computer', 'computer', { action: 'press_key', args: { key: 'return', scope: 'desktop' } })

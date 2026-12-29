@@ -17,7 +17,7 @@ import { webviewBinary } from '../products/linxiq-computer/webview-bridge.js'
 test('the sole local MCP gateway registers link_secrets through the shared permission handler', () => {
   const source = readFileSync(join(import.meta.dirname, '../products/linxiq-computer/main.mjs'), 'utf8')
   assert.match(source, /'link\.secrets': secretsOperation,/)
-  assert.match(source, /name: 'link_secrets',[\s\S]*?secretsOperation\(args, \{ deviceId: `local-mcp:\$\{sessionId\}` \}, \{ localAgent: agentLabel \}\)/)
+  assert.match(source, /name: 'link_secrets',[\s\S]*?secretsOperation\(\{ \.\.\.args, action: op \}, \{ deviceId: `local-mcp:\$\{sessionId\}`[^}]*\}, \{ localAgent: agentLabel \}\)/)
   assert.match(source, /本机 MCP 的保险箱操作只能指定这台电脑/)
   assert.match(source, /persist: !local/)
   assert.match(source, /let pluginMcpBridge = null/)

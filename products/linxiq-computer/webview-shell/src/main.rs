@@ -8,7 +8,7 @@
 //! - Hard-blocked navigation off the isolated local origin and `NewWindowResponse::Deny`;
 //! - Frozen `window.__LINXIQ_LOCAL_BRIDGE__` injected ONLY on the isolated local origin with a
 //!   per-launch random hex nonce;
-//! - Strict origin + constant-time nonce + 24-command allowlist + schema validation in `security.rs`;
+//! - Strict origin + constant-time nonce + 30-command allowlist + schema validation in `security.rs`;
 //! - JSON-lines stdin/stdout bridge forwarding validated IPC commands to `linxiqd`.
 
 mod security;

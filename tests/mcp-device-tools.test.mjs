@@ -98,8 +98,8 @@ test('the sole gateway retains real device tools and their session semantics wit
   const byId = id => lines.find(message => message.id === id)
   assert.equal(byId(1).result.serverInfo.name, 'linxiq')
   const names = byId(2).result.tools.map(tool => tool.name)
-  for (const name of ['link_devices', 'link_computer', 'link_command', 'link_files', 'link_browser', 'link_preview', 'link_flows', 'link_secrets', 'link_services', 'link_notes_look']) assert.ok(names.includes(name), name)
-  for (const name of ['link_canvas', 'link_conventions', 'link_agent', 'link_ssh']) assert.ok(!names.includes(name), name)
+  for (const name of ['link_devices', 'link_computer', 'link_command', 'link_files', 'link_browser', 'link_preview', 'link_flows', 'link_secrets', 'link_services', 'link_canvas', 'link_notes_look']) assert.ok(names.includes(name), name)
+  for (const name of ['link_conventions', 'link_agent', 'link_ssh']) assert.ok(!names.includes(name), name)
   const devices = byId(3).result.content.map(part => part.text).join('\n')
   assert.match(devices, /QA-PC/)
   assert.match(devices, /QA-PC\/Edge/)
@@ -123,7 +123,7 @@ test('the sole gateway retains real device tools and their session semantics wit
   assert.equal(resourceListeners.size, 0, 'closing stdio releases this session listener')
   assert.equal(previewsClosed, 1, 'DELETE closes this session preview')
 
-  await assert.rejects(sessionTools.call('other', 'other-agent', 'link_canvas', {}), /not available/)
+  await assert.rejects(sessionTools.call('other', 'other-agent', 'link_conventions', {}), /not available/)
 })
 
 test('a running device call can be cancelled without closing stdio or waiting for the call first', async t => {

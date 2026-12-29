@@ -21,6 +21,7 @@ import { desktopAction } from '../../core/sdk/desktop/index.js'
 import { managedDeviceDrivers } from './computer/drivers.js'
 import { executeCommand, fileOperation } from './computer/operations.js'
 import { PART_ACTIONS } from './computer/file-parts.js'
+import { LINK_CANVAS } from './canvas.js'
 import { inputAnywhere } from './own-ui.js'
 import { createApplicationLookup } from './application-activity.js'
 import { grantedTool } from './peer-grant.js'
@@ -135,7 +136,11 @@ export function createConnectors({ exec = false, files = false, canvas, pages = 
     return [name, { name, description: DESCRIPTIONS[name], inputSchema: schemaWithout(definition.parameters, hidden, DSH_ONLY.actions), tool: deviceTool }]
   }
   const computer = new Map([tool('computer', 'device_desktop')])
-  // link_canvas is deferred off the 1.0 main build (§2.2.B / §21).
+  // What Agents draw on this screen (canvas.js): link_canvas; and link_note as Agents with an older linxiq still call it.
+  if (canvas) {
+    computer.set('canvas', { name: 'canvas', ...LINK_CANVAS, own: args => canvas.call(args.args, { ...args.options, op: coordinator?.current() }) })
+    computer.set('note', { name: 'note', description: 'Replaced by link_canvas, which takes the same and more.', inputSchema: { type: 'object' }, own: args => canvas.note(args.args, { ...args.options, op: coordinator?.current() }) })
+  }
   const command = tool('command', 'device_exec'), file = tool('files', 'device_files')
   /** Terminal and files: the owner's switches add them for the account; an assistance gets them when it was granted them. */
   const optional = new Map([command, file])

@@ -562,6 +562,14 @@ export async function createLocalMcpGateway({
       return
     }
 
+    // A caller presenting a non-empty session id that we no longer know must re-initialize instead of
+    // silently getting a fresh 'unknown-agent' session. Requests without a session id keep working.
+    if (!session && sessionId && (req.method === 'GET' || req.method === 'POST')) {
+      res.writeHead(404, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(JSON.stringify({ error: { code: 'SESSION_NOT_FOUND', message: 'Unknown or expired MCP session' } }))
+      return
+    }
+
     if (req.method === 'GET') {
       if (!session) {
         sessionId = sessionId || randomUUID()
@@ -616,10 +624,36 @@ export async function createLocalMcpGateway({
     res.end(JSON.stringify(reply))
   })
 
-  await new Promise((resolvePromise, reject) => {
-    server.once('error', reject)
-    server.listen(port, '127.0.0.1', resolvePromise)
+  // Prefer reusing the port recorded by a previous run when the caller did not pin a non-zero port,
+  // so stdio bridges holding an earlier targetUrl reconnect without depending on discovery timing.
+  let preferredPort = 0
+  if ((port === 0 || port === undefined || port === null) && dataDir) {
+    try {
+      const saved = JSON.parse(readFileSync(gatewayFile(dataDir), 'utf8'))
+      const candidate = saved?.port
+      if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 1 && candidate <= 65535) preferredPort = candidate
+    } catch { /* unreadable or absent discovery file: listen on random port */ }
+  }
+
+  const listenOn = listenPort => new Promise((resolvePromise, reject) => {
+    const cleanup = () => { server.off('error', onError); server.off('listening', onListening) }
+    const onError = err => { cleanup(); reject(err) }
+    const onListening = () => { cleanup(); resolvePromise() }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    try { server.listen(listenPort, '127.0.0.1') } catch (err) { cleanup(); reject(err) }
   })
+
+  if (preferredPort > 0) {
+    try {
+      await listenOn(preferredPort)
+    } catch (err) {
+      if (err?.code !== 'EADDRINUSE' && err?.code !== 'EACCES') throw err
+      await listenOn(0)
+    }
+  } else {
+    await listenOn(port || 0)
+  }
 
   const boundPort = server.address().port
   const url = `http://127.0.0.1:${boundPort}/mcp`
@@ -702,6 +736,8 @@ function localHttpRequest(targetUrl, { method = 'POST', headers = {}, body } = {
         port: parsed.port || 80,
         path: `${parsed.pathname}${parsed.search}`,
         method,
+        // Fresh loopback socket per request: never reuse a half-closed keep-alive socket from a restarted gateway.
+        agent: false,
         headers,
       },
       res => {
@@ -728,6 +764,13 @@ function localHttpRequest(targetUrl, { method = 'POST', headers = {}, body } = {
   })
 }
 
+const SSE_RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000]
+
+function isSocketError(error) {
+  const code = String(error?.code ?? error?.cause?.code ?? '')
+  return /^(?:ECONN|EPIPE|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN)/.test(code)
+}
+
 /**
  * Pure stdio <-> local Streamable HTTP MCP gateway bridge (`linxiq mcp`).
  * Zero identity flags (--as removed); discovers single gateway.json via unified paths.js.
@@ -742,43 +785,123 @@ export async function runStdioBridge({
   output = process.stdout,
   fetchImpl = null,
 } = {}) {
+  let resolvedDiscoveryDir = dataDir ?? null
   let targetUrl = gatewayUrl || url
   if (!targetUrl) {
     const resolvedDir = dataDir ?? resolvePaths().dataDir
+    resolvedDiscoveryDir = resolvedDir
     const info = JSON.parse(readFileSync(gatewayFile(resolvedDir), 'utf8'))
     targetUrl = info.url
   }
   if (!targetUrl) throw new Error('Local Linxiq MCP gateway is not running (gateway.json missing)')
 
+  // Re-read gateway.json when target changes; tolerate a temporarily missing/partial file by keeping the old value.
+  function refreshTargetUrl() {
+    if (!resolvedDiscoveryDir) return false
+    try {
+      const info = JSON.parse(readFileSync(gatewayFile(resolvedDiscoveryDir), 'utf8'))
+      if (info && typeof info.url === 'string' && info.url.trim() && info.url.trim() !== targetUrl) {
+        targetUrl = info.url.trim()
+        return true
+      }
+    } catch { /* gateway.json not present right now; keep current targetUrl */ }
+    return false
+  }
+
   const sendHttp = fetchImpl ?? localHttpRequest
   let sessionId = ''
-  const headersBase = () => ({
+  let sessionTargetUrl = ''
+  let initialInitialize = null
+  let rehandshakePromise = null
+  let needsDiscoveryRefresh = false
+  let stopped = false
+
+  const headersBase = ({ includeSession = true, sid = sessionId } = {}) => ({
     'content-type': 'application/json',
-    ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+    ...(includeSession && sid ? { 'mcp-session-id': sid } : {}),
     ...(localToken ? { authorization: `Bearer ${localToken}` } : {}),
   })
 
   let sseReq = null
   let sseStarted = false
+  let sseSessionId = ''
+  let sseTimer = null
+  let sseBackoffIndex = 0
+  let sseConnectedOnce = false
 
-  function startSse() {
-    if (sseStarted || !sessionId || fetchImpl) return
+  function clearSseTimer() {
+    if (sseTimer) { clearTimeout(sseTimer); sseTimer = null }
+  }
+
+  function stopSse() {
+    clearSseTimer()
+    sseStarted = false
+    sseSessionId = ''
+    const req = sseReq
+    sseReq = null
+    if (req) { try { req.destroy() } catch { /* ignore */ } }
+  }
+
+  function writeToolsChanged() {
+    if (!stopped) output.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }) + '\n')
+  }
+
+  function scheduleSseReconnect() {
+    if (stopped || sseTimer || fetchImpl || !sessionId) return
+    const delayMs = SSE_RECONNECT_DELAYS_MS[Math.min(sseBackoffIndex, SSE_RECONNECT_DELAYS_MS.length - 1)]
+    sseBackoffIndex = Math.min(sseBackoffIndex + 1, SSE_RECONNECT_DELAYS_MS.length - 1)
+    sseTimer = setTimeout(() => {
+      sseTimer = null
+      if (stopped || sseStarted || !sessionId) return
+      startSse({ notifyOnConnect: true })
+    }, delayMs)
+    sseTimer.unref?.()
+  }
+
+  function startSse({ notifyOnConnect = false } = {}) {
+    if (stopped || fetchImpl || !sessionId) return
+    if (sseStarted && sseSessionId === sessionId) return
+    stopSse()
     sseStarted = true
+    const sid = sessionId
+    sseSessionId = sid
     const parsed = new URL(targetUrl)
-    sseReq = httpRequest(
+    let handled = false
+    const onDisconnect = () => {
+      if (handled) return
+      handled = true
+      if (sseReq !== req) return
+      sseStarted = false
+      sseSessionId = ''
+      sseReq = null
+      try { req.destroy() } catch { /* ignore */ }
+      if (!stopped) scheduleSseReconnect()
+    }
+    const req = httpRequest(
       {
         hostname: parsed.hostname,
         port: parsed.port || 80,
         path: `${parsed.pathname}${parsed.search}`,
         method: 'GET',
+        agent: false,
         headers: {
           accept: 'text/event-stream',
-          'mcp-session-id': sessionId,
+          'mcp-session-id': sid,
           ...(localToken ? { authorization: `Bearer ${localToken}` } : {}),
         },
       },
       res => {
-        if ((res.statusCode ?? 0) !== 200) { res.resume(); return }
+        if (stopped || sseReq !== req) { res.destroy(); return }
+        if ((res.statusCode ?? 0) !== 200) {
+          res.on('end', onDisconnect)
+          res.on('close', onDisconnect)
+          res.on('error', onDisconnect)
+          res.resume()
+          return
+        }
+        sseBackoffIndex = 0
+        if (notifyOnConnect && sseConnectedOnce) writeToolsChanged()
+        sseConnectedOnce = true
         let buf = ''
         res.setEncoding('utf8')
         res.on('data', chunk => {
@@ -793,11 +916,54 @@ export async function runStdioBridge({
             }
           }
         })
-        res.on('error', () => {})
+        res.on('end', onDisconnect)
+        res.on('close', onDisconnect)
+        res.on('error', onDisconnect)
       },
     )
-    sseReq.on('error', () => {})
-    sseReq.end()
+    sseReq = req
+    req.on('error', onDisconnect)
+    req.on('close', onDisconnect)
+    req.end()
+  }
+
+  async function performRehandshake() {
+    refreshTargetUrl()
+    stopSse()
+    const initMessage = initialInitialize ?? {
+      jsonrpc: '2.0',
+      id: `bridge-init-${randomUUID()}`,
+      method: 'initialize',
+      params: {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: 'linxiq-stdio-bridge', version: '1.0.0' },
+      },
+    }
+    const resp = await sendHttp(targetUrl, {
+      method: 'POST',
+      headers: headersBase({ includeSession: false }),
+      body: JSON.stringify(initMessage),
+    })
+    const text = await resp.text()
+    if (resp.status !== 200 || !text.trim()) {
+      throw new Error(`MCP re-initialize failed with HTTP ${resp.status}`)
+    }
+    const sid = resp.headers?.get?.('mcp-session-id')
+    sessionId = sid || ''
+    sessionTargetUrl = targetUrl
+    startSse({ notifyOnConnect: false })
+    writeToolsChanged()
+  }
+
+  // Single-flight session recovery: concurrent failures share one re-handshake; failures from a session
+  // that another request already replaced skip straight to retrying on the current session.
+  function recoverSession(attemptSessionId) {
+    if (sessionId && sessionId !== attemptSessionId && sessionTargetUrl === targetUrl) return Promise.resolve()
+    if (!rehandshakePromise) {
+      rehandshakePromise = performRehandshake().finally(() => { rehandshakePromise = null })
+    }
+    return rehandshakePromise
   }
 
   const inFlight = new Set()
@@ -805,14 +971,63 @@ export async function runStdioBridge({
   const dispatch = async trimmed => {
     let message
     try { message = JSON.parse(trimmed) } catch { message = null }
+    if (!initialInitialize && message && message.method === 'initialize') initialInitialize = message
+    const isInitialize = message?.method === 'initialize'
     try {
-      const resp = await sendHttp(targetUrl, { method: 'POST', headers: headersBase(), body: trimmed })
+      if (rehandshakePromise) await rehandshakePromise.catch(() => {})
+      else if (needsDiscoveryRefresh) refreshTargetUrl()
+
+      const sendOnce = () => {
+        const target = targetUrl
+        const sid = isInitialize ? '' : sessionId
+        return { target, sid, promise: sendHttp(target, { method: 'POST', headers: headersBase({ includeSession: !isInitialize, sid }), body: trimmed }) }
+      }
+
+      let attempt
+      let resp
+      try {
+        attempt = sendOnce()
+        resp = await attempt.promise
+      } catch (error) {
+        if (!isInitialize && isSocketError(error)) {
+          needsDiscoveryRefresh = true
+          refreshTargetUrl()
+          // Only retry when discovery points at a new gateway URL (old process is gone, so retry is not a duplicate on a live handler).
+          if (targetUrl !== attempt.target) {
+            await recoverSession(attempt.sid)
+            attempt = sendOnce()
+            resp = await attempt.promise
+          } else {
+            throw error
+          }
+        } else {
+          throw error
+        }
+      }
+
+      if (resp.status === 404 && !isInitialize) {
+        // Unknown session on server: handler never ran, so one re-handshake + retry is safe.
+        refreshTargetUrl()
+        await recoverSession(attempt.sid)
+        attempt = sendOnce()
+        resp = await attempt.promise
+      }
+
       const sid = resp.headers?.get?.('mcp-session-id')
-      if (sid && !sessionId) { sessionId = sid; startSse() }
-      if (resp.status === 202 || resp.status === 204) return
+      if (sid && sid !== sessionId) {
+        sessionId = sid
+        sessionTargetUrl = targetUrl
+        startSse({ notifyOnConnect: false })
+      } else if (sessionId && !sseStarted && !fetchImpl) {
+        sessionTargetUrl = targetUrl
+        startSse({ notifyOnConnect: true })
+      }
+      if (resp.status === 202 || resp.status === 204) { needsDiscoveryRefresh = false; return }
       const text = await resp.text()
+      needsDiscoveryRefresh = false
       if (text.trim()) output.write(text.trim() + '\n')
     } catch (error) {
+      needsDiscoveryRefresh = true
       if (message && message.id !== undefined) output.write(JSON.stringify({ jsonrpc: '2.0', id: message.id,
         error: { code: -32000, message: String(error?.message ?? error) } }) + '\n')
     }
@@ -830,9 +1045,10 @@ export async function runStdioBridge({
       task.finally(() => inFlight.delete(task)).catch(() => {})
     }
   } finally {
-    if (sseReq) { try { sseReq.destroy() } catch { /* ignore */ } sseReq = null }
+    stopped = true
+    stopSse()
     // DELETE aborts this session's device calls before waiting for their HTTP responses.
     if (sessionId) await sendHttp(targetUrl, { method: 'DELETE', headers: headersBase() }).catch(() => {})
-    await Promise.all([...inFlight])
+    while (inFlight.size) await Promise.all([...inFlight])
   }
 }

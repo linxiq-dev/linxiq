@@ -1,4 +1,4 @@
-//! Security policy, origin isolation, constant-time nonce verification, strict 24-command IPC
+//! Security policy, origin isolation, constant-time nonce verification, strict 30-command IPC
 //! allowlist, and per-command schema validation for `linxiq-webview-shell` (§3.5, M3.7).
 
 use serde_json::{json, Map, Value};
@@ -13,8 +13,8 @@ pub const BRIDGE_VERSION: &str = "1.0";
 /// Strict CSP applied to every response served over the isolated local origin.
 pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https: http://127.0.0.1:*; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
-/// Complete frozen 24-command allowlist (zero arbitrary shell/fs/eval).
-pub const ALLOWED_COMMANDS: [&str; 24] = [
+/// Complete frozen 30-command allowlist (zero arbitrary shell/fs/eval).
+pub const ALLOWED_COMMANDS: [&str; 30] = [
     "paths.get",
     "paths.migrate",
     "autostart.get",
@@ -39,6 +39,12 @@ pub const ALLOWED_COMMANDS: [&str; 24] = [
     "api.request",
     "native.openRemote",
     "native.openFolder",
+    "browsers.list",
+    "browsers.action",
+    "agentSetup.get",
+    "agentSetup.action",
+    "canvas.get",
+    "canvas.action",
 ];
 
 /// Platform isolated local origin (`http://linxiq.local` on Windows, `linxiq://local` on macOS/Linux).
@@ -388,7 +394,10 @@ fn validate_command_payload(
         | "auth.login"
         | "auth.cancel"
         | "auth.logout"
-        | "vault.init" => {
+        | "vault.init"
+        | "browsers.list"
+        | "agentSetup.get"
+        | "canvas.get" => {
             require_only_keys(obj, &[])?;
             Ok(json!({}))
         }
@@ -623,6 +632,105 @@ fn validate_command_payload(
                 .filter(|pane| matches!(*pane, "screen-recording" | "accessibility"))
                 .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid macOS privacy pane"))?;
             Ok(json!({ "pane": pane }))
+        }
+        "browsers.action" => {
+            require_only_keys(obj, &["op", "brand", "profile", "folder", "name", "network"])?;
+            let op = obj.get("op").and_then(Value::as_str).filter(|op| matches!(*op,
+                "installExtension" | "adopt" | "agentCreate" | "agentOpen" | "agentStop" |
+                "agentSwitchIp" | "agentKeepalive" | "agentRemove"))
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid browsers.action op"))?;
+            let mut normalized = Map::new();
+            normalized.insert("op".into(), Value::String(op.to_owned()));
+            if let Some(v) = obj.get("brand") {
+                let brand = v.as_str().filter(|s| !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+                    .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid browser brand"))?;
+                normalized.insert("brand".into(), Value::String(brand.to_owned()));
+            }
+            if let Some(v) = obj.get("profile") {
+                let profile = v.as_str().filter(|s| !s.is_empty() && s.len() <= 128 && !has_control_or_null(s))
+                    .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid profile"))?;
+                normalized.insert("profile".into(), Value::String(profile.to_owned()));
+            }
+            if let Some(v) = obj.get("folder") {
+                let folder = v.as_str().filter(|s| !s.is_empty() && s.len() <= 1024 && !s.contains('\0') && !s.contains('\n') && !s.contains('\r'))
+                    .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid folder"))?;
+                normalized.insert("folder".into(), Value::String(folder.to_owned()));
+            }
+            if let Some(v) = obj.get("name") {
+                let name = v.as_str().filter(|s| !s.trim().is_empty() && s.len() <= 64 && !has_control_or_null(s))
+                    .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid name"))?;
+                normalized.insert("name".into(), Value::String(name.to_owned()));
+            }
+            if let Some(v) = obj.get("network") {
+                if !v.is_object() || serde_json::to_string(v).map(|s| s.len() > 4096).unwrap_or(true) {
+                    return Err(IpcError::new("INVALID_PAYLOAD", "Invalid network"));
+                }
+                normalized.insert("network".into(), v.clone());
+            }
+            if op == "installExtension" && !normalized.contains_key("brand") {
+                return Err(IpcError::new("INVALID_PAYLOAD", "brand is required for installExtension"));
+            }
+            if op == "adopt" && (!normalized.contains_key("brand") || !normalized.contains_key("profile") || !normalized.contains_key("folder")) {
+                return Err(IpcError::new("INVALID_PAYLOAD", "brand, profile and folder are required for adopt"));
+            }
+            if matches!(op, "agentCreate" | "agentOpen" | "agentStop" | "agentSwitchIp" | "agentKeepalive" | "agentRemove") && !normalized.contains_key("name") {
+                return Err(IpcError::new("INVALID_PAYLOAD", "name is required"));
+            }
+            Ok(Value::Object(normalized))
+        }
+        "agentSetup.action" => {
+            require_only_keys(obj, &["op", "agents", "mcpOnly", "skillsOnly", "enabled"])?;
+            let op = obj.get("op").and_then(Value::as_str).filter(|op| matches!(*op, "list" | "setup" | "remove" | "setAuto" | "autoNow"))
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid agentSetup.action op"))?;
+            let mut normalized = Map::new();
+            normalized.insert("op".into(), Value::String(op.to_owned()));
+            if let Some(v) = obj.get("agents") {
+                let arr = v.as_array().filter(|arr| arr.len() <= 32)
+                    .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid agents list"))?;
+                let mut ids: Vec<String> = Vec::new();
+                for item in arr {
+                    let id = item.as_str().filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
+                        .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid agent id"))?;
+                    if !ids.iter().any(|seen| seen == id) { ids.push(id.to_owned()); }
+                }
+                normalized.insert("agents".into(), json!(ids));
+            }
+            for key in ["mcpOnly", "skillsOnly", "enabled"] {
+                if let Some(v) = obj.get(key) {
+                    let b = v.as_bool().ok_or_else(|| IpcError::new("INVALID_PAYLOAD", format!("{key} must be boolean")))?;
+                    normalized.insert(key.into(), Value::Bool(b));
+                }
+            }
+            if op == "setAuto" && !normalized.contains_key("enabled") {
+                return Err(IpcError::new("INVALID_PAYLOAD", "enabled is required for setAuto"));
+            }
+            Ok(Value::Object(normalized))
+        }
+        "canvas.action" => {
+            require_only_keys(obj, &["op", "enabled", "owner", "name", "gadget", "id"])?;
+            let op = obj.get("op").and_then(Value::as_str).filter(|op| matches!(*op,
+                "setEnabled" | "closeUnpinned" | "closeAll" | "allowAgent" | "refuse" | "restore"))
+                .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "Invalid canvas.action op"))?;
+            let mut normalized = Map::new();
+            normalized.insert("op".into(), Value::String(op.to_owned()));
+            if let Some(v) = obj.get("enabled") {
+                let b = v.as_bool().ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "enabled must be boolean"))?;
+                normalized.insert("enabled".into(), Value::Bool(b));
+            }
+            if op == "setEnabled" && !normalized.contains_key("enabled") {
+                return Err(IpcError::new("INVALID_PAYLOAD", "enabled is required for setEnabled"));
+            }
+            for (key, max) in [("owner", 128), ("name", 64), ("gadget", 64), ("id", 64)] {
+                if let Some(v) = obj.get(key) {
+                    let s = v.as_str().filter(|s| !s.is_empty() && s.len() <= max && !has_control_or_null(s))
+                        .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", format!("Invalid {key}")))?;
+                    normalized.insert(key.into(), Value::String(s.to_owned()));
+                }
+            }
+            if (op == "allowAgent" || op == "refuse") && !normalized.contains_key("owner") {
+                return Err(IpcError::new("INVALID_PAYLOAD", "owner is required"));
+            }
+            Ok(Value::Object(normalized))
         }
         _ => Err(IpcError::new(
             "IPC_COMMAND_FORBIDDEN",
@@ -1247,8 +1355,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_commands_and_accepts_all_24_allowlisted_commands() {
-        assert_eq!(ALLOWED_COMMANDS.len(), 24);
+    fn rejects_unknown_commands_and_accepts_all_30_allowlisted_commands() {
+        assert_eq!(ALLOWED_COMMANDS.len(), 30);
 
         for bad_cmd in [
             "shell.exec",
@@ -1266,7 +1374,7 @@ mod tests {
             assert_eq!(err.code, "IPC_COMMAND_FORBIDDEN", "unknown command must fail: {bad_cmd}");
         }
 
-        // All 24 allowlisted commands succeed with valid payloads.
+        // All 30 allowlisted commands succeed with valid payloads.
         let valid_cases: Vec<(&str, Value)> = vec![
             ("paths.get", json!({})),
             ("paths.migrate", json!({ "target": "dataDir", "newPath": r"D:\LinxiqData" })),
@@ -1302,8 +1410,17 @@ mod tests {
             ("api.request", json!({ "method": "GET", "path": "/api/v1/auth/me" })),
             ("native.openRemote", json!({ "deviceId": "dev_123", "mode": "desktop" })),
             ("native.openFolder", json!({ "target": "driveDir" })),
+            ("browsers.list", json!({})),
+            ("browsers.action", json!({ "op": "installExtension", "brand": "chrome" })),
+            ("browsers.action", json!({ "op": "agentOpen", "name": "work-browser" })),
+            ("agentSetup.get", json!({})),
+            ("agentSetup.action", json!({ "op": "setup", "agents": ["claude-code"] })),
+            ("agentSetup.action", json!({ "op": "setAuto", "enabled": true })),
+            ("canvas.get", json!({})),
+            ("canvas.action", json!({ "op": "closeUnpinned" })),
+            ("canvas.action", json!({ "op": "setEnabled", "enabled": false })),
         ];
-        assert_eq!(valid_cases.len(), 24);
+        assert_eq!(valid_cases.len(), 33);
         for (cmd, payload) in valid_cases {
             let body = envelope(cmd, payload);
             let validated = validate_ipc_request("http://linxiq.local/", TEST_WIN_ORIGIN, TEST_NONCE, &body)
@@ -1317,6 +1434,19 @@ mod tests {
             let invalid = envelope("system.setToolPermissions", payload);
             let err = validate_ipc_request("http://linxiq.local/", TEST_WIN_ORIGIN, TEST_NONCE, &invalid).unwrap_err().1;
             assert_eq!(err.code, "INVALID_PAYLOAD");
+        }
+        for (cmd, payload) in [
+            ("browsers.list", json!({ "extra": 1 })),
+            ("browsers.action", json!({ "op": "unknown" })),
+            ("browsers.action", json!({ "op": "agentOpen" })),
+            ("agentSetup.action", json!({ "op": "setAuto" })),
+            ("agentSetup.action", json!({ "op": "shell", "command": "id" })),
+            ("canvas.action", json!({ "op": "setEnabled" })),
+            ("canvas.action", json!({ "op": "allowAgent" })),
+        ] {
+            let invalid = envelope(cmd, payload);
+            let err = validate_ipc_request("http://linxiq.local/", TEST_WIN_ORIGIN, TEST_NONCE, &invalid).unwrap_err().1;
+            assert_eq!(err.code, "INVALID_PAYLOAD", "invalid payload must fail for {cmd}");
         }
     }
 

@@ -2,7 +2,7 @@
  * Linxiq 1.0 System WebView Shell Host & Privilege Bridge (M3.7, §3.5).
  *
  * Manages the `linxiq-webview` (WebView2 / WKWebView / WebKitGTK) process and dispatches
- * the frozen 24-command local privilege bridge allowlist with defense-in-depth schema
+ * the frozen 30-command local privilege bridge allowlist with defense-in-depth schema
  * validation matching `webview-shell/src/security.rs` and `src/contracts/webview-ipc.ts`.
  */
 import { existsSync } from 'node:fs'
@@ -41,6 +41,12 @@ export const ALLOWED_IPC_COMMANDS = Object.freeze([
   'api.request',
   'native.openRemote',
   'native.openFolder',
+  'browsers.list',
+  'browsers.action',
+  'agentSetup.get',
+  'agentSetup.action',
+  'canvas.get',
+  'canvas.action',
 ])
 
 const ALLOWED_SET = new Set(ALLOWED_IPC_COMMANDS)
@@ -305,13 +311,87 @@ export function validateIpcCommandPayload(command, payload = {}) {
       if (!['screen-recording', 'accessibility'].includes(payload.pane)) throw ipcErr('INVALID_PAYLOAD', 'Invalid macOS privacy pane')
       return { pane: payload.pane }
     }
+    case 'browsers.list':
+      assertOnlyKeys(payload, [])
+      return {}
+    case 'browsers.action': {
+      assertOnlyKeys(payload, ['op', 'brand', 'profile', 'folder', 'name', 'network'])
+      const ops = new Set(['installExtension', 'adopt', 'agentCreate', 'agentOpen', 'agentStop', 'agentSwitchIp', 'agentKeepalive', 'agentRemove'])
+      if (typeof payload.op !== 'string' || !ops.has(payload.op)) throw ipcErr('INVALID_PAYLOAD', 'Invalid browsers.action op')
+      const out = { op: payload.op }
+      if (payload.brand !== undefined) {
+        if (typeof payload.brand !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/.test(payload.brand)) throw ipcErr('INVALID_PAYLOAD', 'Invalid browser brand')
+        out.brand = payload.brand
+      }
+      if (payload.profile !== undefined) {
+        if (typeof payload.profile !== 'string' || !payload.profile || payload.profile.length > 128 || /[\x00-\x1f\x7f]/.test(payload.profile)) throw ipcErr('INVALID_PAYLOAD', 'Invalid profile')
+        out.profile = payload.profile
+      }
+      if (payload.folder !== undefined) {
+        if (typeof payload.folder !== 'string' || !payload.folder || payload.folder.length > 1024 || /[\x00\r\n]/.test(payload.folder)) throw ipcErr('INVALID_PAYLOAD', 'Invalid folder')
+        out.folder = payload.folder
+      }
+      if (payload.name !== undefined) {
+        if (typeof payload.name !== 'string' || !payload.name.trim() || payload.name.length > 64 || /[\x00-\x1f\x7f]/.test(payload.name)) throw ipcErr('INVALID_PAYLOAD', 'Invalid name')
+        out.name = payload.name
+      }
+      if (payload.network !== undefined) {
+        if (!payload.network || typeof payload.network !== 'object' || Array.isArray(payload.network) || Buffer.byteLength(JSON.stringify(payload.network) ?? '', 'utf8') > 4096) throw ipcErr('INVALID_PAYLOAD', 'Invalid network')
+        out.network = payload.network
+      }
+      if (payload.op === 'installExtension' && !out.brand) throw ipcErr('INVALID_PAYLOAD', 'brand is required for installExtension')
+      if (payload.op === 'adopt' && (!out.brand || !out.profile || !out.folder)) throw ipcErr('INVALID_PAYLOAD', 'brand, profile and folder are required for adopt')
+      if (['agentCreate', 'agentOpen', 'agentStop', 'agentSwitchIp', 'agentKeepalive', 'agentRemove'].includes(payload.op) && !out.name) throw ipcErr('INVALID_PAYLOAD', 'name is required')
+      return out
+    }
+    case 'agentSetup.get':
+      assertOnlyKeys(payload, [])
+      return {}
+    case 'agentSetup.action': {
+      assertOnlyKeys(payload, ['op', 'agents', 'mcpOnly', 'skillsOnly', 'enabled'])
+      if (!['list', 'setup', 'remove', 'setAuto', 'autoNow'].includes(payload.op)) throw ipcErr('INVALID_PAYLOAD', 'Invalid agentSetup.action op')
+      const out = { op: payload.op }
+      if (payload.agents !== undefined) {
+        if (!Array.isArray(payload.agents) || payload.agents.length > 32 || payload.agents.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(id))) throw ipcErr('INVALID_PAYLOAD', 'Invalid agents list')
+        out.agents = [...new Set(payload.agents)]
+      }
+      for (const key of ['mcpOnly', 'skillsOnly', 'enabled']) {
+        if (payload[key] !== undefined) {
+          if (typeof payload[key] !== 'boolean') throw ipcErr('INVALID_PAYLOAD', `${key} must be boolean`)
+          out[key] = payload[key]
+        }
+      }
+      if (out.op === 'setAuto' && out.enabled === undefined) throw ipcErr('INVALID_PAYLOAD', 'enabled is required for setAuto')
+      return out
+    }
+    case 'canvas.get':
+      assertOnlyKeys(payload, [])
+      return {}
+    case 'canvas.action': {
+      assertOnlyKeys(payload, ['op', 'enabled', 'owner', 'name', 'gadget', 'id'])
+      if (!['setEnabled', 'closeUnpinned', 'closeAll', 'allowAgent', 'refuse', 'restore'].includes(payload.op)) throw ipcErr('INVALID_PAYLOAD', 'Invalid canvas.action op')
+      const out = { op: payload.op }
+      if (payload.enabled !== undefined) {
+        if (typeof payload.enabled !== 'boolean') throw ipcErr('INVALID_PAYLOAD', 'enabled must be boolean')
+        out.enabled = payload.enabled
+      }
+      if (out.op === 'setEnabled' && out.enabled === undefined) throw ipcErr('INVALID_PAYLOAD', 'enabled is required for setEnabled')
+      for (const [key, max] of [['owner', 128], ['name', 64], ['gadget', 64], ['id', 64]]) {
+        if (payload[key] !== undefined) {
+          if (typeof payload[key] !== 'string' || !payload[key] || payload[key].length > max || /[\x00-\x1f\x7f]/.test(payload[key])) throw ipcErr('INVALID_PAYLOAD', `Invalid ${key}`)
+          out[key] = payload[key]
+        }
+      }
+      if ((out.op === 'allowAgent' || out.op === 'refuse') && !out.owner) throw ipcErr('INVALID_PAYLOAD', 'owner is required')
+      return out
+    }
     default:
       throw ipcErr('IPC_COMMAND_FORBIDDEN', `Command is not allowlisted: ${command}`)
   }
 }
 
 /**
- * Create the daemon-side dispatcher for the 24 WebView privilege bridge commands.
+ * Create the daemon-side dispatcher for the 30 WebView privilege bridge commands.
  */
 export function createWebViewIpcDispatcher({
   settings,
@@ -320,6 +400,9 @@ export function createWebViewIpcDispatcher({
   getMcpPort = () => null,
   getPluginHost = () => null,
   getDriveEngine = () => null,
+  browsers = null,
+  agentSetup = null,
+  canvas = null,
   openExternalUrl,
   apiRequest,
   openRemote,
@@ -516,6 +599,24 @@ export function createWebViewIpcDispatcher({
         await openFolder(payload.target)
         return { opened: true }
       }
+      case 'browsers.list':
+        if (!browsers?.list) throw ipcErr('UNAVAILABLE', 'Browser service unavailable')
+        return browsers.list()
+      case 'browsers.action':
+        if (!browsers?.action) throw ipcErr('UNAVAILABLE', 'Browser service unavailable')
+        return browsers.action(payload)
+      case 'agentSetup.get':
+        if (!agentSetup?.get) throw ipcErr('UNAVAILABLE', 'Agent onboarding unavailable')
+        return agentSetup.get()
+      case 'agentSetup.action':
+        if (!agentSetup?.action) throw ipcErr('UNAVAILABLE', 'Agent onboarding unavailable')
+        return agentSetup.action(payload)
+      case 'canvas.get':
+        if (!canvas?.get) throw ipcErr('UNAVAILABLE', 'Canvas unavailable')
+        return canvas.get()
+      case 'canvas.action':
+        if (!canvas?.action) throw ipcErr('UNAVAILABLE', 'Canvas unavailable')
+        return canvas.action(payload)
       default:
         throw ipcErr('IPC_COMMAND_FORBIDDEN', `Command is not allowlisted: ${command}`)
     }

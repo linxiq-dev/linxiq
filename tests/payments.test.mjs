@@ -83,14 +83,23 @@ test('an amount nobody could read is said so', () => {
   assert.deepEqual(siteCalled('https://taobao.com.evil.example/x'), { host: 'taobao.com.evil.example', name: 'taobao.com.evil.example' })
 })
 
-test('a Server from before pictures is asked without them', async () => {
+test('payment confirmations use 1.0 payment_confirm authorization schema and never send raw shot top-level', async () => {
   const bodies = []
   const confirm = createConfirm({ server: () => 'https://linxiq.example', token: async () => 't', fetch: async (url, { method, body } = {}) => {
-    if (method === 'POST') { const sent = JSON.parse(body); bodies.push(sent); if (sent.shot || sent.technical) return Response.json({ error: { code: 'INVALID_MESSAGE' } }, { status: 400 }); return Response.json({ id: 'a-1' }) }
-    return Response.json({ status: 'allowed', by: 'me@example.test' })
+    if (method === 'POST') {
+      const sent = JSON.parse(body)
+      bodies.push(sent)
+      return Response.json({ authorization: { id: 'a-1', status: 'pending', expiresAt: Date.now() + 600000 } })
+    }
+    return Response.json({ authorization: { id: 'a-1', status: 'approved', decidedAt: 1 } })
   } })
   assert.equal((await confirm({ kind: 'payment', title: 't', details: ['d'], shot: '/9j/x', technical: 'code' })).allowed, true)
-  assert.deepEqual(bodies.map(body => Object.keys(body).sort().join()), ['details,kind,shot,technical,title', 'details,kind,title'])
+  assert.equal(bodies.length, 1)
+  assert.equal(bodies[0].kind, 'payment_confirm')
+  assert.equal(bodies[0].shot, undefined)
+  assert.equal(typeof bodies[0].idempotencyKey, 'string')
+  assert.equal(typeof bodies[0].scope.summary, 'string')
+  for (const k of Object.keys(bodies[0])) assert.ok(['kind', 'idempotencyKey', 'ttlMs', 'scope', 'agentLabel'].includes(k), `unexpected top-level key ${k}`)
 })
 
 test('the browser asks over the call that clicks; a call that cannot pay is refused', async t => {

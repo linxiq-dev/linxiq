@@ -2,20 +2,29 @@ import { PassThrough } from 'node:stream'
 import { linesOf } from './lines.js'
 import { serveLocalMcp } from './local-mcp.js'
 
+const DEFAULT_ALLOWED_TOOLS = Object.freeze([
+  'link_devices', 'link_computer', 'link_command', 'link_files', 'link_browser', 'link_browser_profiles',
+  'link_assist', 'link_preview', 'link_feedback', 'link_flows', 'link_secrets', 'link_services',
+  'link_canvas', 'link_plugin_events',
+])
+const RETIRED_TOOLS = new Set(['link_conventions', 'link_ssh', 'link_agent', 'link_jev', 'link_mcp_hub'])
+const DEVICE_TOOL_NAME = /^link_[a-z][a-z0-9_]{1,127}$/
+
+/** Pure tool permission rule shared by list/call (explicit allowedTools replaces the default allowlist). */
+export function isMcpDeviceToolPermitted(name, allowedTools) {
+  if (allowedTools) return new Set(allowedTools).has(name)
+  return DEFAULT_ALLOWED_TOOLS.includes(name) || (typeof name === 'string' && DEVICE_TOOL_NAME.test(name) && !RETIRED_TOOLS.has(name))
+}
+
 /**
  * The retained account-device tools inside the sole 1.0 MCP gateway.
  *
  * Each gateway session gets the existing local-MCP state machine (operator/task state, browser resume,
- * request-ID deduplication and OWN_UI enforcement), without exposing its retired CLI or canvas surface.
+ * request-ID deduplication and OWN_UI enforcement), without exposing retired legacy surfaces.
  * The gateway owns HTTP security, cloud-drive context and the new v1 storage/vault tools.
  */
 export function createMcpDeviceTools({ controller, version, masterName, masterId, previewFactory, allowedTools } = {}) {
-  const allowed = new Set(allowedTools ?? [
-    'link_devices', 'link_computer', 'link_command', 'link_files', 'link_browser', 'link_browser_profiles',
-    'link_assist', 'link_preview', 'link_feedback', 'link_flows', 'link_secrets', 'link_services',
-  ])
-  const retired = new Set(['link_canvas', 'link_conventions', 'link_ssh', 'link_agent', 'link_jev', 'link_mcp_hub'])
-  const permitted = name => allowed.has(name) || (!allowedTools && typeof name === 'string' && /^link_[a-z][a-z0-9_]{1,127}$/.test(name) && !retired.has(name))
+  const permitted = name => isMcpDeviceToolPermitted(name, allowedTools)
   const sessions = new Map()
   const listeners = new Set()
 
@@ -23,6 +32,30 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     const input = new PassThrough(), output = new PassThrough()
     const pending = new Map(), calls = new Map()
     let nextId = 0, closed = false
+    let refreshTimer = null, lastToolNames = null, refreshScheduled = false
+    const permittedTools = listed => (listed?.tools ?? []).filter(tool => permitted(tool?.name))
+    const namesOf = tools => new Set(tools.map(tool => tool?.name).filter(name => typeof name === 'string'))
+    const sameNames = (a, b) => !!a && a.size === b.size && [...b].every(name => a.has(name))
+    const scheduleInitialRefresh = () => {
+      if (refreshScheduled || closed) return
+      refreshScheduled = true
+      // Cold-start discovery can return a partial first list; re-list once shortly after in case list_changed was missed.
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null
+        if (closed) return
+        request('tools/list', {}).then(listed => {
+          if (closed) return
+          const nextNames = namesOf(permittedTools(listed))
+          const changed = !sameNames(lastToolNames, nextNames)
+          lastToolNames = nextNames
+          if (changed) {
+            const message = { jsonrpc: '2.0', method: 'notifications/tools/list_changed', params: {} }
+            for (const listener of listeners) listener(sessionId, message)
+          }
+        }).catch(() => {})
+      }, 4_000)
+      refreshTimer.unref?.()
+    }
     const sessionController = { ...controller, agentName: agentLabel }
     // Resource subscriptions are shared by the gateway's one account controller,
     // but each MCP session remains a distinct holder and notification recipient.
@@ -70,6 +103,13 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     })
     const session = {
       request,
+      async list() {
+        const listed = await request('tools/list', {})
+        const tools = permittedTools(listed)
+        lastToolNames = namesOf(tools)
+        scheduleInitialRefresh()
+        return tools
+      },
       requestFor(method, params, requestId) {
         const innerId = `gateway-${++nextId}`
         if (requestId !== undefined) calls.set(requestId, innerId)
@@ -86,6 +126,7 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       async close() {
         if (closed) return
         closed = true
+        if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null }
         input.end()
         try { await served } finally {
           preview?.close()
@@ -120,8 +161,7 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     onNotification(listener) { listeners.add(listener); return () => listeners.delete(listener) },
     async list(sessionId, agentLabel) {
       const session = await get(sessionId, agentLabel)
-      const listed = await session.request('tools/list', {})
-      return (listed?.tools ?? []).filter(tool => permitted(tool?.name))
+      return session.list()
     },
     async call(sessionId, agentLabel, name, args, { requestId } = {}) {
       if (!permitted(name)) throw Object.assign(new Error(`Tool is not available in the 1.0 gateway: ${name}`), { code: 'METHOD_NOT_FOUND' })

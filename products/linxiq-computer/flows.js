@@ -19,6 +19,7 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { bindParams, checkFlow, describeStep, FLOW_CONFIRM_MS, siteOf } from '../linxiq-browser/src/flow.js'
+import { createFlowRunner } from './flow-runner.js'
 import { looksSecret } from './vault-secrets.js'
 import { asks, siteCalled } from './site-names.js'
 
@@ -94,12 +95,40 @@ export function validateCloudFlow(flow) {
   }
 }
 
+const isFlowConflict = error => Boolean(error) && typeof error === 'object' && (
+  error.status === 409 || error.statusCode === 409 ||
+  error.code === 'CONFLICT' || (typeof error.code === 'string' && error.code.endsWith('_CONFLICT')) ||
+  error.conflict === true
+)
+
+/** Normalize 409 / optimistic-lock failures to an explicit CONFLICT error; never auto-overwrite. */
+const toFlowConflictError = error => {
+  const details = error?.details && typeof error.details === 'object' ? error.details : {}
+  const currentRev = details.currentRev ?? error?.currentRev ?? details.rev
+  const rawCode = typeof error?.code === 'string' ? error.code : ''
+  const code = rawCode.endsWith('CONFLICT') ? rawCode : 'CONFLICT'
+  const wrapped = new Error(error?.message && error.message !== '409 CONFLICT' ? error.message : '流程版本冲突（409 CONFLICT）：baseRev 已过期，未覆盖云端数据，请重新读取后再操作')
+  return Object.assign(wrapped, {
+    status: 409,
+    code,
+    ...(currentRev !== undefined ? { currentRev } : {}),
+    details,
+    cause: error,
+  })
+}
+
 /**
  * Cloud-synced Flow Store client (`/api/v1/flows`, private & team only, `baseRev` conflict-stop).
+ * Methods: `list`, `get`, `save`, `delete` (alias `remove`), `runFlow(flowOrId, opts)` / `run`.
  */
-export function createCloudFlowClient({ api, cacheFile, resolveSecret, executeStep }) {
+export function createCloudFlowClient({ api, cacheFile, resolveSecret, executeStep, executeTool, runner, confirmStep, sleep, log } = {}) {
   const readCache = () => {
     try { return JSON.parse(readFileSync(cacheFile, 'utf8')) } catch { return { flows: {} } }
+  }
+  const mutableCache = () => {
+    const cache = readCache()
+    if (!cache || typeof cache !== 'object' || !cache.flows || typeof cache.flows !== 'object') return { flows: {} }
+    return cache
   }
   const writeCache = doc => {
     if (!cacheFile) return
@@ -107,57 +136,123 @@ export function createCloudFlowClient({ api, cacheFile, resolveSecret, executeSt
     writeFileAtomic(cacheFile, JSON.stringify(doc, null, 2) + '\n', 0o600)
   }
 
-  return {
-    async list({ visibility, teamId } = {}) {
-      const qs = new URLSearchParams()
-      if (visibility) qs.set('visibility', visibility)
-      if (teamId) qs.set('teamId', teamId)
-      const res = await api('GET', `/api/v1/flows${qs.size ? `?${qs}` : ''}`)
-      const items = Array.isArray(res?.items) ? res.items : []
-      const cache = readCache()
-      for (const item of items) cache.flows[item.id] = item
-      writeCache(cache)
-      return items
-    },
+  const apiCall = async (method, path, body) => {
+    if (typeof api !== 'function') throw Object.assign(new Error('云端流程接口未配置（api 缺失）'), { code: 'FLOW_API_MISSING' })
+    let res
+    try {
+      res = await api(method, path, body)
+    } catch (error) {
+      if (isFlowConflict(error)) throw toFlowConflictError(error)
+      throw error
+    }
+    // Tolerate adapters that resolve with an error envelope instead of throwing on HTTP 409.
+    if (res && typeof res === 'object' && (isFlowConflict(res) || (res.ok === false && res.error && isFlowConflict(res.error)))) {
+      throw toFlowConflictError(res.error ? Object.assign(new Error(res.error.message || 'CONFLICT'), { ...res.error, status: res.status ?? res.error.status ?? 409 }) : res)
+    }
+    return res
+  }
 
-    async get(flowId) {
-      const res = await api('GET', `/api/v1/flows/${encodeURIComponent(flowId)}`)
-      const item = res?.flow ?? res
-      const cache = readCache()
-      cache.flows[item.id] = item
-      writeCache(cache)
-      return item
-    },
+  let fallbackRunner
+  const runViaRunner = (flow, opts) => {
+    if (typeof runner === 'function') return runner(flow, opts)
+    if (runner && typeof runner.runFlow === 'function') return runner.runFlow(flow, opts)
+    if (!fallbackRunner) {
+      const bridgedTool = executeTool ?? (typeof executeStep === 'function'
+        ? req => executeStep({ index: 0, device: req.device, tool: req.tool, args: req.args, params: opts?.params ?? {} })
+        : undefined)
+      fallbackRunner = createFlowRunner({ executeTool: bridgedTool, resolveSecret, confirmStep, sleep, log })
+    }
+    return fallbackRunner.runFlow(flow, opts)
+  }
 
-    async save(flow, { id, baseRev } = {}) {
-      const validated = validateCloudFlow(flow)
-      // Match server.ts createFlowSchema.strict() (no baseRev on POST) and updateFlowSchema.strict() (baseRev >= 1 on PUT)
-      const body = id
-        ? { ...validated, baseRev: baseRev ?? flow.baseRev ?? flow.rev ?? 1 }
-        : { ...validated }
-      const res = id
-        ? await api('PUT', `/api/v1/flows/${encodeURIComponent(id)}`, body)
-        : await api('POST', '/api/v1/flows', body)
-      const saved = res?.flow ?? res
-      const cache = readCache()
-      cache.flows[saved.id] = saved
-      writeCache(cache)
-      return saved
-    },
+  const listFlows = async ({ visibility, teamId } = {}) => {
+    const qs = new URLSearchParams()
+    if (visibility) qs.set('visibility', visibility)
+    if (teamId) qs.set('teamId', teamId)
+    const res = await apiCall('GET', `/api/v1/flows${qs.size ? `?${qs}` : ''}`)
+    const items = Array.isArray(res?.items) ? res.items : []
+    const cache = mutableCache()
+    for (const item of items) cache.flows[item.id] = item
+    writeCache(cache)
+    return items
+  }
 
-    async remove(flowId, { baseRev } = {}) {
-      const qs = baseRev !== undefined ? `?baseRev=${encodeURIComponent(String(baseRev))}` : ''
-      const res = await api('DELETE', `/api/v1/flows/${encodeURIComponent(flowId)}${qs}`)
-      const cache = readCache()
-      delete cache.flows[flowId]
-      writeCache(cache)
-      return res
-    },
+  const getFlow = async flowId => {
+    const res = await apiCall('GET', `/api/v1/flows/${encodeURIComponent(flowId)}`)
+    const item = res?.flow ?? res
+    const cache = mutableCache()
+    cache.flows[item.id] = item
+    writeCache(cache)
+    return item
+  }
 
-    /** Execute a cross-device flow, resolving `{{secret:NAME}}` locally per step without leaking plaintext. */
-    async run(flowId, { params = {} } = {}) {
-      const flow = await this.get(flowId).catch(() => readCache().flows[flowId])
-      if (!flow) throw Object.assign(new Error(`Flow not found: ${flowId}`), { code: 'FLOW_NOT_FOUND' })
+  const loadFlow = async flowId => {
+    const flow = await getFlow(flowId).catch(() => mutableCache().flows[flowId])
+    if (!flow) throw Object.assign(new Error(`Flow not found: ${flowId}`), { code: 'FLOW_NOT_FOUND' })
+    return flow
+  }
+
+  const saveFlow = async (flow, { id, baseRev, rev } = {}) => {
+    const validated = validateCloudFlow(flow)
+    // Match server.ts createFlowSchema.strict() (no baseRev on POST) and updateFlowSchema.strict() (baseRev >= 1 on PUT).
+    // Never auto-merge or retry on 409: a stale baseRev surfaces as CONFLICT to the caller.
+    const body = id
+      ? { ...validated, baseRev: baseRev ?? rev ?? flow.baseRev ?? flow.rev ?? 1 }
+      : { ...validated }
+    const res = id
+      ? await apiCall('PUT', `/api/v1/flows/${encodeURIComponent(id)}`, body)
+      : await apiCall('POST', '/api/v1/flows', body)
+    const saved = res?.flow ?? res
+    const cache = mutableCache()
+    cache.flows[saved.id] = saved
+    writeCache(cache)
+    return saved
+  }
+
+  const removeFlow = async (flowId, { baseRev, rev } = {}) => {
+    const expectedRev = baseRev ?? rev
+    const qs = expectedRev !== undefined ? `?baseRev=${encodeURIComponent(String(expectedRev))}` : ''
+    const res = await apiCall('DELETE', `/api/v1/flows/${encodeURIComponent(flowId)}${qs}`)
+    const cache = mutableCache()
+    delete cache.flows[flowId]
+    writeCache(cache)
+    return res
+  }
+
+  /** Run the cross-device engine on a flow object, a flow ID, or `{ id, params, signal, caller, onStep }`. */
+  const runFlowEngine = async (flowOrId, opts = {}) => {
+    let flow = null
+    let runOpts = { ...opts }
+    if (flowOrId && typeof flowOrId === 'object') {
+      const hasInlineSteps = flowOrId.steps !== undefined || flowOrId.stepsJson !== undefined || flowOrId.steps_json !== undefined
+      if (hasInlineSteps) {
+        flow = flowOrId
+      } else if (flowOrId.flow && typeof flowOrId.flow === 'object' && !flowOrId.id) {
+        flow = flowOrId.flow
+        if (!runOpts.params && flowOrId.params && !Array.isArray(flowOrId.params)) runOpts.params = flowOrId.params
+      } else if (flowOrId.id) {
+        const { id, op: _op, ...rest } = flowOrId
+        runOpts = { ...rest, ...opts }
+        flow = await loadFlow(id)
+      }
+    } else if (typeof flowOrId === 'string' && flowOrId) {
+      flow = await loadFlow(flowOrId)
+    }
+    if (!flow) throw Object.assign(new Error('INVALID_FLOW：runFlow 需要流程对象或流程 id'), { code: 'INVALID_FLOW' })
+    const { params = {}, signal, caller, onStep } = runOpts
+    const runtimeParams = params && typeof params === 'object' && !Array.isArray(params) ? params : {}
+    const result = await runViaRunner(flow, { params: runtimeParams, signal, caller, onStep })
+    return { ...result, flowId: flow.id, ...(flow.rev !== undefined ? { rev: flow.rev } : {}) }
+  }
+
+  /** Execute a cross-device flow, resolving `{{secret:NAME}}` locally per step without leaking plaintext. */
+  const run = async (flowOrId, opts = {}) => {
+    // Backward compatibility: legacy `executeStep` callback when the new runner is not wired.
+    if (typeof executeStep === 'function' && !runner && !executeTool) {
+      const isRequest = flowOrId && typeof flowOrId === 'object'
+      const flowId = isRequest ? flowOrId.id : flowOrId
+      const params = isRequest && flowOrId.params && !Array.isArray(flowOrId.params) ? flowOrId.params : opts.params ?? {}
+      const flow = await loadFlow(flowId)
       const results = []
       for (let i = 0; i < flow.steps.length; i++) {
         const rawStep = flow.steps[i]
@@ -174,7 +269,18 @@ export function createCloudFlowClient({ api, cacheFile, resolveSecret, executeSt
         results.push({ index: i, tool: rawStep.tool ?? 'browser', device: rawStep.device ?? 'local', ok: outcome?.ok !== false, outcome })
       }
       return { flowId: flow.id, rev: flow.rev, stepsExecuted: results.length, results }
-    },
+    }
+    return runFlowEngine(flowOrId, opts)
+  }
+
+  return {
+    list: listFlows,
+    get: getFlow,
+    save: saveFlow,
+    remove: removeFlow,
+    delete: removeFlow,
+    runFlow: runFlowEngine,
+    run,
   }
 }
 
