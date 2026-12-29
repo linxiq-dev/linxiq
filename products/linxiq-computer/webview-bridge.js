@@ -2,8 +2,8 @@
  * Linxiq 1.0 System WebView Shell Host & Privilege Bridge (M3.7, §3.5).
  *
  * Manages the `linxiq-webview` (WebView2 / WKWebView / WebKitGTK) process and dispatches
- * the frozen 30-command local privilege bridge allowlist with defense-in-depth schema
- * validation matching `webview-shell/src/security.rs` and `src/contracts/webview-ipc.ts`.
+ * the frozen 33-command local privilege bridge allowlist with defense-in-depth schema
+ * validation matching `webview-shell/src/security.rs` and remote-server `contracts/webview-ipc.ts`.
  */
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -26,6 +26,9 @@ export const ALLOWED_IPC_COMMANDS = Object.freeze([
   'context.setInjectPaths',
   'plugins.listLocal',
   'plugins.action',
+  'plugins.settingsGet',
+  'plugins.settingsSet',
+  'plugins.settingsPoll',
   'storage.getConflicts',
   'storage.resolveConflict',
   'daemon.status',
@@ -180,6 +183,39 @@ function validateVaultMeta(raw = {}) {
   return out
 }
 
+function isSettingsToken(value) {
+  return typeof value === 'string' && value.length >= 1 && value.length <= 256
+    && !/[\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\ufeff]/u.test(value)
+}
+
+/** Full plugin settings change (host `linxiq:` items and the plugin's own keys alike). */
+export function validatePluginSettingsChange(change) {
+  if (!change || typeof change !== 'object' || Array.isArray(change)) {
+    throw ipcErr('INVALID_PAYLOAD', 'settingsSet.change must be an object')
+  }
+  assertOnlyKeys(change, ['key', 'value', 'action'])
+  if (change.key !== undefined && !isSettingsToken(change.key)) {
+    throw ipcErr('INVALID_PAYLOAD', 'settingsSet.change.key must be a non-whitespace string of 1..256 characters')
+  }
+  if (change.action !== undefined && !isSettingsToken(change.action)) {
+    throw ipcErr('INVALID_PAYLOAD', 'settingsSet.change.action must be a non-whitespace string of 1..256 characters')
+  }
+  if (change.key === undefined && change.action === undefined) {
+    throw ipcErr('INVALID_PAYLOAD', 'settingsSet.change requires key or action')
+  }
+  const out = {}
+  if (change.key !== undefined) out.key = change.key
+  if (change.action !== undefined) out.action = change.action
+  if (change.value !== undefined) {
+    const v = change.value
+    if (!['boolean', 'string', 'number'].includes(typeof v) || (typeof v === 'number' && !Number.isFinite(v)) || (typeof v === 'string' && v.length > 512)) {
+      throw ipcErr('INVALID_PAYLOAD', 'settingsSet.change.value must be a boolean, finite number, or string of at most 512 characters')
+    }
+    out.value = v
+  }
+  return out
+}
+
 export function validateIpcCommandPayload(command, payload = {}) {
   if (typeof command !== 'string' || !ALLOWED_SET.has(command)) {
     throw ipcErr('IPC_COMMAND_FORBIDDEN', `Command is not allowlisted: ${String(command)}`)
@@ -254,6 +290,21 @@ export function validateIpcCommandPayload(command, payload = {}) {
         out.clearData = payload.clearData
       }
       return out
+    }
+    case 'plugins.settingsGet':
+    case 'plugins.settingsPoll': {
+      assertOnlyKeys(payload, ['id'])
+      if (typeof payload.id !== 'string' || !PLUGIN_ID_RE.test(payload.id)) {
+        throw ipcErr('INVALID_PAYLOAD', 'Invalid plugin id')
+      }
+      return { id: payload.id }
+    }
+    case 'plugins.settingsSet': {
+      assertOnlyKeys(payload, ['id', 'change'])
+      if (typeof payload.id !== 'string' || !PLUGIN_ID_RE.test(payload.id)) {
+        throw ipcErr('INVALID_PAYLOAD', 'Invalid plugin id')
+      }
+      return { id: payload.id, change: validatePluginSettingsChange(payload.change) }
     }
     case 'storage.resolveConflict': {
       assertOnlyKeys(payload, ['path', 'resolution'])
@@ -488,6 +539,25 @@ export function createWebViewIpcDispatcher({
             ...(payload.packageUrl ? { packageUrl: payload.packageUrl } : {}),
             ...(payload.clearData !== undefined ? { clearData: payload.clearData } : {}),
           },
+        })
+      }
+      case 'plugins.settingsGet':
+      case 'plugins.settingsPoll':
+      case 'plugins.settingsSet': {
+        const host = getPluginHost?.()
+        if (!host || typeof host.owner !== 'function') throw ipcErr('UNAVAILABLE', 'Plugin settings host unavailable')
+        // Event receivers shown on the page come from the daemon's real peer list, never from the page payload.
+        const peersResult = await host.owner({ action: 'peers' }).catch(() => null)
+        const peers = (Array.isArray(peersResult) ? peersResult : (Array.isArray(peersResult?.items) ? peersResult.items : []))
+          .filter(item => item && typeof item.id === 'string' && item.id.length > 0)
+          .slice(0, 256)
+          .map(item => ({ id: item.id, name: typeof item.name === 'string' ? item.name : item.id }))
+        const action = command === 'plugins.settingsSet' ? 'settingsSet' : 'settingsGet'
+        return host.owner({
+          action,
+          params: action === 'settingsSet'
+            ? { id: payload.id, change: payload.change, context: { peers } }
+            : { id: payload.id, context: { peers } },
         })
       }
       case 'storage.getConflicts': {

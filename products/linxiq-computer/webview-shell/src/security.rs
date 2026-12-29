@@ -1,4 +1,4 @@
-//! Security policy, origin isolation, constant-time nonce verification, strict 30-command IPC
+//! Security policy, origin isolation, constant-time nonce verification, strict 33-command IPC
 //! allowlist, and per-command schema validation for `linxiq-webview-shell` (§3.5, M3.7).
 
 use serde_json::{json, Map, Value};
@@ -13,8 +13,8 @@ pub const BRIDGE_VERSION: &str = "1.0";
 /// Strict CSP applied to every response served over the isolated local origin.
 pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https: http://127.0.0.1:*; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
-/// Complete frozen 30-command allowlist (zero arbitrary shell/fs/eval).
-pub const ALLOWED_COMMANDS: [&str; 30] = [
+/// Complete frozen 33-command allowlist (zero arbitrary shell/fs/eval).
+pub const ALLOWED_COMMANDS: [&str; 33] = [
     "paths.get",
     "paths.migrate",
     "autostart.get",
@@ -24,6 +24,9 @@ pub const ALLOWED_COMMANDS: [&str; 30] = [
     "context.setInjectPaths",
     "plugins.listLocal",
     "plugins.action",
+    "plugins.settingsGet",
+    "plugins.settingsSet",
+    "plugins.settingsPoll",
     "storage.getConflicts",
     "storage.resolveConflict",
     "daemon.status",
@@ -525,6 +528,41 @@ fn validate_command_payload(
             }
             Ok(Value::Object(normalized))
         }
+        "plugins.settingsGet" | "plugins.settingsPoll" => {
+            require_only_keys(obj, &["id"])?;
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| is_valid_plugin_id(s))
+                .ok_or_else(|| {
+                    IpcError::new(
+                        "INVALID_PAYLOAD",
+                        "plugins.settings id must match ^[a-z][a-z0-9-]{0,63}$",
+                    )
+                })?;
+            Ok(json!({ "id": id }))
+        }
+        "plugins.settingsSet" => {
+            require_only_keys(obj, &["id", "change"])?;
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| is_valid_plugin_id(s))
+                .ok_or_else(|| {
+                    IpcError::new(
+                        "INVALID_PAYLOAD",
+                        "plugins.settingsSet.id must match ^[a-z][a-z0-9-]{0,63}$",
+                    )
+                })?;
+            let change = obj
+                .get("change")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    IpcError::new("INVALID_PAYLOAD", "plugins.settingsSet.change must be an object")
+                })?;
+            let validated_change = validate_settings_change(change)?;
+            Ok(json!({ "id": id, "change": validated_change }))
+        }
         "storage.resolveConflict" => {
             require_only_keys(obj, &["path", "resolution"])?;
             let raw_path = obj
@@ -869,6 +907,52 @@ pub fn validate_api_path(raw: &str) -> Result<String, IpcError> {
     }
     percent_decode_api(query)?;
     Ok(raw.to_owned())
+}
+
+fn is_valid_settings_token(value: &str) -> bool {
+    if value.is_empty() || value.chars().count() > 256 {
+        return false;
+    }
+    !value.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{feff}')
+    })
+}
+
+fn validate_settings_change(obj: &Map<String, Value>) -> Result<Value, IpcError> {
+    require_only_keys(obj, &["key", "action", "value"])?;
+    if obj.get("key").is_none() && obj.get("action").is_none() {
+        return Err(IpcError::new(
+            "INVALID_PAYLOAD",
+            "plugins.settingsSet.change requires key or action",
+        ));
+    }
+    let mut out = Map::new();
+    for field in ["key", "action"] {
+        if let Some(raw) = obj.get(field) {
+            let text = raw.as_str().filter(|s| is_valid_settings_token(s)).ok_or_else(|| {
+                IpcError::new(
+                    "INVALID_PAYLOAD",
+                    format!("plugins.settingsSet.change.{field} must be a non-whitespace string of 1..256 characters"),
+                )
+            })?;
+            out.insert(field.into(), Value::String(text.to_owned()));
+        }
+    }
+    if let Some(value) = obj.get("value") {
+        let ok = value.is_boolean()
+            || value.as_f64().map_or(false, |n| n.is_finite())
+            || value.as_str().map_or(false, |s| s.len() <= 512);
+        if !ok {
+            return Err(IpcError::new(
+                "INVALID_PAYLOAD",
+                "plugins.settingsSet.change.value must be a boolean, finite number, or string of at most 512 bytes",
+            ));
+        }
+        out.insert("value".into(), value.clone());
+    }
+    Ok(Value::Object(out))
 }
 
 fn is_valid_plugin_id(id: &str) -> bool {
@@ -1355,8 +1439,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_commands_and_accepts_all_30_allowlisted_commands() {
-        assert_eq!(ALLOWED_COMMANDS.len(), 30);
+    fn rejects_unknown_commands_and_accepts_all_33_allowlisted_commands() {
+        assert_eq!(ALLOWED_COMMANDS.len(), 33);
 
         for bad_cmd in [
             "shell.exec",
@@ -1374,7 +1458,7 @@ mod tests {
             assert_eq!(err.code, "IPC_COMMAND_FORBIDDEN", "unknown command must fail: {bad_cmd}");
         }
 
-        // All 30 allowlisted commands succeed with valid payloads.
+        // All 33 allowlisted commands succeed with valid payloads.
         let valid_cases: Vec<(&str, Value)> = vec![
             ("paths.get", json!({})),
             ("paths.migrate", json!({ "target": "dataDir", "newPath": r"D:\LinxiqData" })),
@@ -1419,8 +1503,14 @@ mod tests {
             ("canvas.get", json!({})),
             ("canvas.action", json!({ "op": "closeUnpinned" })),
             ("canvas.action", json!({ "op": "setEnabled", "enabled": false })),
+            ("plugins.settingsGet", json!({ "id": "wechat" })),
+            ("plugins.settingsPoll", json!({ "id": "wechat" })),
+            ("plugins.settingsSet", json!({ "id": "wechat", "change": { "key": "capability:mod_group", "value": true } })),
+            ("plugins.settingsSet", json!({ "id": "wechat", "change": { "key": "linxiq:use:0123456789abcdef01234567", "value": true } })),
+            ("plugins.settingsSet", json!({ "id": "wechat", "change": { "key": "agent-peer-1", "action": "linxiq:revoke" } })),
+            ("plugins.settingsSet", json!({ "id": "wechat", "change": { "action": "refresh" } })),
         ];
-        assert_eq!(valid_cases.len(), 33);
+        assert_eq!(valid_cases.len(), 39);
         for (cmd, payload) in valid_cases {
             let body = envelope(cmd, payload);
             let validated = validate_ipc_request("http://linxiq.local/", TEST_WIN_ORIGIN, TEST_NONCE, &body)
@@ -1443,6 +1533,13 @@ mod tests {
             ("agentSetup.action", json!({ "op": "shell", "command": "id" })),
             ("canvas.action", json!({ "op": "setEnabled" })),
             ("canvas.action", json!({ "op": "allowAgent" })),
+            ("plugins.settingsGet", json!({ "id": "Bad ID" })),
+            ("plugins.settingsPoll", json!({ "id": "wechat", "context": { "peers": [] } })),
+            ("plugins.settingsSet", json!({ "id": "wechat", "change": {} })),
+            ("plugins.settingsSet", json!({ "id": "wechat", "change": { "value": true } })),
+            ("plugins.settingsSet", json!({ "id": "wechat", "change": { "key": "bad key", "value": true } })),
+            ("plugins.settingsSet", json!({ "id": "wechat", "change": { "key": "a", "value": { "x": 1 } } })),
+            ("plugins.settingsSet", json!({ "id": "wechat", "change": { "key": "a", "value": true }, "context": { "peers": [] } })),
         ] {
             let invalid = envelope(cmd, payload);
             let err = validate_ipc_request("http://linxiq.local/", TEST_WIN_ORIGIN, TEST_NONCE, &invalid).unwrap_err().1;

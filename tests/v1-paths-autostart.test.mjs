@@ -185,8 +185,8 @@ test('M3.2 autostart.js toggles Windows service Manual/Auto & Run key, and clean
   }
 })
 
-test('M3.7 §3.5 webview-bridge.js enforces 24-command allowlist & hardened payload schemas', async () => {
-  assert.equal(ALLOWED_IPC_COMMANDS.length, 24)
+test('M3.7 §3.5 webview-bridge.js enforces 33-command allowlist & hardened payload schemas', async () => {
+  assert.equal(ALLOWED_IPC_COMMANDS.length, 33)
 
   // Unknown command rejected
   assert.throws(() => validateIpcCommandPayload('shell.exec', { cmd: 'whoami' }), { code: 'IPC_COMMAND_FORBIDDEN' })
