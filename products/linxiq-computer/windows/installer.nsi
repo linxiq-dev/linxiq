@@ -320,7 +320,7 @@ Section "linxiq"
   File "${STAGE}\linxiq-agent-keeper.mjs"
   File /r "${STAGE}\browser-extension"
   RMDir /r "$INSTDIR\extension"
-  ; Beside the runtime: preview, skills, adapters, terminal, bin (canvas deferred off 1.0 main build).
+  ; Beside the runtime: preview, skills, adapters, terminal, canvas, bin.
   RMDir /r "$INSTDIR\preview"
   RMDir /r "$INSTDIR\skills"
   RMDir /r "$INSTDIR\adapters"
@@ -333,6 +333,7 @@ Section "linxiq"
   File /r "${STAGE}\skills"
   File /r "${STAGE}\bin"
   File /nonfatal /r "${STAGE}\webui"
+  File /nonfatal /r "${STAGE}\canvas"
   !insertmacro NewNode
   ; $INSTDIR\bin on the machine PATH, once. The value is read and written as it is in the registry (REG_EXPAND_SZ,
   ; %SystemRoot% kept): .NET's SetEnvironmentVariable would store it expanded as REG_SZ.

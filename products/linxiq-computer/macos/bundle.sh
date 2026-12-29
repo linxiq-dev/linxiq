@@ -52,7 +52,7 @@ if [ "$mode" = --update ]; then
   mkdir -p "$dest"
   cp "$runtime" "$tray/linxiq-tray" "$view" "$pages" "$webview_shell" "$mcp" "$screen" "$dest/"
   rm -rf "$dest/browser-extension" && cp -R "$extension" "$dest/browser-extension"
-  for part in preview skills terminal; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
+  for part in preview skills terminal canvas; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
   webui_src="${LINXIQ_WEBUI_DIR:-$root/../linxiq-remote/products/remote-server/dist/public}"
   if [ -f "$webui_src/index.html" ]; then rm -rf "$dest/webui" && cp -R "$webui_src" "$dest/webui"; fi
   echo "$dest (restart linxiq to load the update)"
@@ -157,8 +157,8 @@ cp "$root/products/linxiq-computer/computer/driver-deps/package.json" "$root/pro
 (cd "$drivers" && npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
 [ -f "$drivers/node_modules/@trycua/cua-driver/dist/index.js" ] && [ -d "$drivers/node_modules/@trycua/cua-driver-darwin-$arch" ] || { echo 'The Mac desktop driver package is missing' >&2; exit 1; }
 cp -R "$extension" "$resources/browser-extension"
-# Beside the runtime (build.mjs writes them there): preview, skills, terminal (canvas deferred off 1.0 main build).
-for part in preview skills terminal; do rm -rf "$resources/$part" && cp -R "$(dirname "$runtime")/$part" "$resources/$part"; done
+# Beside the runtime (build.mjs writes them there): preview, skills, terminal, and the canvas offline libraries.
+for part in preview skills terminal canvas; do rm -rf "$resources/$part" && cp -R "$(dirname "$runtime")/$part" "$resources/$part"; done
 webui_src="${LINXIQ_WEBUI_DIR:-$root/../linxiq-remote/products/remote-server/dist/public}"
 if [ -f "$webui_src/index.html" ]; then
   rm -rf "$resources/webui" && cp -R "$webui_src" "$resources/webui"

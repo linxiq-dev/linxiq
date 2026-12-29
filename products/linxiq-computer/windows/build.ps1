@@ -89,8 +89,8 @@ $keeper = Join-Path (Split-Path -Parent $Runtime) 'linxiq-agent-keeper.mjs'
 if (-not (Test-Path $keeper)) { throw "No linxiq-agent-keeper.mjs next to $Runtime (products/linxiq-computer/build.mjs writes it)" }
 Copy-Item $keeper $stage
 Copy-Item (Join-Path (Split-Path -Parent $Runtime) 'linxiq-storage-user.mjs') $stage
-# Beside the runtime (build.mjs writes them there): the live preview page, skills, adapters, terminal (canvas deferred off 1.0 main build).
-foreach ($name in 'preview', 'skills', 'adapters', 'terminal') {
+# Beside the runtime (build.mjs writes them there): the live preview page, skills, adapters, terminal and canvas offline libraries.
+foreach ($name in 'preview', 'skills', 'adapters', 'terminal', 'canvas') {
   $from = Join-Path (Split-Path -Parent $Runtime) $name
   if (-not (Test-Path $from)) { throw "No $name next to $Runtime (products/linxiq-computer/build.mjs writes it)" }
   Copy-Item $from (Join-Path $stage $name) -Recurse -Force
