@@ -582,7 +582,7 @@ test('首次 list 后 4 秒补刷兜底：内部工具集补齐但与上次发�
   assert.deepEqual(stableFallbackNotes, [])
 })
 
-test('跨设备插件放行与冷启动保护：默认规则放行远端 link_wechat_*、拦截 link_wechat_watch，慢速刷新时不显示空括号', async t => {
+test('跨设备插件放行与冷启动保护：默认规则放行远端 link_wechat_*、拦截 link_wechat_watch，冷启动未返回时不显示空括号且拒绝时立刻移除', async t => {
   const wechatReadTool = {
     name: 'wechat_accounts_read',
     description: 'Read WeChat accounts',
@@ -598,7 +598,8 @@ test('跨设备插件放行与冷启动保护：默认规则放行远端 link_we
       ],
     },
   }
-  let slowPlugin = true
+  let releaseColdPlugin
+  let pluginMode = 'hold' // 'hold' | 'ready' | 'deny'
   const calls = []
   const deviceTools = createMcpDeviceTools({
     version: '1.0.0-rc.15',
@@ -608,7 +609,11 @@ test('跨设备插件放行与冷启动保护：默认规则放行远端 link_we
       async describe() { return winHost.describe },
       async tools(_deviceId, route) {
         if (route === 'plugin:wechat') {
-          if (slowPlugin) throw new Error('timeout')
+          if (pluginMode === 'hold') {
+            await new Promise(resolve => { releaseColdPlugin = resolve })
+            return { tools: [wechatReadTool] }
+          }
+          if (pluginMode === 'deny') throw new Error('ACCESS_DENIED')
           return { tools: [wechatReadTool] }
         }
         return { tools: [{ name: 'computer', description: 'computer', inputSchema: { type: 'object', properties: {} } }] }
@@ -620,16 +625,17 @@ test('跨设备插件放行与冷启动保护：默认规则放行远端 link_we
       async endOperator() {},
     },
   })
-  t.after(async () => { await deviceTools.close() })
+  t.after(async () => { releaseColdPlugin?.(); await deviceTools.close() })
 
-  // 1. Cold-start when plugin tools() timed out: must NOT render misleading empty `plugin:wechat[]`
+  // 1. Cold-start when plugin tools() is still in-flight past LOOKUP_BUDGET_MS: must NOT render misleading `plugin:wechat[]`
   const devCold = await deviceTools.call('s-wx', 'agent-wx', 'link_devices', { refresh: true })
   const coldText = devCold.content[0].text
   assert.ok(!coldText.includes('plugin:wechat[]'), `must not show empty brackets on cold-start: ${coldText}`)
   assert.ok(coldText.includes('discovering'), `must indicate discovering state: ${coldText}`)
 
-  // 2. Once plugin responds, retrying refresh immediately resolves pending plugin tools (even within LOOKUP_GAP_MS)
-  slowPlugin = false
+  // 2. Once plugin resolves, retrying refresh immediately resolves pending plugin tools (even within LOOKUP_GAP_MS)
+  pluginMode = 'ready'
+  releaseColdPlugin?.()
   const devWarm = await deviceTools.call('s-wx', 'agent-wx', 'link_devices', { refresh: true })
   assert.ok(devWarm.content[0].text.includes('wechat_accounts_read'), `expected resolved plugin tool: ${devWarm.content[0].text}`)
   const listed = await deviceTools.list('s-wx', 'agent-wx')
@@ -643,8 +649,8 @@ test('跨设备插件放行与冷启动保护：默认规则放行远端 link_we
   // 3. Retired link_wechat_watch stays blocked
   await assert.rejects(deviceTools.call('s-wx', 'agent-wx', 'link_wechat_watch', {}), /not available/)
 
-  // 4. Subsequent slow refresh preserves cached plugin tools instead of wiping them out
-  slowPlugin = true
-  const devAfter = await deviceTools.call('s-wx', 'agent-wx', 'link_devices', { refresh: true })
-  assert.ok(devAfter.content[0].text.includes('wechat_accounts_read'), 'cached plugin tools must survive transient timeout')
+  // 4. Explicit denial/revocation removes plugin tools cleanly (security invariant)
+  pluginMode = 'deny'
+  const s2 = await deviceTools.list('s-wx-deny', 'agent-wx')
+  assert.ok(!s2.some(tool => tool.name === 'link_wechat_accounts_read'), 'denied plugin must not be listed')
 })

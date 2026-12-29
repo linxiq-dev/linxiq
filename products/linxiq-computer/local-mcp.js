@@ -644,15 +644,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const route = connectorFor(device, connector)
       if (!route) continue
       const same = item => item.route === route && item.connector.type === connector.type
-      let offered = results.get(device.name)?.find(same)?.offered ?? null
-      // Preserve previously discovered plugin tools when a slow/transient refresh timed out before offeredBy returned.
-      if (isPlugin(route) && !offered) {
-        const cached = []
-        for (const [, entry] of catalog.tools) {
-          if (entry.routes?.get(device.deviceId) === route && entry.tool) cached.push(entry.tool)
-        }
-        if (cached.length) offered = cached
-      }
+      const offered = results.get(device.name)?.find(same)?.offered ?? null
       lists.push({ device, connector, route, offered })
       if (isPlugin(route)) continue
       if (!offered) {
@@ -698,7 +690,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           : isBuiltinTool(name, connector.type) && !plugins.tools.has(name)))]
         if (isPlugin(route) && !offered.length && names.length > 0) {
           const entry = results.get(device.name)?.find(item => item.route === route && item.connector.type === connector.type)
-          if (!entry || entry.offered === null) {
+          // Only mark pending while offeredBy is genuinely still in-flight past LOOKUP_BUDGET_MS;
+          // an explicit failure/denial (entry present with offered === null) removes the plugin immediately.
+          if (!entry) {
             hasPendingPlugins = true
             return [{ ...connector, tools: [], pending: true }]
           }
