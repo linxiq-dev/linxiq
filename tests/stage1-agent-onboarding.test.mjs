@@ -195,7 +195,9 @@ test('action remove 移除 B 并记入 removedIds，随后自动接入不会重�
     assert.ok(persisted.removedIds.includes('agent-b'))
     assert.equal(persisted.autoEnabled, true)
     assert.equal(existsSync(`${stateFile}.tmp`), false, '原子写后不留 .tmp')
-    assert.equal(statSync(dirname(stateFile)).mode & 0o777, 0o700)
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(dirname(stateFile)).mode & 0o777, 0o700)
+    }
 
     const auto = await ob.autoSetupNewAgents()
     assert.ok(!auto.setup.includes('agent-b'))

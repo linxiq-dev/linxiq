@@ -26,7 +26,9 @@ use std::sync::Arc;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
+#[cfg(windows)]
+use tao::platform::windows::WindowBuilderExtWindows;
+use tao::window::{Icon, WindowBuilder};
 use wry::http::Response;
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
@@ -129,6 +131,21 @@ fn serve_protocol_request(root: &Path, uri_path: &str) -> Response<Cow<'static, 
     }
 }
 
+fn window_icon() -> Option<Icon> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(include_bytes!(
+        "../../brand/generated/app-64.png"
+    )))
+    .read_info()
+    .ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    pixels.truncate(info.buffer_size());
+    Icon::from_rgba(pixels, info.width, info.height).ok()
+}
+
 fn main() {
     let config = parse_args();
     let origin = isolated_origin();
@@ -157,10 +174,18 @@ fn main() {
         }
     });
 
-    let window = WindowBuilder::new()
+    let icon = window_icon();
+    #[allow(unused_mut)]
+    let mut builder = WindowBuilder::new()
         .with_title(&config.title)
+        .with_window_icon(icon.clone())
         .with_inner_size(LogicalSize::new(config.width, config.height))
-        .with_min_inner_size(LogicalSize::new(720.0, 520.0))
+        .with_min_inner_size(LogicalSize::new(720.0, 520.0));
+    #[cfg(windows)]
+    {
+        builder = builder.with_taskbar_icon(icon);
+    }
+    let window = builder
         .build(&event_loop)
         .expect("create WebView window");
 
@@ -318,4 +343,12 @@ fn main() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod icon_tests {
+    #[test]
+    fn the_window_icon_decodes() {
+        assert!(super::window_icon().is_some());
+    }
 }
