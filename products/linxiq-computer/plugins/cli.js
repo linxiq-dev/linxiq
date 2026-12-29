@@ -123,7 +123,7 @@ export async function runPluginCli({
   listen = listenForPluginEvents, requestShared,
 } = {}) {
   const [action, ...values] = args
-  if (!action || action === 'help' || action === '--help' || action === '-h') { output(USAGE); return }
+  if (!action || action === 'help' || action === '--help' || action === '-h' || values.includes('--help') || values.includes('-h')) { output(USAGE); return }
   if (action === 'wait') {
     if (values.length === 1 && ['--help','-h'].includes(values[0])) { output(USAGE); return }
     const { flags } = parameters(values, 0, { as: STR, device: STR, plugin: STR, event: STR, once: { type: 'boolean' }, 'timeout-ms': STR })

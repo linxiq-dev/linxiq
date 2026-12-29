@@ -3476,7 +3476,7 @@ async function start() {
     const server = remoteServer()
     const token = () => runtime.hostAccessToken()
     if (op === 'catalog') {
-      return { items: await fetchMarketCatalog({ server, token, channel: p.channel || 'prod' }) }
+      return { items: await fetchMarketCatalog({ server, token, ...(p.channel ? { channel: p.channel } : {}) }) }
     }
     if (op === 'lease') {
       const leaseKey = await refreshSiteLeaseKey()
@@ -3612,11 +3612,61 @@ async function start() {
       selfLabel: () => settings.name || defaultName(),
     }),
   ]
+  control.fileCopy = async ({ way, local, device, path, overwrite = false } = {}) => {
+    if (!runtime || !settings.server) throw new Error('请先登录 Linxiq 账号')
+    if (!['send', 'fetch', 'get'].includes(way) || !local || !device || !path) {
+      throw new Error('用法：linxiq files send <本机文件> <电脑> <目标路径> [--overwrite]，或 linxiq files fetch|get <电脑> <远程文件> <本机路径> [--overwrite]')
+    }
+    const link = await desktopController()
+    const target = await link.resolve(device)
+    const ask = async args => {
+      const result = await callDevice(link, target.deviceId, 'computer', 'files', args)
+      const text = result?.content?.[0]?.text ?? ''
+      if (result?.isError) throw new Error(text)
+      return JSON.parse(text)
+    }
+    const copied = await (way === 'send' ? sendFile : fetchFile)({ ask, local, path, overwrite: overwrite === true })
+      .catch(error => { throw new Error(String(error?.message ?? error).replace(/pass overwrite: true/g, 'pass --overwrite')) })
+    return { ...copied, deviceName: target.name }
+  }
+  const describeLocalSelf = async () => {
+    const result = describe(settings, connectors, null, browsers, agentBrowsers, {
+      agents: !!agentRuntime,
+      system: systemCache,
+      flows: libraryBrief(flows().doc),
+      canvas: !!canvas,
+      vault: vaultState?.isOpen() ? { open: true } : undefined,
+      services: services?.brief(),
+      problems: localProblems.list(),
+    })
+    try { result.connectors.push(...await plugins.describe({ deviceId: hostId })) } catch {}
+    return result
+  }
   const withAccountLink = run => async (...args) => run(await desktopController(), ...args)
   const mcpDeviceTools = createMcpDeviceTools({
     version: VERSION, masterName: settings.name, masterId: settings.machineId,
     controller: {
-      devices: withAccountLink((link, options) => link.devices(options)),
+      devices: withAccountLink(async (link, options) => {
+        const started = Date.now()
+        if (options?.describe && typeof link.listed === 'function') {
+          await link.listed().catch(() => {})
+        }
+        const budget = typeof options?.describeTimeoutMs === 'number'
+          ? Math.max(400, options.describeTimeoutMs - (Date.now() - started))
+          : options?.describeTimeoutMs
+        const nextOpts = options ? { ...options, ...(budget !== undefined ? { describeTimeoutMs: budget } : {}) } : options
+        const rows = await link.devices(nextOpts)
+        if (!options?.describe || !hostId) return rows
+        return Promise.all(rows.map(async row => {
+          if (row.deviceId !== hostId || row.describe || row.online === false) return row
+          try {
+            const localDesc = await describeLocalSelf()
+            const enriched = { ...row, describe: localDesc, describeError: undefined }
+            try { options.onDescribed?.(enriched) } catch {}
+            return enriched
+          } catch { return row }
+        }))
+      }),
       resolve: withAccountLink((link, name) => link.resolve(name)),
       resolveBrowser: withAccountLink((link, name) => link.resolveBrowser(name)),
       tools: withAccountLink((link, deviceId, connector, options) => link.tools(deviceId, connector, options)),
@@ -4660,10 +4710,13 @@ else if (command === 'plugin') {
       openPlugins: () => requestControl('openWebView', { page: 'plugins' }, baseHome, 20_000),
       invoke: async (action, params) => {
         if (action === 'catalog') {
+          const dist = await requestControl('plugins', { action, params }, baseHome, 180_000)
+          if (dist && Array.isArray(dist.items) && dist.items.length > 0) return dist
           try {
             const market = await requestControl('pluginMarket', { op: 'catalog' }, baseHome, 30_000)
-            if (market && Array.isArray(market.items)) return market
-          } catch { /* fallback to bundled/legacy catalog */ }
+            if (market && Array.isArray(market.items) && market.items.length > 0) return market
+          } catch { /* keep distribution notice when both online sources are unavailable */ }
+          return dist
         }
         return requestControl('plugins', { action, params }, baseHome, 180_000)
       } })
@@ -5206,30 +5259,47 @@ else if (command === 'devices') await withController(async link => {
     for (const browser of device.describe?.browsersClosed ?? []) console.log(['  ○', `${device.name}/${browser.name}`, `browser:${browser.id}`, '没在运行，调用时自动启动'].join('  '))
   }
 })
-else if (command === 'files') await withController(async link => {
+else if (command === 'files') {
   const [way, ...rest] = positional, overwrite = process.argv.includes('--overwrite')
   const isFetch = way === 'fetch' || way === 'get'
   const [local, device, path] = way === 'send' ? rest : isFetch ? [rest[2], rest[0], rest[1]] : []
-  if (!local || !device || !path) throw new Error('用法：linxiq files send <本机文件> <电脑> <那台电脑上的路径> [--overwrite]，或 linxiq files fetch|get <电脑> <那台电脑上的文件> <本机路径> [--overwrite]')
-  const target = await link.resolve(device), stop = new AbortController()
-  process.once('SIGINT', () => stop.abort(new Error('已取消')))
-  const ask = async args => {
-    const result = await callDevice(link, target.deviceId, 'computer', 'files', args), text = result?.content?.[0]?.text ?? ''
-    if (result?.isError) throw new Error(text)
-    return JSON.parse(text)
+  if (!local || !device || !path) fail('用法：linxiq files send <本机文件> <电脑> <那台电脑上的路径> [--overwrite]，或 linxiq files fetch|get <电脑> <那台电脑上的文件> <本机路径> [--overwrite]')
+  // Reuse the running daemon's warm peer connection first so CLI copy skips cold WebRTC/ICE setup.
+  let warmResult = null
+  try {
+    warmResult = await requestControl('fileCopy', { way, local: resolve(local), device, path, overwrite }, baseHome, 30 * 60_000)
+  } catch (error) {
+    // Only fall back to cold controller when the local daemon pipe itself is unavailable; real transfer errors surface directly.
+    if (!/ENOENT|ECONNREFUSED|EPIPE|无法连接|socket|pipe/i.test(String(error?.code ?? '') + ' ' + String(error?.message ?? ''))) {
+      fail(error.message)
+    }
   }
-  // On a terminal a line that counts up; in a log a line every ten percent.
-  let shown = -1
-  const onProgress = (done, size) => {
-    const share = Math.floor(done / size * 100)
-    if (!process.stderr.isTTY && share < shown + 10 && done < size || share === shown) return
-    shown = share
-    process.stderr.write(`${process.stderr.isTTY ? '\r' : ''}${(done / 1e6).toFixed(1)} / ${(size / 1e6).toFixed(1)} MB（${share}%）${process.stderr.isTTY && done < size ? '' : '\n'}`)
+  if (warmResult) {
+    const { from, to, bytes, sha256, ms, deviceName } = warmResult
+    console.log(`已复制：${from} → ${to}（${way === 'send' ? (deviceName ?? device) : '本机'}），${bytes} 字节，${(ms / 1000).toFixed(1)} 秒。两边的 SHA-256 一致：${sha256}`)
+  } else {
+    await withController(async link => {
+      const target = await link.resolve(device), stop = new AbortController()
+      process.once('SIGINT', () => stop.abort(new Error('已取消')))
+      const ask = async args => {
+        const result = await callDevice(link, target.deviceId, 'computer', 'files', args), text = result?.content?.[0]?.text ?? ''
+        if (result?.isError) throw new Error(text)
+        return JSON.parse(text)
+      }
+      // On a terminal a line that counts up; in a log a line every ten percent.
+      let shown = -1
+      const onProgress = (done, size) => {
+        const share = Math.floor(done / size * 100)
+        if (!process.stderr.isTTY && share < shown + 10 && done < size || share === shown) return
+        shown = share
+        process.stderr.write(`${process.stderr.isTTY ? '\r' : ''}${(done / 1e6).toFixed(1)} / ${(size / 1e6).toFixed(1)} MB（${share}%）${process.stderr.isTTY && done < size ? '' : '\n'}`)
+      }
+      const { from, to, bytes, sha256, ms } = await (way === 'send' ? sendFile : fetchFile)({ ask, local, path, overwrite, signal: stop.signal, onProgress })
+        .catch(error => { throw new Error(String(error?.message ?? error).replace(/pass overwrite: true/g, 'pass --overwrite')) })
+      console.log(`已复制：${from} → ${to}（${way === 'send' ? target.name : '本机'}），${bytes} 字节，${(ms / 1000).toFixed(1)} 秒。两边的 SHA-256 一致：${sha256}`)
+    })
   }
-  const { from, to, bytes, sha256, ms } = await (way === 'send' ? sendFile : fetchFile)({ ask, local, path, overwrite, signal: stop.signal, onProgress })
-    .catch(error => { throw new Error(String(error?.message ?? error).replace(/pass overwrite: true/g, 'pass --overwrite')) })
-  console.log(`已复制：${from} → ${to}（${way === 'send' ? target.name : '本机'}），${bytes} 字节，${(ms / 1000).toFixed(1)} 秒。两边的 SHA-256 一致：${sha256}`)
-})
+}
 else if (command === 'update' && positional.length === 0) {
   const look = process.argv.includes('--check')
   try {

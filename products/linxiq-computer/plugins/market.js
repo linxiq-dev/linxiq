@@ -73,9 +73,9 @@ async function apiJson({ server, token, method = 'GET', path, body, fetchImpl = 
   return payload
 }
 
-export async function fetchMarketCatalog({ server, token, channel = 'prod', fetchImpl = globalThis.fetch }) {
-  const ch = channel === 'dev' ? 'dev' : 'prod'
-  const res = await apiJson({ server, token, path: `/api/v1/plugins?channel=${ch}`, fetchImpl })
+export async function fetchMarketCatalog({ server, token, channel, fetchImpl = globalThis.fetch }) {
+  const path = channel === 'dev' || channel === 'prod' ? `/api/v1/plugins?channel=${channel}` : '/api/v1/plugins'
+  const res = await apiJson({ server, token, path, fetchImpl })
   return Array.isArray(res?.items) ? res.items : []
 }
 

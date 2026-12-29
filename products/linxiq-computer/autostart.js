@@ -120,16 +120,31 @@ export function getAutostart({
   }
 
   if (platform === 'linux') {
-    const args = effectiveMode === 'service'
-      ? ['is-enabled', LINUX_SYSTEMD_UNIT]
-      : ['--user', 'is-enabled', LINUX_SYSTEMD_UNIT]
+    const scopeFlags = effectiveMode === 'service' ? [] : ['--user']
+    const unavailablePattern = /System has not been booted with systemd|Failed to connect to bus|System is offline|Failed to get unit file state.*Transport endpoint|No medium found|\boffline\b/i
+    // `systemctl is-enabled` reads unit symlinks from disk without contacting the bus, so probe
+    // `is-system-running` first to detect containers/VMs where systemd (or user systemd) is offline.
+    try {
+      const state = String(exec('systemctl', [...scopeFlags, 'is-system-running']) ?? '').trim()
+      if (/^offline$/i.test(state)) {
+        return { enabled: false, supported: false, mode: 'systemd', reason: 'systemd unavailable' }
+      }
+    } catch (err) {
+      const stateOut = String(err?.stdout ?? '').trim()
+      const detail = `${stateOut}\n${err?.stderr ?? ''}\n${err?.message ?? ''}`
+      // `degraded` / `starting` / `initializing` / `maintenance` exit non-zero yet systemd IS live.
+      const liveState = /^(running|degraded|starting|initializing|maintenance)$/i.test(stateOut)
+      if (!liveState && (err?.code === 'ENOENT' || unavailablePattern.test(detail))) {
+        return { enabled: false, supported: false, mode: 'systemd', reason: 'systemd unavailable' }
+      }
+    }
+    const args = [...scopeFlags, 'is-enabled', LINUX_SYSTEMD_UNIT]
     try {
       const out = String(exec('systemctl', args) ?? '').trim()
       return { enabled: out === 'enabled', supported: true, mode: 'systemd' }
     } catch (err) {
       const detail = `${err?.stdout ?? ''}\n${err?.stderr ?? ''}\n${err?.message ?? ''}`
-      const unavailable = err?.code === 'ENOENT'
-        || /System has not been booted with systemd|Failed to connect to bus|System is offline|Failed to get unit file state.*Transport endpoint|No medium found/i.test(detail)
+      const unavailable = err?.code === 'ENOENT' || unavailablePattern.test(detail)
       if (unavailable) return { enabled: false, supported: false, mode: 'systemd', reason: 'systemd unavailable' }
       return { enabled: false, supported: true, mode: 'systemd' }
     }

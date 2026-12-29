@@ -28,6 +28,11 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
   const sessions = new Map()
   const sessionConfigs = new Map() // sessionId -> { clientName, capabilities }
   const listeners = new Set()
+  let warmCatalog = null // in-process warm snapshot shared across MCP sessions (never written to disk)
+  const sharedCache = {
+    get: () => (warmCatalog && Date.now() - warmCatalog.at < 120_000 ? warmCatalog : null),
+    set: snap => { warmCatalog = snap },
+  }
 
   async function open(sessionId, agentLabel) {
     const cfg = sessionConfigs.get(sessionId)
@@ -74,7 +79,7 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       sessionController.onResourceNotification = listener => controller.onResourceNotification(sessionId, listener)
     }
     const preview = previewFactory?.(agentLabel)
-    const served = serveLocalMcp({ controller: sessionController, version, masterName, masterId, preview, input, output })
+    const served = serveLocalMcp({ controller: sessionController, version, masterName, masterId, preview, sharedCache, input, output })
     const fail = error => {
       for (const [, entry] of pending) { clearTimeout(entry.timer); entry.reject(error) }
       pending.clear()
@@ -205,6 +210,6 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       sessions.delete(sessionId)
       if (opening) await (await opening.catch(() => null))?.close()
     },
-    async close() { const ids = [...sessions.keys()]; await Promise.all(ids.map(id => this.closeSession(id))) },
+    async close() { warmCatalog = null; const ids = [...sessions.keys()]; await Promise.all(ids.map(id => this.closeSession(id))) },
   }
 }

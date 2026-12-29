@@ -233,7 +233,15 @@ test('#9/#12/#15 device-side flows device routing, retired link_vault METHOD_NOT
   assert.equal(flowCalls[0].deviceId, 'dev-b')
   assert.match(flowsRes.content[0].text, /HOME-PC/)
 
-  // #15 link_browser action="status" does NOT launch closed browser
+  // #15 link_browser action="status" does NOT launch closed browser, and schema makes session optional (Issue C)
+  const listedTools = await dt.list('s1', 'qa')
+  const browserTool = listedTools.find(t => t.name === 'link_browser')
+  assert.ok(browserTool, 'link_browser should be listed')
+  assert.ok(!browserTool.inputSchema.required?.includes('session'), 'session must not be required in link_browser schema because status omits it')
+  const missingSession = await dt.call('s1', 'qa', 'link_browser', { device: 'HOME-PC/Edge', action: 'open', url: 'https://example.com' })
+  assert.equal(missingSession.isError, true)
+  assert.match(missingSession.content[0].text, /session is required/)
+
   const brStatus = await dt.call('s1', 'qa', 'link_browser', { device: 'HOME-PC/Edge', action: 'status' })
   assert.equal(browserOpened, false, 'read-only status must not launch a closed browser')
   const brJson = JSON.parse(brStatus.content[0].text)
@@ -262,8 +270,15 @@ test('#11/#13 connectors headless Linux honesty, clear disabled-files error, and
   await assert.rejects(headless.call('computer', 'computer', { action: 'list_windows' }), /headless Linux/)
 
   const withDesktop = createConnectors({ exec: false, files: false, desktop: true })
-  const actionDesc = withDesktop.connectors.get('computer').tools.get('computer').inputSchema.properties.action.description
+  const compTool = withDesktop.connectors.get('computer').tools.get('computer')
+  const actionDesc = compTool.inputSchema.properties.action.description
+  const argsDesc = compTool.inputSchema.properties.args.description
   assert.ok(!/\bfind\b|\bgoals\b/i.test(actionDesc), `action description should not reference removed find/goals: ${actionDesc}`)
+  assert.ok(!/\bgoals\b|\bplus intent\b/i.test(argsDesc), `args description should not reference removed goals/intent: ${argsDesc}`)
+  assert.ok(
+    compTool.description.includes('Windows UI Automation') && compTool.description.includes('macOS Accessibility') && compTool.description.includes('Linux AT-SPI'),
+    `computer description should be cross-platform neutral: ${compTool.description}`,
+  )
 })
 
 test('#14 pluginPeers 1.0 fallback, plugin CLI list/--help, and Linux autostart systemd-offline', async () => {
@@ -284,11 +299,15 @@ test('#14 pluginPeers 1.0 fallback, plugin CLI list/--help, and Linux autostart 
   })
   assert.deepEqual(peers, { items: [{ id: peerId, name: 'Mac' }] })
 
-  // plugin --help omits retired --as, and `plugin list` aliases `status`
+  // plugin --help omits retired --as, `plugin status --help` prints help, and `plugin list` aliases `status`
   let helpOut = ''
   await runPluginCli({ args: ['--help'], output: s => { helpOut += s } })
   assert.ok(!helpOut.includes('--as'), 'plugin --help must not advertise retired --as')
   assert.ok(helpOut.includes('list | status'))
+
+  let subHelpOut = ''
+  await runPluginCli({ args: ['status', '--help'], output: s => { subHelpOut += s } })
+  assert.ok(subHelpOut.includes('list | status'), 'plugin status --help must print usage instead of throwing')
 
   let invokedAction = ''
   await runPluginCli({
@@ -298,7 +317,23 @@ test('#14 pluginPeers 1.0 fallback, plugin CLI list/--help, and Linux autostart 
   })
   assert.equal(invokedAction, 'status')
 
-  // Linux autostart returns supported: false when systemd is unavailable
+  // Linux autostart returns supported: false when user systemd is offline (even if is-enabled wouldn't touch bus)
+  const stOffline = getAutostart({
+    platform: 'linux',
+    mode: 'user',
+    dataDir: tmpdir(),
+    exec: (_cmd, args) => {
+      if (args.includes('is-system-running')) {
+        const err = new Error('offline')
+        err.stdout = 'offline\n'
+        throw err
+      }
+      return 'disabled\n'
+    },
+  })
+  assert.equal(stOffline.supported, false)
+  assert.equal(stOffline.enabled, false)
+
   const st = getAutostart({
     platform: 'linux',
     mode: 'user',
@@ -311,4 +346,59 @@ test('#14 pluginPeers 1.0 fallback, plugin CLI list/--help, and Linux autostart 
   })
   assert.equal(st.supported, false)
   assert.equal(st.enabled, false)
+})
+
+test('#5/B cold-start tools/list waits for slow plugin discovery past 1.5s budget and warm cache seeds new sessions', async () => {
+  const wechatTool = {
+    name: 'wechat_accounts_read',
+    description: 'Read WeChat accounts',
+    inputSchema: { type: 'object', properties: { action: { type: 'string' } } },
+  }
+  const homePc = {
+    deviceId: 'dev-home-pc', name: 'HOME-PC', online: true, platform: 'win32',
+    describe: {
+      product: 'linxiq', appVersion: '1.0.0-rc.18',
+      connectors: [
+        { type: 'computer', tools: ['computer', 'command', 'files'] },
+        { type: 'plugin:wechat', resources: true, tools: ['wechat_accounts_read'] },
+      ],
+    },
+  }
+  let delayMs = 1700 // slower than 1500ms LOOKUP_BUDGET_MS, faster than 5000ms FIRST_LIST_WAIT_MS
+  const dt = createMcpDeviceTools({
+    version: '1.0.0-rc.18',
+    controller: {
+      devices: async ({ onDescribed } = {}) => { onDescribed?.(homePc); return [homePc] },
+      resolve: async () => homePc,
+      tools: async (_deviceId, route) => {
+        if (route === 'plugin:wechat') {
+          await new Promise(r => setTimeout(r, delayMs))
+          return { tools: [wechatTool] }
+        }
+        return {
+          tools: [
+            { name: 'computer', description: 'computer', inputSchema: { type: 'object', properties: {} } },
+            { name: 'command', description: 'command', inputSchema: { type: 'object', properties: {} } },
+            { name: 'files', description: 'files', inputSchema: { type: 'object', properties: {} } },
+          ],
+        }
+      },
+      endOperator: async () => {},
+    },
+  })
+  try {
+    // Session 1: cold start waits past 1.5s lookup budget and receives WeChat plugin tool on first tools/list
+    const s1Tools = await dt.list('cold-s1', 'qa')
+    assert.ok(s1Tools.some(t => t.name === 'link_command'), 'cold s1 must include link_command')
+    assert.ok(s1Tools.some(t => t.name === 'link_wechat_accounts_read'), 'cold s1 must wait for slow plugin tool')
+
+    // Session 2: even if plugin tools() is slow again, warm in-process cache preserves verified plugin tools (no discovering flash!)
+    delayMs = 2000
+    const s2Dev = await dt.call('cold-s2', 'qa', 'link_devices', { refresh: true })
+    assert.match(s2Dev.content[0].text, /HOME-PC/)
+    assert.match(s2Dev.content[0].text, /wechat_accounts_read/)
+    assert.doesNotMatch(s2Dev.content[0].text, /discovering/)
+  } finally {
+    await dt.close()
+  }
 })

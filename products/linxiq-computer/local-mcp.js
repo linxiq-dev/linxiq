@@ -60,7 +60,7 @@ const FIRST_LIST_WAIT_MS = 5_000
 const TOOLS_TIMEOUT_MS = 6_000
 /** How long link_devices waits for the devices in all: those slower keep what they said last time until they answer. */
 const LOOKUP_BUDGET_MS = 1_500
-const DEVICE_LIST_TIMEOUT_MS = 2_200
+const DEVICE_LIST_TIMEOUT_MS = 2_600
 /** What a computer says changed is looked at this much later: several changes come together (a plugin starts, then its tools). */
 const CHANGED_MS = 250
 /** Never ask the Server for the device list more often than this, even when asked to refresh (it rate-limits). */
@@ -92,8 +92,8 @@ const SCREENS_MS = 2 * 60 * 60_000, ASKED_MS = 3_000, SAID_MS = 800
  * The browser tool before any browser of the account has described it (only Agent browsers, none running yet): enough
  * to call it, which starts the browser; its full description comes with the next list.
  */
-const BROWSER_FALLBACK = { name: 'browser', description: 'Operate this browser through the linxiq extension: every call names a session (one tab of your own); open starts it with a URL. The full description of this tool comes once the browser has started (call link_devices again).',
-  inputSchema: { type: 'object', properties: { session: { type: 'string' }, action: { type: 'string' }, url: { type: 'string' } }, required: ['session', 'action'] } }
+const BROWSER_FALLBACK = { name: 'browser', description: 'Operate this browser through the linxiq extension: every call except action="status" names a session (one tab of your own); open starts it with a URL. The full description of this tool comes once the browser has started (call link_devices again).',
+  inputSchema: { type: 'object', properties: { session: { type: 'string', description: 'Named browser tab session (1-64 chars). Optional only for action="status".' }, action: { type: 'string' }, url: { type: 'string' } }, required: ['action'] } }
 const FLOWS = `${PREFIX}flows`
 export const FLOWS_TOOL = { name: FLOWS,
   description: 'The account’s 做法库 (flow library): list flows and site memory, read a flow with its guide, run its browser steps, or export it as Playwright TypeScript or Markdown. A guide-only flow returns its guide for you to follow. draft summarizes a browser session; propose adds, edits or removes a flow after the person approves on the web. A flow has name, sites, optional description, guide (up to 4000 characters), params, steps and pace. Steps start with open, use role and label or text instead of refs, and can bind {{param}}. An expect ({ text?, url?, gone? }) checks the result of a step. Mark submit, delete or send irreversible: true, and payment or transfer irreversible: "payment". Replay waits for the person before a marked step. A person step ({ action: "person", note }) stops for you to request handoff. Never take passwords or verification codes, even as params. remember takes a site note or its preferred pace.',
@@ -414,10 +414,16 @@ function writeCatalog(file, catalog) {
   } catch {}
 }
 
-export function serveLocalMcp({ controller, version, preview, jev, caller, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
+export function serveLocalMcp({ controller, version, preview, jev, caller, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, masterName, masterId, authorizeDevice, sharedCache = null, input = process.stdin, output = process.stdout }) {
   const write = message => output.write(JSON.stringify(message) + '\n')
   const cacheFile = controller.home ? join(controller.home, 'mcp-catalog.json') : null
-  let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0, listing = null
+  const warm = sharedCache?.get?.()
+  let catalog = warm
+    ? { at: 0, devices: structuredClone(warm.devices), tools: new Map([...warm.tools].map(([k, v]) => [k, structuredClone(v)])) }
+    : (cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() })
+  let sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0, listing = null
+  const mergeListeners = new Set()
+  const hasPendingPlugins = () => catalog.devices.some(d => !d.browser && (d.describe?.connectors ?? []).some(c => c.pending))
   // Jev enhancement is retired in Linxiq 1.0 (§2.2.B).
   const jevOn = () => false
   /** The computer to read the 做法库 from: the Agent's own when it keeps one, else the online one with the most flows. */
@@ -712,6 +718,10 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       }) } }))
     catalog = { at: hasPendingPlugins ? 0 : Date.now(), devices: described, tools, rejected: plugins.rejected }
     if (cacheFile) writeCatalog(cacheFile, catalog)
+    if (sharedCache?.set && (described.length > 0 || tools.size > 0)) {
+      sharedCache.set({ at: Date.now(), devices: structuredClone(described), tools: new Map([...tools].map(([k, v]) => [k, structuredClone(v)])) })
+    }
+    for (const notify of mergeListeners) { try { notify() } catch {} }
     // Tell the Agent when the list differs from the one it was last given (also after a first list answered early).
     toolsChanged()
     return catalog
@@ -741,19 +751,23 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         const { devices } = entry
         const baseTool = name === 'files' ? withCopies(entry.tool) : describeAgentTool(entry.tool, { jev: jevOn() })
         const tool = name === 'browser'
-          ? {
-            ...baseTool,
-            description: `${baseTool.description} Use action="status" for a read-only check of browser connection state and active sessions without launching a closed browser or opening tabs.`,
-            inputSchema: Array.isArray(baseTool.inputSchema?.properties?.action?.enum) && !baseTool.inputSchema.properties.action.enum.includes('status')
-              ? {
-                ...baseTool.inputSchema,
-                properties: {
-                  ...baseTool.inputSchema.properties,
-                  action: { ...baseTool.inputSchema.properties.action, enum: [...baseTool.inputSchema.properties.action.enum, 'status'] },
-                },
-              }
-              : baseTool.inputSchema,
-          }
+          ? (() => {
+            const schema = baseTool.inputSchema ?? { type: 'object', properties: {} }
+            const props = { ...(schema.properties ?? {}) }
+            if (Array.isArray(props.action?.enum) && !props.action.enum.includes('status')) {
+              props.action = { ...props.action, enum: [...props.action.enum, 'status'] }
+            }
+            if (props.session) {
+              const sDesc = typeof props.session.description === 'string' ? props.session.description : 'Named browser tab session (1-64 chars).'
+              props.session = { ...props.session, description: sDesc.includes('status') ? sDesc : `${sDesc} Optional only for action="status".` }
+            }
+            const req = Array.isArray(schema.required) ? schema.required.filter(r => r !== 'session') : undefined
+            return {
+              ...baseTool,
+              description: `${baseTool.description} Use action="status" (session optional) for a read-only check of browser connection state and active sessions without launching a closed browser or opening tabs.`,
+              inputSchema: { ...schema, properties: props, ...(req ? { required: req } : {}) },
+            }
+          })()
           : baseTool
         const here = name === 'services' && controller.here
           ? '; or "here": the computer you run on (a cloud sandbox or Linux server without linxiq is added to the account and started the first time, up to a minute)' : ''
@@ -1554,6 +1568,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           activeSessions,
         })
       }
+      if (toolName === 'browser' && target.browser && !['signin', 'handoff'].includes(rest.action) && (typeof rest.session !== 'string' || !rest.session.trim())) {
+        return oneText('session is required for link_browser actions other than "status" (1-64 chars [A-Za-z0-9_.-]).', true)
+      }
       // A browser that is not running starts first (link.browserOpen); one that closed since the list starts again once.
       const start = async () => {
         const opened = await controller.browserOpen(target.deviceId, target.browser)
@@ -1768,13 +1785,25 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       }
       if (method === 'ping') return write({ jsonrpc: '2.0', id, result: {} })
       if (method === 'tools/list') {
-        // On the session's first tools/list (cold start), wait briefly for the in-flight initial discovery so
-        // remote command/files/plugin tools are included instead of returning a partial list immediately.
+        // On the session's first tools/list (cold start), wait up to FIRST_LIST_WAIT_MS for both
+        // the initial discovery AND any still-pending plugin tool lists to settle so remote
+        // command/files/plugin tools are included instead of returning a partial list.
+        const deadline = Date.now() + FIRST_LIST_WAIT_MS
         const looking = discover().catch(() => {})
-        if (!catalog.tools.size || (sent === null && inflight)) {
+        if (!catalog.tools.size || (sent === null && (inflight || hasPendingPlugins()))) {
           let timer
-          const wait = new Promise(resolve => { timer = setTimeout(resolve, FIRST_LIST_WAIT_MS) })
+          const wait = new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now())) })
           try { await Promise.race([looking, wait]) } finally { clearTimeout(timer) }
+          const left = deadline - Date.now()
+          if (sent === null && left > 50 && (!catalog.tools.size || hasPendingPlugins())) {
+            await new Promise(resolve => {
+              let done = false
+              const finish = () => { if (done) return; done = true; clearTimeout(t); mergeListeners.delete(onMerge); resolve() }
+              const onMerge = () => { if (catalog.tools.size > 0 && !hasPendingPlugins()) finish() }
+              const t = setTimeout(finish, left)
+              mergeListeners.add(onMerge)
+            })
+          }
         }
         const tools = listTools()
         sent = structuredClone(signatureOf(tools))
