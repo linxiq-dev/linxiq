@@ -5,7 +5,9 @@
  * - Registers plugins dynamically into `mcpGateway` (which handles `wechat_*` -> `link_wechat_*`
  *   without double-prefixing and broadcasts `notifications/tools/list_changed`)
  * - Re-syncs whenever `pluginHost` emits `tools/list_changed` or plugins are enabled/disabled/uninstalled
- * - Enforces optional 24h Ed25519 entitlement lease check (`verifyLease`)
+ * - Enforces optional 24h Ed25519 entitlement lease check (`verifyPluginLease`) with online refresh
+ *   (single-flight + failure cooldown), persisting via refreshLease, and 7-day offline grace fallback
+ *   (signature is always verified; offline grace only tolerates expired exp, never forged tickets).
  */
 import { verifyPluginLease } from './lease.js'
 
@@ -34,8 +36,74 @@ export function bindPluginHostToMcpGateway({
   leasePublicKeys,
   userId = () => undefined,
   deviceId = () => undefined,
+  refreshLease = null,
+  leaseNow = () => Date.now(),
+  refreshCooldownMs = 60_000,
+  log = null,
 }) {
   const registered = new Set()
+  const refreshInFlight = new Map()
+  const lastRefreshFailedAt = new Map()
+  const lastWarnAt = new Map()
+
+  async function ensureLeaseAllows(pluginId) {
+    const resolvedKeys = typeof leasePublicKeys === 'function' ? leasePublicKeys() : leasePublicKeys
+    if (typeof getLease !== 'function' || !resolvedKeys) return true
+    const initialRecord = getLease(pluginId)
+    if (!initialRecord) return true
+
+    const check = (record, offline) => {
+      const pubKey = typeof resolvedKeys === 'string'
+        ? resolvedKeys
+        : (resolvedKeys?.[record?.keyId] ?? Object.values(resolvedKeys ?? {})[0])
+      if (!pubKey) throw Object.assign(new Error('no lease public key'), { code: 'PLUGIN_LEASE_INVALID' })
+      const ticket = typeof record === 'string' ? record : record?.ticket
+      verifyPluginLease(ticket, {
+        publicKey: pubKey,
+        pluginId,
+        userId: userId(),
+        deviceId: deviceId(),
+        offline,
+        now: leaseNow,
+      })
+    }
+
+    try { check(initialRecord, false); return true } catch { /* expired or needs refresh */ }
+
+    if (typeof refreshLease === 'function') {
+      const lastFail = lastRefreshFailedAt.get(pluginId) ?? 0
+      if (leaseNow() - lastFail >= refreshCooldownMs) {
+        let p = refreshInFlight.get(pluginId)
+        if (!p) {
+          p = Promise.resolve()
+            .then(() => refreshLease(pluginId, initialRecord))
+            .then(record => {
+              if (record) {
+                try { check(record, false); lastRefreshFailedAt.delete(pluginId); return record } catch { /* bad refreshed ticket */ }
+              }
+              lastRefreshFailedAt.set(pluginId, leaseNow())
+              return null
+            })
+            .catch(() => { lastRefreshFailedAt.set(pluginId, leaseNow()); return null })
+            .finally(() => { refreshInFlight.delete(pluginId) })
+          refreshInFlight.set(pluginId, p)
+        }
+        const refreshed = await p
+        if (refreshed) return true
+      }
+    }
+
+    // Offline grace: verifyPluginLease still verifies the Ed25519 signature and scope, only allowing an
+    // expired exp within PLUGIN_LEASE_OFFLINE_GRACE_MS. Forged or mismatched tickets can never pass here.
+    try { check(initialRecord, true); return true } catch {}
+
+    const lastW = lastWarnAt.get(pluginId) ?? 0
+    if (leaseNow() - lastW >= 300_000) {
+      lastWarnAt.set(pluginId, leaseNow())
+      try { log?.(`plugin mcp bridge: ${pluginId} lease invalid and refresh unavailable; withholding tools until a valid lease is available`) } catch {}
+    }
+    return false
+  }
 
   async function sync() {
     let snapshot
@@ -51,27 +119,8 @@ export function bindPluginHostToMcpGateway({
       const isLive = plugin.running === true || plugin.state === 'ready'
       if (!isLive || !plugin.enabled) continue
 
-      // Verify 24h Ed25519 entitlement lease when configured for commercial plugins
-      const resolvedKeys = typeof leasePublicKeys === 'function' ? leasePublicKeys() : leasePublicKeys
-      if (typeof getLease === 'function' && resolvedKeys) {
-        const leaseRecord = getLease(plugin.id)
-        if (leaseRecord) {
-          const pubKey = typeof resolvedKeys === 'string'
-            ? resolvedKeys
-            : (resolvedKeys[leaseRecord.keyId] ?? Object.values(resolvedKeys)[0])
-          const ticket = typeof leaseRecord === 'string' ? leaseRecord : leaseRecord.ticket
-          try {
-            verifyPluginLease(ticket, {
-              publicKey: pubKey,
-              pluginId: plugin.id,
-              userId: userId(),
-              deviceId: deviceId(),
-            })
-          } catch {
-            continue
-          }
-        }
-      }
+      // Verify 24h Ed25519 entitlement lease when configured; refresh online when expired, fall back to offline grace.
+      if (!await ensureLeaseAllows(plugin.id)) continue
 
       const rawTools = Array.isArray(plugin.liveTools) && plugin.liveTools.length
         ? plugin.liveTools

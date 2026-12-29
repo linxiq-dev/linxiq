@@ -140,7 +140,7 @@ import { pathToFileURL } from 'node:url'
 import { sharedStorage } from './storage/index.js'
 import { startV1DriveSync } from './storage/r2-cloud.js'
 import { runStorageCli } from './storage/cli.js'
-import { fetchMarketCatalog, installFromMarket, fetchAndVerifyLease, fetchSitePluginKeys, loadSavedLeases } from './plugins/market.js'
+import { fetchMarketCatalog, installFromMarket, fetchAndVerifyLease, fetchSitePluginKeys, loadSavedLeases, savePluginLease } from './plugins/market.js'
 import { createStoragePage } from './storage-window.js'
 import { createServices } from './services.js'
 import { WECHAT_WAKE_RPC } from './wechat-wake.js'
@@ -3643,6 +3643,22 @@ async function start() {
       leasePublicKeys: () => cachedLeasePublicKey,
       userId: () => undefined,
       deviceId: () => hostId,
+      refreshLease: async pluginId => {
+        if (!runtime || !settings.server) return null
+        const leaseKey = await refreshSiteLeaseKey()
+        if (!leaseKey) return null
+        const fresh = await fetchAndVerifyLease({
+          server: remoteServer(),
+          token: () => runtime.hostAccessToken(),
+          pluginId,
+          leasePublicKey: leaseKey,
+          deviceId: hostId,
+        })
+        const entry = { pluginId, ticket: fresh.ticket, verifiedAt: Date.now(), payload: fresh.verified?.payload ?? null }
+        savePluginLease(marketDir(), pluginId, entry)
+        return entry
+      },
+      log: line => console.log(line),
     })
     void refreshSiteLeaseKey()
     void pluginMcpBridge.sync().catch(() => {})
