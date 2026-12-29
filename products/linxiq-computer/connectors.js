@@ -183,8 +183,8 @@ export function createConnectors({ exec = false, files = false, desktop: hasDesk
       const entry = connectors.get(connector)?.tools.get(name) ?? (grantKind === 'assist' && connector === 'computer' ? optional.get(name) : undefined)
       // DivKit cards went with 0.10.23 (an Agent that still has the old list, DSH's assistant).
       if (!entry && name === 'show_card') throw new Error('show_card is gone: use link_canvas { device, card: "Markdown" | free: "HTML" | draw | text } to show something on this screen')
-      if (!entry && connector === 'computer' && name === 'files') throw new Error('Remote file access (files) is turned off on this computer. Enable "Allow remote file access" in Linxiq settings (or run `linxiq control switches \'{"files":true}\'` on headless Linux).')
-      if (!entry && connector === 'computer' && name === 'command') throw new Error('Remote terminal access (command/exec) is turned off on this computer. Enable "Allow terminal" in Linxiq settings (or run `linxiq control switches \'{"exec":true}\'` on headless Linux).')
+      if (!entry && !grantId && connector === 'computer' && name === 'files') throw new Error('Remote file access (files) is turned off on this computer. Enable "Allow remote file access" in Linxiq settings (or run `linxiq control switches \'{"files":true}\'` on headless Linux).')
+      if (!entry && !grantId && connector === 'computer' && name === 'command') throw new Error('Remote terminal access (command/exec) is turned off on this computer. Enable "Allow terminal" in Linxiq settings (or run `linxiq control switches \'{"exec":true}\'` on headless Linux).')
       if (!entry && connector === 'computer' && name === 'computer' && !hasDesktop) throw new Error('Desktop automation (computer) is unavailable on this headless Linux machine (no DISPLAY or WAYLAND_DISPLAY).')
       if (!entry) throw new Error(`Unknown tool ${connector}/${name}`)
       // An Agent of an assistance draws here as a guest (canvas.js): under the rules for somebody else's screen.

@@ -55,12 +55,12 @@ function writeBytes(data, encoding) {
   return Math.floor(data.replace(/\s/g, '').length * 3 / 4) - padding
 }
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */
-const FIRST_LIST_WAIT_MS = 6_000
+const FIRST_LIST_WAIT_MS = 5_000
 /** How long one device's tool list may take, answered behind the list when it is late (LOOKUP_BUDGET_MS). */
 const TOOLS_TIMEOUT_MS = 6_000
 /** How long link_devices waits for the devices in all: those slower keep what they said last time until they answer. */
-const LOOKUP_BUDGET_MS = 3_500
-const DEVICE_LIST_TIMEOUT_MS = 6_000
+const LOOKUP_BUDGET_MS = 1_500
+const DEVICE_LIST_TIMEOUT_MS = 2_200
 /** What a computer says changed is looked at this much later: several changes come together (a plugin starts, then its tools). */
 const CHANGED_MS = 250
 /** Never ask the Server for the device list more often than this, even when asked to refresh (it rate-limits). */
@@ -644,7 +644,18 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const route = connectorFor(device, connector)
       if (!route) continue
       const same = item => item.route === route && item.connector.type === connector.type
-      const offered = results.get(device.name)?.find(same)?.offered ?? null
+      const resEntry = results.get(device.name)?.find(same)
+      let offered = resEntry?.offered ?? null
+      // When refresh is still waiting on a slow peer's plugin tool list (resEntry is undefined — NOT
+      // explicitly failed/denied), keep its previously verified plugin tools instead of flashing
+      // `discovering… retry`; once offeredBy finishes in the background, behind() reconciles it.
+      if (isPlugin(route) && !resEntry) {
+        const declared = new Set(Array.isArray(connector.tools) ? connector.tools : [])
+        const prev = [...catalog.tools.entries()]
+          .filter(([name, entry]) => declared.has(name) && entry.routes?.get(device.deviceId) === route)
+          .map(([, entry]) => entry.tool)
+        if (prev.length) offered = prev
+      }
       lists.push({ device, connector, route, offered })
       if (isPlugin(route)) continue
       if (!offered) {
