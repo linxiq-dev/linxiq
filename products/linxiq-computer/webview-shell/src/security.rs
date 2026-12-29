@@ -1,4 +1,4 @@
-//! Security policy, origin isolation, constant-time nonce verification, strict 33-command IPC
+//! Security policy, origin isolation, constant-time nonce verification, strict 34-command IPC
 //! allowlist, and per-command schema validation for `linxiq-webview-shell` (§3.5, M3.7).
 
 use serde_json::{json, Map, Value};
@@ -13,8 +13,8 @@ pub const BRIDGE_VERSION: &str = "1.0";
 /// Strict CSP applied to every response served over the isolated local origin.
 pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https: http://127.0.0.1:*; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
-/// Complete frozen 33-command allowlist (zero arbitrary shell/fs/eval).
-pub const ALLOWED_COMMANDS: [&str; 33] = [
+/// Complete frozen 34-command allowlist (zero arbitrary shell/fs/eval).
+pub const ALLOWED_COMMANDS: [&str; 34] = [
     "paths.get",
     "paths.migrate",
     "autostart.get",
@@ -30,6 +30,7 @@ pub const ALLOWED_COMMANDS: [&str; 33] = [
     "storage.getConflicts",
     "storage.resolveConflict",
     "daemon.status",
+    "daemon.update",
     "auth.login",
     "auth.cancel",
     "auth.logout",
@@ -403,6 +404,33 @@ fn validate_command_payload(
         | "canvas.get" => {
             require_only_keys(obj, &[])?;
             Ok(json!({}))
+        }
+        "daemon.update" => {
+            require_only_keys(obj, &["look", "interrupt"])?;
+            let look = obj
+                .get("look")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "look must be boolean"))
+                })
+                .transpose()?;
+            let interrupt = obj
+                .get("interrupt")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or_else(|| IpcError::new("INVALID_PAYLOAD", "interrupt must be boolean"))
+                })
+                .transpose()?;
+            let mut normalized = Map::new();
+            if let Some(value) = look {
+                normalized.insert("look".into(), Value::Bool(value));
+            }
+            if let Some(value) = interrupt {
+                normalized.insert("interrupt".into(), Value::Bool(value));
+            }
+            Ok(Value::Object(normalized))
         }
         "paths.migrate" => {
             require_only_keys(obj, &["target", "newPath"])?;
@@ -1439,8 +1467,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_commands_and_accepts_all_33_allowlisted_commands() {
-        assert_eq!(ALLOWED_COMMANDS.len(), 33);
+    fn rejects_unknown_commands_and_accepts_all_34_allowlisted_commands() {
+        assert_eq!(ALLOWED_COMMANDS.len(), 34);
 
         for bad_cmd in [
             "shell.exec",
@@ -1482,6 +1510,9 @@ mod tests {
             ("storage.getConflicts", json!({})),
             ("storage.resolveConflict", json!({ "path": "notes/todo.md", "resolution": "local" })),
             ("daemon.status", json!({})),
+            ("daemon.update", json!({})),
+            ("daemon.update", json!({ "look": true })),
+            ("daemon.update", json!({ "look": false, "interrupt": true })),
             ("auth.login", json!({})),
             ("auth.cancel", json!({})),
             ("auth.logout", json!({})),
@@ -1510,12 +1541,17 @@ mod tests {
             ("plugins.settingsSet", json!({ "id": "wechat", "change": { "key": "agent-peer-1", "action": "linxiq:revoke" } })),
             ("plugins.settingsSet", json!({ "id": "wechat", "change": { "action": "refresh" } })),
         ];
-        assert_eq!(valid_cases.len(), 39);
+        assert_eq!(valid_cases.len(), 42);
         for (cmd, payload) in valid_cases {
             let body = envelope(cmd, payload);
             let validated = validate_ipc_request("http://linxiq.local/", TEST_WIN_ORIGIN, TEST_NONCE, &body)
                 .unwrap_or_else(|e| panic!("command {cmd} should succeed: {:?}", e.1));
             assert_eq!(validated.command, cmd);
+        }
+        for payload in [json!({ "look": "true" }), json!({ "interrupt": 1 }), json!({ "url": "https://example.com" })] {
+            let invalid = envelope("daemon.update", payload);
+            let err = validate_ipc_request("http://linxiq.local/", TEST_WIN_ORIGIN, TEST_NONCE, &invalid).unwrap_err().1;
+            assert_eq!(err.code, "INVALID_PAYLOAD");
         }
         let invalid_pane = envelope("system.openPrivacySettings", json!({ "pane": "other" }));
         let err = validate_ipc_request("http://linxiq.local/", TEST_WIN_ORIGIN, TEST_NONCE, &invalid_pane).unwrap_err().1;

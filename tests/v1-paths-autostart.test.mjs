@@ -185,8 +185,8 @@ test('M3.2 autostart.js toggles Windows service Manual/Auto & Run key, and clean
   }
 })
 
-test('M3.7 §3.5 webview-bridge.js enforces 33-command allowlist & hardened payload schemas', async () => {
-  assert.equal(ALLOWED_IPC_COMMANDS.length, 33)
+test('M3.7 §3.5 webview-bridge.js enforces 34-command allowlist & hardened payload schemas', async () => {
+  assert.equal(ALLOWED_IPC_COMMANDS.length, 34)
 
   // Unknown command rejected
   assert.throws(() => validateIpcCommandPayload('shell.exec', { cmd: 'whoami' }), { code: 'IPC_COMMAND_FORBIDDEN' })
@@ -230,15 +230,32 @@ test('M3.7 §3.5 webview-bridge.js enforces 33-command allowlist & hardened payl
   assert.throws(() => validateIpcCommandPayload('vault.put', { id: 'item_1', baseRev: 0, value: { value: 'x' }, kind: 'api_key', name: 'Example', command: 'env' }), { code: 'INVALID_PAYLOAD' })
   assert.throws(() => validateIpcCommandPayload('vault.put', { id: 'item_1', baseRev: 0, value: { value: 'x' }, kind: 'api_key', name: 'Example', meta: { grants: { 'request:device_1': { secret: 'item_1', agent: 'run:other', at: 1, by: 'account' } } } }), { code: 'INVALID_PAYLOAD' })
 
+  assert.deepEqual(validateIpcCommandPayload('daemon.update', {}), {})
+  assert.deepEqual(validateIpcCommandPayload('daemon.update', { look: true }), { look: true })
+  assert.deepEqual(validateIpcCommandPayload('daemon.update', { look: false, interrupt: true }), { look: false, interrupt: true })
+  assert.throws(() => validateIpcCommandPayload('daemon.update', { look: 'yes' }), { code: 'INVALID_PAYLOAD' })
+  assert.throws(() => validateIpcCommandPayload('daemon.update', { interrupt: 1 }), { code: 'INVALID_PAYLOAD' })
+  assert.throws(() => validateIpcCommandPayload('daemon.update', { url: 'https://evil.example' }), { code: 'INVALID_PAYLOAD' })
+
   // End-to-end dispatch test
   const settings = { contextInjectPaths: ['AGENTS.md'] }
   const privacyOpened = []
   const permissionWrites = []
+  const updateCalls = []
   const problem = { id: 'screen-recording', text: '没有允许灵栖录制屏幕', fix: '打开系统设置并允许灵栖' }
   const dispatch = createWebViewIpcDispatcher({
     settings,
     writeSettings: () => {},
-    getStatus: () => ({ version: '1.0.0', online: true, problems: [problem, { unexpected: true }] }),
+    getStatus: () => ({
+      version: '1.0.0-rc.15',
+      online: true,
+      problems: [problem, { unexpected: true }],
+      update: { state: 'available', version: '1.0.0-rc.16', secretLeak: 'strip-me' },
+    }),
+    askUpdate: async opts => {
+      updateCalls.push(opts)
+      return { state: opts.look ? 'available' : 'installing', version: '1.0.0-rc.16', extra: 'drop' }
+    },
     getMcpPort: () => 48123,
     openExternalUrl: async () => {},
     openPrivacySettings: async pane => { privacyOpened.push(pane) },
@@ -251,7 +268,11 @@ test('M3.7 §3.5 webview-bridge.js enforces 33-command allowlist & hardened payl
   assert.equal(st.online, true)
   assert.equal(st.mcpPort, 48123)
   assert.deepEqual(st.problems, [problem])
+  assert.deepEqual(st.update, { state: 'available', version: '1.0.0-rc.16' })
   assert.equal(st.platform, process.platform)
+  assert.deepEqual(await dispatch('daemon.update', { look: true }), { state: 'available', version: '1.0.0-rc.16' })
+  assert.deepEqual(await dispatch('daemon.update', { look: false, interrupt: true }), { state: 'installing', version: '1.0.0-rc.16' })
+  assert.deepEqual(updateCalls, [{ look: true }, { look: false, interrupt: true }])
   assert.deepEqual(await dispatch('system.openPrivacySettings', { pane: 'screen-recording' }), { opened: true })
   assert.deepEqual(privacyOpened, ['screen-recording'])
   assert.deepEqual(await dispatch('system.setToolPermissions', { exec: true }), { exec: true, files: false, revision: 1, appliedRevision: 0 })

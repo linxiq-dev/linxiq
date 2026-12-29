@@ -2130,6 +2130,7 @@ async function start() {
     settings,
     writeSettings,
     getStatus: () => ({ ...control.status(), deviceId: hostId }),
+    askUpdate: opts => control.handle('askUpdate', opts),
     getMcpPort: () => mcpGateway?.port ?? null,
     getPluginHost: () => plugins,
     getDriveEngine: () => storage,

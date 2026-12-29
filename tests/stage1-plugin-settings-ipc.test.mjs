@@ -6,8 +6,8 @@ import {
   validateIpcCommandPayload,
 } from '../products/linxiq-computer/webview-bridge.js'
 
-test('33-command allowlist exposes full plugin settings commands without allowing forged context', () => {
-  assert.equal(ALLOWED_IPC_COMMANDS.length, 33)
+test('34-command allowlist exposes full plugin settings commands without allowing forged context', () => {
+  assert.equal(ALLOWED_IPC_COMMANDS.length, 34)
   for (const cmd of ['plugins.settingsGet', 'plugins.settingsSet', 'plugins.settingsPoll']) {
     assert.ok(ALLOWED_IPC_COMMANDS.includes(cmd), `${cmd} must be allowlisted`)
   }

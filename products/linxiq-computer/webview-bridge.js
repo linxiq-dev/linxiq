@@ -2,13 +2,15 @@
  * Linxiq 1.0 System WebView Shell Host & Privilege Bridge (M3.7, §3.5).
  *
  * Manages the `linxiq-webview` (WebView2 / WKWebView / WebKitGTK) process and dispatches
- * the frozen 33-command local privilege bridge allowlist with defense-in-depth schema
+ * the frozen 34-command local privilege bridge allowlist with defense-in-depth schema
  * validation matching `webview-shell/src/security.rs` and remote-server `contracts/webview-ipc.ts`.
  */
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { eachLine } from './lines.js'
+import { PACKAGE_BYTES } from './plugins/lxp.js'
 import {
   resolvePaths,
   migrateDirectory,
@@ -32,6 +34,7 @@ export const ALLOWED_IPC_COMMANDS = Object.freeze([
   'storage.getConflicts',
   'storage.resolveConflict',
   'daemon.status',
+  'daemon.update',
   'auth.login',
   'auth.cancel',
   'auth.logout',
@@ -59,6 +62,46 @@ const CONFLICT_RESOLUTIONS = new Set(['local', 'cloud', 'agent'])
 
 function ipcErr(code, message) {
   return Object.assign(new Error(message), { code })
+}
+
+function sanitizeUpdateStatus(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const out = { state: typeof raw.state === 'string' ? raw.state : 'idle' }
+  if (typeof raw.version === 'string') out.version = raw.version
+  if (typeof raw.published === 'string' || raw.published === null) out.published = raw.published
+  if (typeof raw.at === 'string') out.at = raw.at
+  if (typeof raw.error === 'string') out.error = raw.error
+  if (typeof raw.reason === 'string') out.reason = raw.reason
+  if (Number.isFinite(raw.received)) out.received = raw.received
+  if (Number.isFinite(raw.total)) out.total = raw.total
+  return out
+}
+
+async function downloadPluginPackage(packageUrl, fetchFn = globalThis.fetch) {
+  const response = await fetchFn(packageUrl, {
+    redirect: 'error',
+    credentials: 'omit',
+    signal: AbortSignal.timeout(5 * 60_000),
+  })
+  if (!response?.ok || !response.body) {
+    await response?.body?.cancel?.().catch?.(() => {})
+    throw ipcErr('PLUGIN_DOWNLOAD_FAILED', `插件包下载失败（HTTP ${response?.status ?? 0}）`)
+  }
+  const declared = Number(response.headers?.get?.('content-length'))
+  if (Number.isFinite(declared) && declared > PACKAGE_BYTES) {
+    await response.body.cancel?.().catch?.(() => {})
+    throw ipcErr('PLUGIN_TOO_LARGE', '插件包超过大小限制')
+  }
+  const chunks = []
+  let total = 0
+  for await (const chunk of response.body) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    total += buf.length
+    if (total > PACKAGE_BYTES) throw ipcErr('PLUGIN_TOO_LARGE', '插件包超过大小限制')
+    chunks.push(buf)
+  }
+  if (total === 0) throw ipcErr('PLUGIN_DOWNLOAD_FAILED', '插件包为空')
+  return Buffer.concat(chunks)
 }
 
 function assertOnlyKeys(obj, allowed) {
@@ -237,6 +280,19 @@ export function validateIpcCommandPayload(command, payload = {}) {
     case 'vault.init':
       assertOnlyKeys(payload, [])
       return {}
+    case 'daemon.update': {
+      assertOnlyKeys(payload, ['look', 'interrupt'])
+      const out = {}
+      if (payload.look !== undefined) {
+        if (typeof payload.look !== 'boolean') throw ipcErr('INVALID_PAYLOAD', 'look must be boolean')
+        out.look = payload.look
+      }
+      if (payload.interrupt !== undefined) {
+        if (typeof payload.interrupt !== 'boolean') throw ipcErr('INVALID_PAYLOAD', 'interrupt must be boolean')
+        out.interrupt = payload.interrupt
+      }
+      return out
+    }
     case 'paths.migrate': {
       assertOnlyKeys(payload, ['target', 'newPath'])
       if (payload.target !== 'dataDir' && payload.target !== 'driveDir') {
@@ -442,12 +498,13 @@ export function validateIpcCommandPayload(command, payload = {}) {
 }
 
 /**
- * Create the daemon-side dispatcher for the 30 WebView privilege bridge commands.
+ * Create the daemon-side dispatcher for the 34 WebView privilege bridge commands.
  */
 export function createWebViewIpcDispatcher({
   settings,
   writeSettings,
   getStatus,
+  askUpdate,
   getMcpPort = () => null,
   getPluginHost = () => null,
   getDriveEngine = () => null,
@@ -466,6 +523,7 @@ export function createWebViewIpcDispatcher({
   readVaultItem,
   writeVaultItem,
   onCleanQuit,
+  fetchPluginPackage = globalThis.fetch,
   pathsApi = { resolvePaths, migrateDirectory },
   autostartApi = { getAutostart, setAutostart, requestCleanQuit },
 } = {}) {
@@ -530,13 +588,42 @@ export function createWebViewIpcDispatcher({
       case 'plugins.action': {
         const host = getPluginHost?.()
         if (!host) throw ipcErr('UNAVAILABLE', 'Plugin host unavailable')
+        if (payload.action === 'install') {
+          if (!payload.packageUrl) {
+            return host.owner({ action: 'installCatalog', params: { id: payload.id } })
+          }
+          const bytes = await downloadPluginPackage(payload.packageUrl, fetchPluginPackage)
+          let stagingBase
+          try {
+            const dataDir = pathsApi?.resolvePaths?.()?.dataDir
+            stagingBase = dataDir ? join(dataDir, 'plugins', '.webview-staging') : join(tmpdir(), 'linxiq-webview-staging')
+            mkdirSync(stagingBase, { recursive: true, mode: 0o700 })
+          } catch {
+            stagingBase = join(tmpdir(), 'linxiq-webview-staging')
+            mkdirSync(stagingBase, { recursive: true, mode: 0o700 })
+          }
+          const staging = mkdtempSync(join(stagingBase, 'pkg-'))
+          try {
+            const sourceDir = join(staging, 'plugin.lxp')
+            writeFileSync(sourceDir, bytes, { flag: 'wx', mode: 0o600 })
+            const installed = await host.owner({ action: 'install', params: { sourceDir } })
+            if (installed?.ok && installed.kept !== true) {
+              await host.owner({ action: 'enable', params: { id: installed.id || payload.id } }).catch(() => {})
+            }
+            return installed
+          } finally {
+            rmSync(staging, { recursive: true, force: true })
+          }
+        }
+        if (payload.action === 'uninstall') {
+          return host.owner({ action: 'remove', params: { id: payload.id } })
+        }
         return host.owner({
           action: payload.action,
           params: {
             id: payload.id,
             ...(payload.version ? { version: payload.version } : {}),
             ...(payload.channel ? { channel: payload.channel } : {}),
-            ...(payload.packageUrl ? { packageUrl: payload.packageUrl } : {}),
             ...(payload.clearData !== undefined ? { clearData: payload.clearData } : {}),
           },
         })
@@ -584,8 +671,13 @@ export function createWebViewIpcDispatcher({
           problems: Array.isArray(st.problems) ? st.problems.filter(problem =>
             problem && typeof problem.id === 'string' && typeof problem.text === 'string' && typeof problem.fix === 'string'
           ).slice(0, 8).map(problem => ({ id: problem.id, text: problem.text, fix: problem.fix })) : [],
+          update: sanitizeUpdateStatus(st.update),
           pairing: pairingSnapshot(),
         }
+      }
+      case 'daemon.update': {
+        if (typeof askUpdate !== 'function') throw ipcErr('UNAVAILABLE', 'Update manager unavailable')
+        return sanitizeUpdateStatus(await askUpdate(payload))
       }
       case 'auth.login': {
         if (typeof loginAccount !== 'function') throw ipcErr('UNAVAILABLE', 'Device authorization unavailable')
