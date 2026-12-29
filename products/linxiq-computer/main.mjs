@@ -228,6 +228,8 @@ localProblems.versions(VERSION, () => installedAppVersion())
 const DEFAULT_SERVER = typeof __LINXIQ_DEFAULT_SERVER__ === 'string' ? __LINXIQ_DEFAULT_SERVER__ : 'http://127.0.0.1:8080'
 /** A Windows service install: this runtime is SYSTEM in session 0; the person's desktop is reached through the session host. */
 const SERVICE = process.platform === 'win32' && process.env.LINXIQ_MODE === 'service'
+/** A Windows 1.0 service-managed user daemon: runs as the signed-in user in session 1 under linxiq-service (SYSTEM). */
+const SERVICE_USER = process.platform === 'win32' && process.env.LINXIQ_MODE === 'service-user'
 const LAB = process.env.LINXIQ_MODE === 'lab'
 /** A Server on this very computer needs no HTTPS. By its name too: a browser treats http://localhost as a secure page, never a bare address. */
 const LOOPBACK = ['localhost', '127.0.0.1', '[::1]']
@@ -1363,8 +1365,17 @@ async function start() {
     writeFileSync(join(dir, `${name}.tmp`), JSON.stringify({ file, args, at: Date.now() }))
     renameSync(join(dir, `${name}.tmp`), join(dir, `${name}.json`))
   })
-  // The installer stops this service: the service runs it, outside the job it stops (windows/service).
-  const install = SERVICE ? file => writeFileSync(join(home, 'service', 'install-request.json'), JSON.stringify({ file, at: Date.now() })) : undefined
+  // The installer stops this service and needs elevation: ask linxiq-service (SYSTEM) to run it
+  // outside the daemon job in both legacy session-0 `service` mode and 1.0 `service-user` mode.
+  const install = (SERVICE || SERVICE_USER)
+    ? file => {
+        const dir = join(home, 'service')
+        mkdirSync(dir, { recursive: true })
+        const tmp = join(dir, 'install-request.json.tmp')
+        writeFileSync(tmp, JSON.stringify({ file, at: Date.now() }))
+        renameSync(tmp, join(dir, 'install-request.json'))
+      }
+    : undefined
   const updater = createUpdater({ home, version: VERSION, filesAllowed: () => settings.connectors?.computer?.files === true, ...(install ? { run: install } : {}) })
   // The Agents' links of this person's `linxiq mcp` processes, one per Agent (agent-links.js); not as the service.
   const agentLinks = SERVICE ? null : createAgentLinks({ baseHome, readSettings: file => readSettings(file), serverRequest,

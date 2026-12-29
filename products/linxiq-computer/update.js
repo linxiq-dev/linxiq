@@ -75,7 +75,9 @@ export function createUpdater({ home, version, filesAllowed, platform = process.
 }
 
 function defaultRun(file) {
-  spawn(file, ['/S'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+  const child = spawn(file, ['/S'], { detached: true, stdio: 'ignore', windowsHide: true })
+  child.on('error', error => console.warn(`auto-update: failed to launch ${basename(file)}: ${error.message}`))
+  child.unref()
 }
 
 /** The Mac's or Linux's self-update for the linxiq running here (self-update.js); none elsewhere. */

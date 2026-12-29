@@ -26,6 +26,8 @@ test('the sole local MCP gateway registers link_secrets through the shared permi
   assert.match(source, /else agentRuntime\?\.close\(\)/)
   assert.match(source, /openPrivacySettings: async pane =>/)
   assert.match(source, /Privacy_ScreenCapture/)
+  assert.match(source, /const SERVICE_USER = process\.platform === 'win32' && process\.env\.LINXIQ_MODE === 'service-user'/)
+  assert.match(source, /const install = \(SERVICE \|\| SERVICE_USER\)/)
 })
 
 function localRpc(port, body) {
