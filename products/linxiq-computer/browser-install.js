@@ -204,8 +204,8 @@ const LABEL = {
   developer: /^(开发者模式|开发人员模式|开发人員模式|Developer mode)$/i,
   load: /^(加载未打包的扩展程序|加载已解压的扩展程序|加载解压缩的扩展|Load unpacked)$/i,
   dialog: /选择扩展|扩展程序目录|Select the extension|extension directory|选择文件夹|Select Folder|^(Open|打开|開啟)$/i,
-  folder: /^(文件夹[:：]?|Folder[:：]?)$/i,
-  choose: /^(选择文件夹|Select Folder|选择|Select)$/i,
+  folder: /^(文件夹(?:\s*\(&?[A-Z]\))?[:：]?|Folder(?:\s*\(&?[A-Z]\))?[:：]?)$/i,
+  choose: /^(选择文件夹|Select Folder|选择|Select)(?:\s*\(&?[A-Z]\))?$/i,
 }
 const PROCESS = { chrome: /chrome/i, edge: /msedge|microsoft edge/i, brave: /brave/i, opera: /opera/i, vivaldi: /vivaldi/i, chromium: /chrom/i }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -222,6 +222,67 @@ async function frontMacApplication() {
 function rows(read) {
   const snapshot = read?.data?.snapshot_id, tree = String(read?.data?.tree_markdown ?? read?.text ?? '')
   return [...tree.matchAll(/\[(\d+)\] (\w+) "([^"]*)"([^\n]*)/g)].map(match => ({ token: `${snapshot}:${match[1]}`, role: match[2].replace(/^AX/, ''), name: match[3], line: match[0] }))
+}
+
+const findFolderField = fields =>
+  fields.find(row => row.role === 'Edit' && /\bid=1152\b/.test(row.line)) ??
+  fields.find(row => row.role === 'Edit' && LABEL.folder.test(row.name)) ??
+  fields.find(row => row.role === 'Edit' && !/\bid=System\./.test(row.line) && /文件夹|Folder/i.test(row.name))
+
+const findChooseButton = fields =>
+  fields.find(row => row.role === 'Button' && LABEL.choose.test(row.name)) ??
+  fields.find(row => row.role === 'Button' && /\bid=1\b/.test(row.line))
+
+const findAddressField = fields =>
+  fields.find(row => row.role === 'Edit' && (/\bid=41477\b/.test(row.line) || /^(地址|Address)/i.test(row.name)))
+
+/**
+ * Pick `folder` in a Windows Common Item Dialog (FOS_PICKFOLDERS).
+ * Primary path: fill the Folder edit box (Control ID 1152) and click "Select Folder" (IDOK = 1).
+ * Fallback for Windows 11 UIA bug: Win11's UIA proxy frequently exposes Edit 1152 as an unnamed
+ * ControlType.Pane, so it is omitted from get_window_state while the confirm button (id=1) remains.
+ * When that happens, focus the dialog's address bar (Ctrl+L), navigate into `folder`, then re-read
+ * and click the confirm button.
+ */
+export async function pickWindowsFolder({ desktop, where, folder, delay = sleep }) {
+  const readDialog = () => desktop('get_window_state', { ...where, max_elements: 1500, include_screenshot: false })
+  let field, choose
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (attempt > 0) await delay(200)
+    const fields = rows(await readDialog())
+    field = findFolderField(fields)
+    choose = findChooseButton(fields)
+    if (field && choose) break
+    if (choose && attempt >= 1) break
+  }
+  if (field && choose) {
+    await desktop('run_steps', {
+      ...where,
+      steps: [
+        { tool: 'set_value', args: { element_token: field.token, value: folder } },
+        { tool: 'click', args: { element_token: choose.token } },
+      ],
+    })
+    return
+  }
+  if (!choose) throw new Error('The folder dialog has no folder field or button')
+  await desktop('bring_to_front', where).catch(() => {})
+  await desktop('hotkey', { ...where, keys: ['ctrl', 'l'], delivery_mode: 'foreground' })
+  await delay(200)
+  const addr = findAddressField(rows(await readDialog().catch(() => null)))
+  const filled = addr && (await desktop('set_value', { ...where, element_token: addr.token, value: folder }).catch(() => null))?.ok === true
+  if (!filled) {
+    const typed = await desktop('type_text', { ...where, text: folder, delivery_mode: 'foreground' })
+    if (typed?.ok === false) throw new Error('The folder dialog could not accept the extension folder path')
+  }
+  await desktop('press_key', { ...where, key: 'return', delivery_mode: 'foreground' })
+  let confirm
+  for (let attempt = 0; attempt < 6 && !confirm; attempt++) {
+    await delay(attempt === 0 ? 400 : 200)
+    confirm = findChooseButton(rows(await readDialog().catch(() => null)))
+  }
+  if (!confirm) throw new Error('The folder dialog lost its confirm button after navigating to the extension folder')
+  await desktop('click', { ...where, element_token: confirm.token })
 }
 
 /**
@@ -330,11 +391,7 @@ export async function installExtension({ desktop, connected, home, token, brand,
   if (process.platform === 'win32') {
     if (!dialog) throw new Error('The folder dialog did not open')
     const where = { pid: dialog.pid, window_id: dialog.window_id }
-    const fields = rows(await desktop('get_window_state', { ...where, max_elements: 300 }))
-    const field = fields.find(row => row.role === 'Edit' && LABEL.folder.test(row.name)) ?? fields.find(row => row.role === 'Edit' && /文件夹|Folder/i.test(row.name))
-    const choose = fields.find(row => row.role === 'Button' && LABEL.choose.test(row.name))
-    if (!field || !choose) throw new Error('The folder dialog has no folder field or button')
-    await desktop('run_steps', { ...where, steps: [{ tool: 'set_value', args: { element_token: field.token, value: prepared.folder } }, { tool: 'click', args: { element_token: choose.token } }] })
+    await pickWindowsFolder({ desktop, where, folder: prepared.folder })
   } else {
     // Go to Folder is a second, untitled native sheet in recent Edge.
     // Keep input bound to that exact window, then return to the Open panel.
