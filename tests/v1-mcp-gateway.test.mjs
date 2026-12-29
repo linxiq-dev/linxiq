@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { execFileSync } from 'node:child_process'
 import {
+  BASE_INSTRUCTIONS,
   CONTEXT_MAX_BYTES,
   CONTEXT_URI,
   createLocalMcpGateway,
@@ -124,12 +125,19 @@ test('M3.1 MCP gateway: AGENTS.md 1..N auto-inject, 32 KiB cap, linxiq://context
       return { body: res.json(), sessionId: res.headers['mcp-session-id'] }
     }
 
-    // 1. initialize returns instructions capped at <= 32 KiB + truncation pointer
+    // 1. initialize returns instructions with drive portion capped at <= 32 KiB + truncation pointer
     const init = await rpc('initialize', {})
     const instructions = init.body.result.instructions
     assert.ok(instructions.includes('Always verify before deploy.'))
     assert.ok(instructions.includes(CONTEXT_URI))
-    assert.ok(Buffer.byteLength(instructions, 'utf8') <= CONTEXT_MAX_BYTES + 1024)
+    assert.ok(Buffer.byteLength(instructions, 'utf8') <= CONTEXT_MAX_BYTES + Buffer.byteLength(BASE_INSTRUCTIONS, 'utf8') + 512)
+    for (const toolName of [
+      'link_devices', 'link_context', 'link_command', 'link_files', 'link_browser', 'link_browser_profiles',
+      'link_computer', 'link_preview', 'link_canvas', 'link_storage', 'link_secrets', 'link_flows',
+      'link_services', 'link_assist', 'link_plugin_events', 'link_feedback',
+    ]) {
+      assert.ok(BASE_INSTRUCTIONS.includes(toolName), `BASE_INSTRUCTIONS must guide ${toolName}`)
+    }
 
     // 2. resources/read linxiq://context returns context
     const ctxRes = await rpc('resources/read', { uri: CONTEXT_URI }, { 'mcp-session-id': init.sessionId })

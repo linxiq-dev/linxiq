@@ -911,7 +911,11 @@ async function start() {
     if (!system) return
     try {
       const response = await fetch(new URL('/api/v1/device/system', settings.server), { method: 'PUT', signal: AbortSignal.timeout(10_000),
-        headers: { authorization: `Bearer ${await current.hostAccessToken()}`, 'content-type': 'application/json' },
+        headers: {
+          authorization: `Bearer ${await current.hostAccessToken()}`,
+          'content-type': 'application/json',
+          'x-linxiq-client-version': VERSION,
+        },
         body: JSON.stringify({ os: system, ...(model ? { model } : {}), ...(cpu ? { cpu: cpu.slice(0, 120) } : {}),
           ...(Number.isInteger(memoryGB) ? { memoryGB } : {}), ...(arch ? { arch } : {}) }) })
       if (!response.ok && response.status !== 404) console.warn(`device system: Remote answered ${response.status}`)
@@ -3634,8 +3638,6 @@ async function start() {
       closeDesktop: device => viewer.viewEnd({ deviceId: device.deviceId }),
       log: line => console.log(line),
     }),
-    allowedTools: ['link_devices', 'link_computer', 'link_command', 'link_files', 'link_browser', 'link_browser_profiles',
-      'link_assist', 'link_preview', 'link_feedback', 'link_flows', 'link_secrets', 'link_services', 'link_canvas', 'link_plugin_events'],
   })
   try {
     mcpGateway = await createLocalMcpGateway({
@@ -4132,7 +4134,17 @@ async function status() {
   const store = settings?.server ? identities(settings) : null
   const identity = store && existsSync(join(store.directory, 'device.json')) ? await store.loadOrCreate(settings.name) : null
   const installed = managedDeviceDrivers()
-  console.log(JSON.stringify({ version:VERSION, signIns, device: settings?.server ? { server: settings.server, name: settings.name, deviceId: identity?.deviceId ?? null, machineId: settings.machineId, connectors: settings.connectors } : 'not signed in (linxiq login)',
+  const live = await requestControl('status', {}, home, 1500).catch(() => null)
+  console.log(JSON.stringify({ version:VERSION, signIns,
+    daemonRunning: Boolean(live),
+    device: settings?.server ? {
+      server: settings.server,
+      name: live?.name ?? settings.name,
+      deviceId: identity?.deviceId ?? null,
+      machineId: settings.machineId,
+      ...(live ? { online: live.online === true, switches: live.switches } : { switches: null, switchesNote: 'daemon not running; settings.json connectors are not authoritative until synced from server' }),
+      connectors: settings.connectors,
+    } : 'not signed in (linxiq login)',
     controller: settings?.controller ?? 'not signed in (linxiq connect)', home,
     drivers: installed.desktop ? { desktop: installed.desktopVersion } : `not installed (linxiq drivers installs Cua ${DEVICE_DRIVER_VERSIONS.desktop})`,
     // dsh-screen comes with the installer (screen video); without it the live view falls back to screenshots.

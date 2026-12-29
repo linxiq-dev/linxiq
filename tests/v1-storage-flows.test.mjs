@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   DIRECT_UPLOAD_MAX_BYTES,
+  DRIVE_ANCHOR_FILENAME,
   createDriveSyncEngine,
 } from '../products/linxiq-computer/storage/sync.js'
 import { createR2CloudAdapter } from '../products/linxiq-computer/storage/r2-cloud.js'
@@ -273,6 +274,62 @@ test('M2.3 Drive Sync: <=4MB direct + >4MB two-phase, 409 conflict-stop without 
     await engine.close()
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('DriveSync mass-delete safeguard: empty recreated directory re-hydrates instead of wiping cloud; mass delete pauses until confirmed', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lxq-drive-guard-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const metaDir = join(dir, 'meta')
+  const driveDir = join(dir, 'LinxiqDrive')
+  const cloud = createMockCloud()
+  for (let i = 1; i <= 6; i++) cloud.seed(`doc-${i}.md`, Buffer.from(`content-${i}`), 'peer-1')
+
+  // 1. Initial sync materializes all 6 files + anchor file
+  let engine = await createDriveSyncEngine({ metaDir, driveDir, cloud, registerSidebarShortcut: false })
+  await engine.sync()
+  assert.equal(cloud.calls.deletes, 0)
+  assert.ok(existsSync(join(driveDir, DRIVE_ANCHOR_FILENAME)), 'anchor file must be written')
+  assert.equal(readFileSync(join(driveDir, 'doc-1.md'), 'utf8'), 'content-1')
+  await engine.close()
+
+  // 2. Simulate VM rebuild / recreated empty sync directory while metaDir/drive-sync.sqlite survived
+  rmSync(driveDir, { recursive: true, force: true })
+  mkdirSync(driveDir, { recursive: true })
+  engine = await createDriveSyncEngine({ metaDir, driveDir, cloud, registerSidebarShortcut: false })
+  const rehydratedEvents = []
+  engine.events.on('rehydrated', e => rehydratedEvents.push(e))
+  await engine.sync()
+  assert.equal(cloud.calls.deletes, 0, 'empty rebuilt dir MUST NOT upload any cloud deletes')
+  assert.equal(rehydratedEvents.length, 1)
+  assert.equal(readFileSync(join(driveDir, 'doc-6.md'), 'utf8'), 'content-6', 'cloud files must be re-hydrated locally')
+
+  // 3. Even WITH anchor intact, deleting >=5 files & >=50% triggers safety pause without cloud deletes
+  for (let i = 1; i <= 5; i++) rmSync(join(driveDir, `doc-${i}.md`))
+  const paused = await engine.sync()
+  assert.equal(paused.safetyPaused, true)
+  assert.equal(paused.safetyPause.reason, 'mass_delete')
+  assert.equal(cloud.calls.deletes, 0, 'mass delete must pause before deleting in cloud')
+  assert.equal(engine.status().safetyPause?.paused, true)
+
+  // 4. Resolving with 'rehydrate' brings all 5 files back locally without deleting cloud copies
+  const reRes = await engine.resolveSafetyPause('rehydrate')
+  assert.equal(reRes.ok, true)
+  assert.equal(cloud.calls.deletes, 0)
+  assert.equal(engine.status().safetyPause, null)
+  assert.equal(readFileSync(join(driveDir, 'doc-3.md'), 'utf8'), 'content-3')
+
+  // 5. Deleting all 6 files (anchor intact) trips 'empty_directory', and 'confirm-delete' explicitly commits them
+  for (let i = 1; i <= 6; i++) rmSync(join(driveDir, `doc-${i}.md`))
+  const emptyPaused = await engine.sync()
+  assert.equal(emptyPaused.safetyPaused, true)
+  assert.equal(emptyPaused.safetyPause.reason, 'empty_directory')
+  assert.equal(cloud.calls.deletes, 0)
+
+  const delRes = await engine.resolveSafetyPause('confirm-delete')
+  assert.equal(delRes.ok, true)
+  assert.equal(cloud.calls.deletes, 6)
+  assert.equal(engine.status().safetyPause, null)
+  await engine.close()
 })
 
 test('M2.4 flows.js: private/team cloud flows, rejects public, resolves {{secret:NAME}} strictly locally', async () => {

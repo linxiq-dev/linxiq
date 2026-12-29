@@ -7,7 +7,7 @@ const DEFAULT_ALLOWED_TOOLS = Object.freeze([
   'link_assist', 'link_preview', 'link_feedback', 'link_flows', 'link_secrets', 'link_services',
   'link_canvas', 'link_plugin_events',
 ])
-const RETIRED_TOOLS = new Set(['link_conventions', 'link_ssh', 'link_agent', 'link_jev', 'link_mcp_hub'])
+const RETIRED_TOOLS = new Set(['link_conventions', 'link_wechat_watch', 'link_ssh', 'link_agent', 'link_jev', 'link_mcp_hub'])
 const DEVICE_TOOL_NAME = /^link_[a-z][a-z0-9_]{1,127}$/
 
 /** Pure tool permission rule shared by list/call (explicit allowedTools replaces the default allowlist). */

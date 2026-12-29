@@ -508,7 +508,16 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   /** Online linxiq runtimes, their connectors and each connector tool's schema; one lookup at a time. */
   function discover(force = false) {
     if (!force && Date.now() - catalog.at < DISCOVERY_TTL_MS) return Promise.resolve(catalog)
-    if (Date.now() - lastLookup < LOOKUP_GAP_MS) return inflight ?? Promise.resolve(catalog)
+    if (Date.now() - lastLookup < LOOKUP_GAP_MS) {
+      if (inflight) return inflight
+      const pendingIds = [...new Set(catalog.devices
+        .filter(d => !d.browser && (d.describe?.connectors ?? []).some(c => c.pending))
+        .map(d => d.deviceId))]
+      if (pendingIds.length && listing) {
+        return Promise.all(pendingIds.map(id => lookAgain(id).catch(() => {}))).then(() => catalog)
+      }
+      return Promise.resolve(catalog)
+    }
     lastLookup = Date.now()
     // The last failure (not signed in, the Server unreachable) is told when there is nothing else to show.
     inflight ??= lookup().then(found => { lastError = null; return found }, error => {
@@ -598,7 +607,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   async function lookAgain(deviceId) {
     await inflight?.catch(() => {})
     const list = listing, before = list?.devices.find(device => !device.browser && device.deviceId === deviceId)
-    if (sent === null || !controller.describe || !before) { catalog.at = 0; return }
+    if (!controller.describe || !before) { catalog.at = 0; return }
     const look = (looks.get(deviceId) ?? 0) + 1
     looks.set(deviceId, look)
     const describe = await controller.describe(deviceId)
@@ -635,7 +644,15 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const route = connectorFor(device, connector)
       if (!route) continue
       const same = item => item.route === route && item.connector.type === connector.type
-      const offered = results.get(device.name)?.find(same)?.offered ?? null
+      let offered = results.get(device.name)?.find(same)?.offered ?? null
+      // Preserve previously discovered plugin tools when a slow/transient refresh timed out before offeredBy returned.
+      if (isPlugin(route) && !offered) {
+        const cached = []
+        for (const [, entry] of catalog.tools) {
+          if (entry.routes?.get(device.deviceId) === route && entry.tool) cached.push(entry.tool)
+        }
+        if (cached.length) offered = cached
+      }
       lists.push({ device, connector, route, offered })
       if (isPlugin(route)) continue
       if (!offered) {
@@ -669,6 +686,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     const plugins = pluginTools(lists)
     // A name a plugin has is the plugin's, whatever another computer calls by it.
     for (const [name, entry] of plugins.tools) tools.set(name, entry)
+    let hasPendingPlugins = false
     const described = devices.map(device => ({ ...device, describe: { ...device.describe,
       connectors: (device.describe.connectors ?? []).flatMap(connector => {
         if (device.closed) return [connector]
@@ -678,9 +696,16 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         const offered = [...new Set(names.filter(name => isPlugin(route)
           ? plugins.tools.get(name)?.routes.get(device.deviceId) === route
           : isBuiltinTool(name, connector.type) && !plugins.tools.has(name)))]
+        if (isPlugin(route) && !offered.length && names.length > 0) {
+          const entry = results.get(device.name)?.find(item => item.route === route && item.connector.type === connector.type)
+          if (!entry || entry.offered === null) {
+            hasPendingPlugins = true
+            return [{ ...connector, tools: [], pending: true }]
+          }
+        }
         return offered.length || (isPlugin(route) && connector.resources) ? [{ ...connector, tools: offered }] : []
       }) } }))
-    catalog = { at: Date.now(), devices: described, tools, rejected: plugins.rejected }
+    catalog = { at: hasPendingPlugins ? 0 : Date.now(), devices: described, tools, rejected: plugins.rejected }
     if (cacheFile) writeCatalog(cacheFile, catalog)
     // Tell the Agent when the list differs from the one it was last given (also after a first list answered early).
     toolsChanged()
@@ -1286,7 +1311,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const purpose = {}
       const text = devices.length
         ? devices.map(device => {
-          const line = `${device.name} (${!device.browser && device.ownName ? `原名 ${device.ownName}, ` : ''}${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`
+          const line = `${device.name} (${!device.browser && device.ownName ? `原名 ${device.ownName}, ` : ''}${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.pending && !c.tools.length ? 'discovering… retry link_devices with refresh:true' : c.tools.join(', ')}]`).join(' ')}`
           const system = !device.browser && systemLine(device.describe.system)
           const kind = device.browser ? 'browser' : 'computer', uses = purpose[`${kind}:${device.name}`] ?? purpose[`${kind}:${device.ownName}`] ?? []
           // Web services published from this computer (the service workbench): open only signed in to linxiq.

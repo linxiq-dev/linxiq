@@ -475,8 +475,7 @@ export class OwnerControl {
         throw new Error('这台电脑正在被远程控制，暂时不能修改权限')
       // Agents on the sign-in screen and UAC prompts: on only through the tray's UAC-confirmed step, off from here.
       if (params.secureDesktop === true) throw new Error('Allowing Agents on the sign-in screen and UAC prompts needs an administrator: turn it on in linxiq (设置 → 本机接入 → 允许 AI 操作登录界面和 UAC 提示), which asks Windows to confirm')
-      const computer = this.settings.connectors?.computer
-      const patch = Object.fromEntries(['exec', 'files'].filter(key => typeof params[key] === 'boolean' && params[key] !== computer?.[key])
+      const patch = Object.fromEntries(['exec', 'files'].filter(key => typeof params[key] === 'boolean')
         .map(key => [key, params[key]]))
       if (Object.keys(patch).length) {
         if (!this.authorizeSwitches) throw new Error('设备权限需由 Remote 确认')

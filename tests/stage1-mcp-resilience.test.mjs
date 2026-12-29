@@ -581,3 +581,70 @@ test('首次 list 后 4 秒补刷兜底：内部工具集补齐但与上次发�
   const stableFallbackNotes = stableNotes.filter(n => n.message.method === 'notifications/tools/list_changed' && n.message.params && Object.keys(n.message.params).length === 0)
   assert.deepEqual(stableFallbackNotes, [])
 })
+
+test('跨设备插件放行与冷启动保护：默认规则放行远端 link_wechat_*、拦截 link_wechat_watch，慢速刷新时不显示空括号', async t => {
+  const wechatReadTool = {
+    name: 'wechat_accounts_read',
+    description: 'Read WeChat accounts',
+    inputSchema: { type: 'object', properties: { refresh: { type: 'boolean' } } },
+  }
+  const winHost = {
+    deviceId: 'pc-win-wechat', name: 'HOME-PC', online: true, platform: 'win32',
+    describe: {
+      product: 'linxiq', appVersion: '1.0.0-rc.15',
+      connectors: [
+        { type: 'computer', tools: ['computer'] },
+        { type: 'plugin:wechat', resources: true, tools: ['wechat_accounts_read'] },
+      ],
+    },
+  }
+  let slowPlugin = true
+  const calls = []
+  const deviceTools = createMcpDeviceTools({
+    version: '1.0.0-rc.15',
+    controller: {
+      async devices({ onDescribed } = {}) { onDescribed?.(winHost); return [winHost] },
+      async resolve() { return winHost },
+      async describe() { return winHost.describe },
+      async tools(_deviceId, route) {
+        if (route === 'plugin:wechat') {
+          if (slowPlugin) throw new Error('timeout')
+          return { tools: [wechatReadTool] }
+        }
+        return { tools: [{ name: 'computer', description: 'computer', inputSchema: { type: 'object', properties: {} } }] }
+      },
+      async call(deviceId, connector, name, args) {
+        calls.push({ deviceId, connector, name, args })
+        return { content: [{ type: 'text', text: JSON.stringify({ accounts: ['wxid_test'] }) }] }
+      },
+      async endOperator() {},
+    },
+  })
+  t.after(async () => { await deviceTools.close() })
+
+  // 1. Cold-start when plugin tools() timed out: must NOT render misleading empty `plugin:wechat[]`
+  const devCold = await deviceTools.call('s-wx', 'agent-wx', 'link_devices', { refresh: true })
+  const coldText = devCold.content[0].text
+  assert.ok(!coldText.includes('plugin:wechat[]'), `must not show empty brackets on cold-start: ${coldText}`)
+  assert.ok(coldText.includes('discovering'), `must indicate discovering state: ${coldText}`)
+
+  // 2. Once plugin responds, retrying refresh immediately resolves pending plugin tools (even within LOOKUP_GAP_MS)
+  slowPlugin = false
+  const devWarm = await deviceTools.call('s-wx', 'agent-wx', 'link_devices', { refresh: true })
+  assert.ok(devWarm.content[0].text.includes('wechat_accounts_read'), `expected resolved plugin tool: ${devWarm.content[0].text}`)
+  const listed = await deviceTools.list('s-wx', 'agent-wx')
+  assert.ok(listed.some(tool => tool.name === 'link_wechat_accounts_read'), 'remote plugin tool must be permitted')
+  const res = await deviceTools.call('s-wx', 'agent-wx', 'link_wechat_accounts_read', { device: 'HOME-PC' })
+  assert.equal(res.isError, undefined)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].connector, 'plugin:wechat')
+  assert.equal(calls[0].name, 'wechat_accounts_read')
+
+  // 3. Retired link_wechat_watch stays blocked
+  await assert.rejects(deviceTools.call('s-wx', 'agent-wx', 'link_wechat_watch', {}), /not available/)
+
+  // 4. Subsequent slow refresh preserves cached plugin tools instead of wiping them out
+  slowPlugin = true
+  const devAfter = await deviceTools.call('s-wx', 'agent-wx', 'link_devices', { refresh: true })
+  assert.ok(devAfter.content[0].text.includes('wechat_accounts_read'), 'cached plugin tools must survive transient timeout')
+})

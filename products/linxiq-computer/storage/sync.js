@@ -26,6 +26,10 @@ import { EventEmitter } from 'node:events'
 import { ensureDriveSidebarShortcut } from './shortcut.js'
 
 export const DIRECT_UPLOAD_MAX_BYTES = 4 * 1024 * 1024 // 4 MiB (§M2.2)
+export const DRIVE_ANCHOR_FILENAME = '.linxiq-drive-anchor'
+const DEFAULT_EMPTY_DIR_MIN_COUNT = 3
+const DEFAULT_MASS_DELETE_MIN_COUNT = 5
+const DEFAULT_MASS_DELETE_RATIO = 0.5
 
 const inspect = async file => lstat(file, { bigint: true }).catch(e => { if (e.code !== 'ENOENT') throw e })
 const stamp = st => [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join(':')
@@ -71,6 +75,9 @@ export async function createDriveSyncEngine({
   startOptionalProjection = null,
   registerSidebarShortcut = true,
   isOnline = () => true,
+  massDeleteEmptyMinCount = DEFAULT_EMPTY_DIR_MIN_COUNT,
+  massDeleteMinCount = DEFAULT_MASS_DELETE_MIN_COUNT,
+  massDeleteRatio = DEFAULT_MASS_DELETE_RATIO,
   log = () => {},
 }) {
   if (!metaDir || !driveDir) throw new Error('metaDir and driveDir are required')
@@ -118,6 +125,10 @@ export async function createDriveSyncEngine({
       local_sha256 TEXT,
       recorded_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS sync_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
   `)
 
   const events = new EventEmitter().setMaxListeners(0)
@@ -148,6 +159,62 @@ export async function createDriveSyncEngine({
     upsertOffline: db.prepare(`INSERT OR REPLACE INTO pending_offline (path, op, base_rev, local_sha256, recorded_at) VALUES (?, ?, ?, ?, ?)`),
     allOffline: db.prepare(`SELECT * FROM pending_offline ORDER BY recorded_at ASC`),
     delOffline: db.prepare(`DELETE FROM pending_offline WHERE path = ?`),
+    delOfflineDeletes: db.prepare(`DELETE FROM pending_offline WHERE op = 'delete'`),
+    clearLocal: db.prepare(`DELETE FROM local_state`),
+    getMeta: db.prepare(`SELECT value FROM sync_meta WHERE key = ?`),
+    setMeta: db.prepare(`INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)`),
+    delMeta: db.prepare(`DELETE FROM sync_meta WHERE key = ?`),
+  }
+
+  const anchorPath = join(root, DRIVE_ANCHOR_FILENAME)
+  let confirmedDeletePaths = null
+
+  function getMetaValue(key) {
+    const row = stmts.getMeta.get(key)
+    return typeof row?.value === 'string' ? row.value : null
+  }
+
+  function getSafetyPause() {
+    const raw = getMetaValue('safety_pause')
+    if (!raw) return null
+    try { return JSON.parse(raw) } catch { return null }
+  }
+
+  function setSafetyPause(info) {
+    if (!info) stmts.delMeta.run('safety_pause')
+    else stmts.setMeta.run('safety_pause', JSON.stringify(info))
+  }
+
+  async function readAnchorId() {
+    try {
+      const raw = (await readFile(anchorPath, 'utf8')).trim()
+      return raw || null
+    } catch (err) {
+      if (err?.code === 'ENOENT') return null
+      throw err
+    }
+  }
+
+  async function ensureAnchorFile(anchorId) {
+    await mkdir(root, { recursive: true, mode: 0o700 })
+    const id = anchorId || randomUUID()
+    stmts.setMeta.run('anchor_id', id)
+    await writeFile(anchorPath, `${id}\n`, 'utf8')
+    return id
+  }
+
+  // Initialize directory anchor for brand-new or intact directories.
+  // Never blindly write an anchor into an already-tracked-but-empty directory (preserve empty-dir detection!).
+  {
+    const existingAnchor = getMetaValue('anchor_id')
+    const trackedCount = stmts.allLocal.all().length
+    if (!existingAnchor) {
+      const diskAnchor = await readAnchorId()
+      const currentEntries = (await readdir(root).catch(() => [])).filter(name => !name.startsWith('.linxiq-') && name !== '.DS_Store')
+      if (trackedCount === 0 || currentEntries.length > 0) {
+        await ensureAnchorFile(diskAnchor || randomUUID())
+      }
+    }
   }
 
   function localAbs(relPath) {
@@ -271,8 +338,63 @@ export async function createDriveSyncEngine({
   async function sync() {
     if (closed) return { skipped: true }
     const localFiles = await scanLocalFiles()
-    const prevLocals = new Map(stmts.allLocal.all().map(r => [r.path, r]))
+    let prevLocals = new Map(stmts.allLocal.all().map(r => [r.path, r]))
     const activeConflicts = new Set(stmts.allConflicts.all().map(r => r.path))
+
+    // Safeguard Layer 1: Directory anchor verification (prevents VM rebuild / recreated empty dir from wiping cloud!)
+    const savedAnchor = getMetaValue('anchor_id')
+    const diskAnchor = await readAnchorId()
+    const anchorMismatch = Boolean(savedAnchor && diskAnchor !== savedAnchor)
+    if (prevLocals.size > 0 && anchorMismatch) {
+      if (localFiles.size === 0) {
+        // Directory lost its anchor and is completely empty (e.g. VM reinstall / remount / new empty folder).
+        // Treat as fresh directory and re-hydrate from cloud instead of uploading mass deletes!
+        const previousLocalCount = prevLocals.size
+        stmts.clearLocal.run()
+        stmts.delOfflineDeletes.run()
+        setSafetyPause(null)
+        await ensureAnchorFile(savedAnchor)
+        prevLocals = new Map()
+        log(`drive sync: anchor missing in empty directory (previously tracked ${previousLocalCount} files); re-hydrating from cloud instead of deleting`)
+        events.emit('rehydrated', { reason: 'anchor_missing_empty_dir', previousLocalCount })
+      } else {
+        const missingPaths = [...prevLocals.keys()].filter(p => !activeConflicts.has(p) && !localFiles.has(p))
+        if (missingPaths.length > 0) {
+          const pauseInfo = {
+            paused: true,
+            reason: 'anchor_missing',
+            detectedAt: Date.now(),
+            previousLocalCount: prevLocals.size,
+            currentLocalCount: localFiles.size,
+            pendingDeleteCount: missingPaths.length,
+            samplePaths: missingPaths.slice(0, 10),
+          }
+          setSafetyPause(pauseInfo)
+          log(`drive sync: SAFETY PAUSE (anchor_missing) — blocked ${missingPaths.length} deletes; call resolveSafetyPause('rehydrate' | 'confirm-delete')`)
+          events.emit('safety-pause', pauseInfo)
+          return { offline: !isOnline(), safetyPaused: true, safetyPause: pauseInfo, synced: [], conflicts: listConflicts() }
+        }
+        await ensureAnchorFile(savedAnchor)
+      }
+    } else if (!savedAnchor && prevLocals.size > 0 && localFiles.size === 0) {
+      // Upgraded client whose local directory is already empty before first anchor was written: never mass-delete!
+      const missingPaths = [...prevLocals.keys()].filter(p => !activeConflicts.has(p))
+      if (missingPaths.length > 0) {
+        const pauseInfo = {
+          paused: true,
+          reason: 'empty_directory',
+          detectedAt: Date.now(),
+          previousLocalCount: prevLocals.size,
+          currentLocalCount: 0,
+          pendingDeleteCount: missingPaths.length,
+          samplePaths: missingPaths.slice(0, 10),
+        }
+        setSafetyPause(pauseInfo)
+        log(`drive sync: SAFETY PAUSE (empty_directory) — blocked ${missingPaths.length} deletes`)
+        events.emit('safety-pause', pauseInfo)
+        return { offline: !isOnline(), safetyPaused: true, safetyPause: pauseInfo, synced: [], conflicts: listConflicts() }
+      }
+    }
 
     // 1. Detect local edits & deletes
     const localEdits = []
@@ -297,6 +419,39 @@ export async function createDriveSyncEngine({
       if (!localFiles.has(relPath)) {
         localDeletes.push({ relPath, baseRev: prev.base_rev })
       }
+    }
+
+    // Safeguard Layer 2: Mass-delete / sudden-empty-directory circuit breaker (even when anchor file exists).
+    const confirmedSet = confirmedDeletePaths
+    const unconfirmedDeletes = confirmedSet
+      ? localDeletes.filter(d => !confirmedSet.has(d.relPath))
+      : localDeletes
+    const emptyWipe = prevLocals.size >= massDeleteEmptyMinCount && localFiles.size === 0 && unconfirmedDeletes.length > 0
+    const massDrop = prevLocals.size > 0
+      && unconfirmedDeletes.length >= massDeleteMinCount
+      && (unconfirmedDeletes.length / prevLocals.size) >= massDeleteRatio
+    if (emptyWipe || massDrop) {
+      const pauseInfo = {
+        paused: true,
+        reason: emptyWipe ? 'empty_directory' : 'mass_delete',
+        detectedAt: Date.now(),
+        previousLocalCount: prevLocals.size,
+        currentLocalCount: localFiles.size,
+        pendingDeleteCount: unconfirmedDeletes.length,
+        samplePaths: unconfirmedDeletes.slice(0, 10).map(d => d.relPath),
+      }
+      setSafetyPause(pauseInfo)
+      log(`drive sync: SAFETY PAUSE (${pauseInfo.reason}) — blocked ${unconfirmedDeletes.length}/${prevLocals.size} local deletes`)
+      events.emit('safety-pause', pauseInfo)
+      return { offline: !isOnline(), safetyPaused: true, safetyPause: pauseInfo, synced: [], conflicts: listConflicts() }
+    }
+    if (getSafetyPause() && !confirmedSet) {
+      // Remain paused until explicitly resolved or until all missing files return locally.
+      if (localDeletes.length > 0) {
+        const existing = getSafetyPause()
+        return { offline: !isOnline(), safetyPaused: true, safetyPause: existing, synced: [], conflicts: listConflicts() }
+      }
+      setSafetyPause(null)
     }
 
     // Offline path (§12.5): queue edits/deletes with their baseline rev and return cleanly
@@ -336,6 +491,32 @@ export async function createDriveSyncEngine({
         delByPath.set(queued.path, { relPath: queued.path, baseRev: queued.base_rev })
       }
     }
+
+    // Also guard merged offline deletes against mass deletion before uploading tombstones!
+    const unconfirmedMergedDeletes = confirmedSet
+      ? [...delByPath.values()].filter(d => !confirmedSet.has(d.relPath))
+      : [...delByPath.values()]
+    const mergedEmptyWipe = prevLocals.size >= massDeleteEmptyMinCount && localFiles.size === 0 && unconfirmedMergedDeletes.length > 0
+    const mergedMassDrop = prevLocals.size > 0
+      && unconfirmedMergedDeletes.length >= massDeleteMinCount
+      && (unconfirmedMergedDeletes.length / prevLocals.size) >= massDeleteRatio
+    if (mergedEmptyWipe || mergedMassDrop) {
+      const pauseInfo = {
+        paused: true,
+        reason: mergedEmptyWipe ? 'empty_directory' : 'mass_delete',
+        detectedAt: Date.now(),
+        previousLocalCount: prevLocals.size,
+        currentLocalCount: localFiles.size,
+        pendingDeleteCount: unconfirmedMergedDeletes.length,
+        samplePaths: unconfirmedMergedDeletes.slice(0, 10).map(d => d.relPath),
+      }
+      setSafetyPause(pauseInfo)
+      log(`drive sync: SAFETY PAUSE (${pauseInfo.reason}) — blocked ${unconfirmedMergedDeletes.length}/${prevLocals.size} queued deletes`)
+      events.emit('safety-pause', pauseInfo)
+      return { offline: false, safetyPaused: true, safetyPause: pauseInfo, synced: [], conflicts: listConflicts() }
+    }
+    confirmedDeletePaths = null
+    if (!getMetaValue('anchor_id')) await ensureAnchorFile(randomUUID())
 
     const synced = []
     const conflictsFound = []
@@ -527,10 +708,41 @@ export async function createDriveSyncEngine({
     watcher.on('error', () => {})
   } catch { /* periodic sync covers systems without recursive watch */ }
 
+  /**
+   * Resolve a mass-delete / empty-directory safety pause explicitly:
+   *   - 'rehydrate': drop stale local delete tracking and download cloud files back to driveDir
+   *   - 'confirm-delete': allow the paused local deletions to propagate to cloud once
+   */
+  async function resolveSafetyPause(action) {
+    if (!['rehydrate', 'confirm-delete'].includes(action)) {
+      throw Object.assign(new Error('action must be rehydrate or confirm-delete'), { code: 'INVALID_ARGUMENT' })
+    }
+    const localFiles = await scanLocalFiles()
+    const prevLocals = stmts.allLocal.all()
+    if (action === 'rehydrate') {
+      for (const row of prevLocals) {
+        if (!localFiles.has(row.path)) stmts.delLocal.run(row.path)
+      }
+      stmts.delOfflineDeletes.run()
+      setSafetyPause(null)
+      await ensureAnchorFile(getMetaValue('anchor_id') || randomUUID())
+      const result = await sync()
+      return { ok: true, action, ...result }
+    }
+    const missing = prevLocals.filter(row => !localFiles.has(row.path)).map(row => row.path)
+    confirmedDeletePaths = new Set(missing)
+    setSafetyPause(null)
+    await ensureAnchorFile(getMetaValue('anchor_id') || randomUUID())
+    const result = await sync()
+    return { ok: true, action, ...result }
+  }
+
   return {
     root,
     events,
     sync,
+    getSafetyPause,
+    resolveSafetyPause,
     listConflicts,
     resolveConflict,
     pin,
@@ -541,6 +753,7 @@ export async function createDriveSyncEngine({
       root,
       offline: !isOnline(),
       lastSyncedAt: lastSyncedAt || null,
+      safetyPause: getSafetyPause(),
       items: stmts.allCloud.all().map(row => ({
         path: row.path, rev: row.rev, sizeBytes: row.size_bytes, sha256: row.sha256,
         deletedAt: row.deleted_at, updatedAt: row.updated_at, updatedByDevice: row.updated_by_device,
