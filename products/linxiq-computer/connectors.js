@@ -43,7 +43,13 @@ const desktopIntent = args => {
 function schemaWithout(schema, names, actions = []) {
   if (!schema || typeof schema !== 'object' || !schema.properties) return schema
   const properties = Object.fromEntries(Object.entries(schema.properties).filter(([name]) => !names.includes(name)))
-  if (Array.isArray(properties.action?.enum)) properties.action = { ...properties.action, enum: properties.action.enum.filter(action => !actions.includes(action)) }
+  if (Array.isArray(properties.action?.enum)) {
+    const nextAction = { ...properties.action, enum: properties.action.enum.filter(action => !actions.includes(action)) }
+    if (typeof nextAction.description === 'string' && actions.includes('find') && actions.includes('goals')) {
+      nextAction.description = nextAction.description.replace(/\bfind\s*\/\s*goals\s*\/\s*/gi, '')
+    }
+    properties.action = nextAction
+  }
   // Steps act by ref only here: intents and visual clicks need DSH's decision service.
   const items = properties.steps?.items
   if (items?.properties) properties.steps = { ...properties.steps, items: { ...items, properties: Object.fromEntries(Object.entries(items.properties).filter(([name]) => !DSH_ONLY.stepFields.includes(name))) } }
@@ -55,11 +61,18 @@ function schemaWithout(schema, names, actions = []) {
 const NO_SCREENSHOT = new Set(['screenshot_context_missing', 'capture_not_found', 'capture_expired'])
 export const noScreenshot = ({ pid, window_id: window } = {}, said) => `Nothing was clicked: x and y count from a screenshot of this window taken through this connection, and it has none (yet, or no longer). Each connection keeps its own, so one taken by another connection or before you connected again does not count. Read the window here first, get_window_state {${[Number.isSafeInteger(pid) ? `pid: ${pid}` : 'pid', Number.isSafeInteger(window) ? `window_id: ${window}` : 'window_id'].join(', ')}} with its screenshot, then use pixels of that picture, from its top-left corner (the display's scaling and place do not matter).${said ? ` (${String(said).slice(0, 200)})` : ''}`
 
+const desktopDriverLabel = (platform = process.platform) => (
+  platform === 'win32' ? 'Windows UI Automation through the Cua driver'
+    : platform === 'darwin' ? 'macOS Accessibility through the Cua driver'
+      : platform === 'linux' ? 'Linux AT-SPI through the Cua driver'
+        : 'OS Accessibility through the Cua driver'
+)
+
 /** What an Agent outside DSH reads: this computer's own tools, without DSH's device list or decision service. */
 const DESCRIPTIONS = {
   computer: [
     'Fastest first: what a command or a file operation can do (when this computer offers them) and anything inside a web page (the browser connector, when the browser runs the linxiq extension) needs no desktop at all; on the desktop, put every step you already know into one run_steps, which also answers with what changed.',
-    'Operate the desktop of this computer (Windows UI Automation through the Cua driver). action is a driver tool and args its arguments, exactly as the driver documents them (action describe with args {tool} shows a schema; get_guide with args {topic: overview | batching | menus | drag} the driver\'s own guidance).',
+    `Operate the desktop of this computer (${desktopDriverLabel()}). action is a driver tool and args its arguments, exactly as the driver documents them (action describe with args {tool} shows a schema; get_guide with args {topic: overview | batching | menus | drag} the driver's own guidance).`,
     'Loop: list_windows (args {app}) gives pid and window_id; launch_app (args {name} or {path}; it opens apps in the background) when the app is not open. Read one window with get_window_state {pid, window_id, query: "Save"}: a query returns the matching rows (about 2K characters where a whole tree is 40K); widen only when the target is missing. Re-read with since: "latest" for what changed. Row [N] of a read is element_token "<snapshot_id>:N"; a newer read of the window replaces older tokens.',
     'Act by element_token. Prefer run_steps {pid, window_id, steps: [{tool, args}, …]} even for one step: it runs the steps in order, stops at the first failure and returns what changed (one bounded read of the window; observe: false leaves it out). Steps may target {role, name} instead of a token. Use set_value to replace a field\'s text, type_text to type into the focused field, hotkey {keys: ["ctrl","s"]} or press_key {key}, scroll, drag. Menus: in a modern app (Notepad, Settings and other WinUI/XAML windows) click the menu item by {role: "MenuItem", name} in run_steps, then the item that opens; invoke_menu {path: ["File","Save as"]} is only for a classic menu bar and is called on its own, never inside run_steps. x and y are pixels of the window\'s latest screenshot taken through this connection (a new connection reads the window once first), counted from the picture\'s top-left corner whatever the display\'s scaling or place, only for surfaces the tree does not reach (canvas, images).',
     'Input goes to the window in the background, without moving the person\'s pointer; when the window refuses background input, the same action runs in the foreground by itself (the window comes to the front, the person\'s keyboard and mouse wait meanwhile) and the result shows delivery.fallback. Do not pass delivery_mode: background input runs side by side with other Agents on this computer and leaves the person\'s keyboard and mouse alone, while real (foreground) input waits its turn and takes them over; the fallback picks it when it is needed.',
@@ -77,7 +90,7 @@ const DESCRIPTIONS = {
  *   (pages.js) and, in a Windows service install, the Agent on the secure desktop (computer/secure-desktop.js)
  * @returns {Map<string, { type: string, tools: Map<string, { name: string, description: string, inputSchema: object, tool: string }> }>}
  */
-export function createConnectors({ exec = false, files = false, canvas, pages = { unseen: run => run(), deaf: run => run() }, secureDesktop, coordinator } = {}) {
+export function createConnectors({ exec = false, files = false, desktop: hasDesktop = true, canvas, pages = { unseen: run => run(), deaf: run => run() }, secureDesktop, coordinator } = {}) {
   const executor = new ToolRequests()
   const ctx = {
     tools: { register(definition) { executor.definitions.set(definition.name, definition) } },
@@ -135,7 +148,7 @@ export function createConnectors({ exec = false, files = false, canvas, pages = 
     const hidden = name === 'computer' ? [...ROUTING, ...DSH_ONLY.parameters, 'session'] : [...ROUTING, ...DSH_ONLY.parameters]
     return [name, { name, description: DESCRIPTIONS[name], inputSchema: schemaWithout(definition.parameters, hidden, DSH_ONLY.actions), tool: deviceTool }]
   }
-  const computer = new Map([tool('computer', 'device_desktop')])
+  const computer = new Map(hasDesktop ? [tool('computer', 'device_desktop')] : [])
   // What Agents draw on this screen (canvas.js): link_canvas; and link_note as Agents with an older linxiq still call it.
   if (canvas) {
     computer.set('canvas', { name: 'canvas', ...LINK_CANVAS, own: args => canvas.call(args.args, { ...args.options, op: coordinator?.current() }) })
@@ -170,6 +183,9 @@ export function createConnectors({ exec = false, files = false, canvas, pages = 
       const entry = connectors.get(connector)?.tools.get(name) ?? (grantKind === 'assist' && connector === 'computer' ? optional.get(name) : undefined)
       // DivKit cards went with 0.10.23 (an Agent that still has the old list, DSH's assistant).
       if (!entry && name === 'show_card') throw new Error('show_card is gone: use link_canvas { device, card: "Markdown" | free: "HTML" | draw | text } to show something on this screen')
+      if (!entry && connector === 'computer' && name === 'files') throw new Error('Remote file access (files) is turned off on this computer. Enable "Allow remote file access" in Linxiq settings (or run `linxiq control switches \'{"files":true}\'` on headless Linux).')
+      if (!entry && connector === 'computer' && name === 'command') throw new Error('Remote terminal access (command/exec) is turned off on this computer. Enable "Allow terminal" in Linxiq settings (or run `linxiq control switches \'{"exec":true}\'` on headless Linux).')
+      if (!entry && connector === 'computer' && name === 'computer' && !hasDesktop) throw new Error('Desktop automation (computer) is unavailable on this headless Linux machine (no DISPLAY or WAYLAND_DISPLAY).')
       if (!entry) throw new Error(`Unknown tool ${connector}/${name}`)
       // An Agent of an assistance draws here as a guest (canvas.js): under the rules for somebody else's screen.
       if (entry.own && grantId && !(grantKind === 'assist' && name === 'canvas')) throw new Error(`${name} is not available to this connection`)

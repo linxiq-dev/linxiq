@@ -35,12 +35,15 @@ export const FEEDBACK_TOOL = {
 }
 
 const text = (value, isError = false) => ({ content: [{ type: 'text', text: value }], ...(isError ? { isError: true } : {}) })
-const day = at => new Date(at).toISOString().slice(0, 10)
+const day = at => {
+  const d = new Date(at)
+  return Number.isFinite(d.getTime()) ? d.toISOString().slice(0, 10) : 'unknown'
+}
 
 /** One feedback item as a line (and its reply under it). */
 export function feedbackLine(item) {
   const who = item.by?.name ? `, ${item.by.name}` : ''
-  return `- [${FEEDBACK_STATUS[item.status] ?? item.status}] ${item.kind}: ${item.title} (${day(item.at)}${who}${item.area ? `, ${item.area}` : ''})`
+  return `- [${FEEDBACK_STATUS[item.status] ?? item.status}] ${item.kind}: ${item.title} (${day(item.at ?? item.createdAt ?? Date.now())}${who}${item.area ? `, ${item.area}` : ''})`
     + (item.reply ? `\n  回复：${item.reply}` : '')
 }
 
@@ -65,5 +68,6 @@ export async function callFeedback(args, { request, agent, version }) {
     ...(clean(area) ? { area: clean(area).slice(0, 64) } : {}), ...(agent ? { agent: String(agent).slice(0, 64) } : {}),
     ...(version && version !== 'dev' && version !== 'test' ? { version: String(version).slice(0, 64) } : {}) }
   const sent = await request('POST', '/api/v1/feedback', body)
-  return text(`Sent to the linxiq team (feedback ${sent.id}); list shows the team's answer later.`)
+  const feedbackId = sent?.id ?? sent?.feedback?.id ?? ''
+  return text(`Sent to the linxiq team (feedback ${feedbackId}); list shows the team's answer later.`)
 }

@@ -55,12 +55,12 @@ function writeBytes(data, encoding) {
   return Math.floor(data.replace(/\s/g, '').length * 3 / 4) - padding
 }
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */
-const FIRST_LIST_WAIT_MS = 5_000
+const FIRST_LIST_WAIT_MS = 6_000
 /** How long one device's tool list may take, answered behind the list when it is late (LOOKUP_BUDGET_MS). */
 const TOOLS_TIMEOUT_MS = 6_000
 /** How long link_devices waits for the devices in all: those slower keep what they said last time until they answer. */
-const LOOKUP_BUDGET_MS = 1_500
-const DEVICE_LIST_TIMEOUT_MS = 2_200
+const LOOKUP_BUDGET_MS = 3_500
+const DEVICE_LIST_TIMEOUT_MS = 6_000
 /** What a computer says changed is looked at this much later: several changes come together (a plugin starts, then its tools). */
 const CHANGED_MS = 250
 /** Never ask the Server for the device list more often than this, even when asked to refresh (it rate-limits). */
@@ -242,14 +242,14 @@ const ASSIST = 'link_assist'
 const PLUGIN_EVENTS = `${PREFIX}plugin_events`
 const PLUGIN_EVENTS_TOOL = {
   name: PLUGIN_EVENTS,
-  description: 'Receive and acknowledge routed real-time plugin events (such as WeChat new messages and unread alerts) from a linxiq computer over the encrypted peer channel — works both locally and remotely without accessing local files. action="poll" (default) waits up to wait_ms (0–25000 ms) for the first event and drains up to limit (1–20) queued events. They are confirmed to the computer by your next linxiq call after the answer (auto_ack=true, the default); events of an answer you never got come again, with the same deliveryId. action="ack" confirms delivery_ids at once, and is the only way with auto_ack=false. Use the same MCP session for later polls or acknowledgements; there is no CLI identity flag or second listener. For WeChat message.received the standard loop is: long-poll link_plugin_events (action=poll) -> ack (or auto_ack=true on your next call) -> wechat_messages_read to read context -> decide whether to reply -> wechat_send. Only one consumer should poll one account event queue at a time (link_wechat_watch is retired).',
+  description: 'Receive and acknowledge routed real-time plugin events (such as WeChat new messages and unread alerts) from a linxiq computer over the encrypted peer channel — works both locally and remotely without accessing local files. action="poll" (default) waits up to wait_ms (0–25000 ms) for the first event and drains up to limit (1–20) queued events; they are confirmed by your next linxiq call (auto_ack=true by default) or only via action="ack" when auto_ack=false. action="peek" inspects pending events read-only (wait_ms defaults to 0) without acknowledging or consuming them. action="ack" confirms delivery_ids at once. Use the same MCP session for later polls or acknowledgements; there is no CLI identity flag or second listener. Only one consumer should poll one account event queue at a time (link_wechat_watch is retired).',
   inputSchema: {
     type: 'object',
     properties: {
       device: { type: 'string', description: 'The computer name or device ID (from link_devices)' },
-      action: { type: 'string', enum: ['poll', 'ack'], description: 'poll (default): wait for and drain queued events; ack: manually confirm delivery_ids' },
-      wait_ms: { type: 'integer', minimum: 0, maximum: 25_000, description: 'For poll: long-poll wait in milliseconds for the first event (default 20000; 0 returns immediately)' },
-      limit: { type: 'integer', minimum: 1, maximum: 20, description: 'For poll: maximum events to drain in one call (default 10)' },
+      action: { type: 'string', enum: ['poll', 'peek', 'ack'], description: 'poll (default): wait for and drain queued events; peek: read-only inspect without acknowledging; ack: manually confirm delivery_ids' },
+      wait_ms: { type: 'integer', minimum: 0, maximum: 25_000, description: 'For poll/peek: wait in milliseconds for the first event (default 20000 for poll, 0 for peek)' },
+      limit: { type: 'integer', minimum: 1, maximum: 20, description: 'For poll/peek: maximum events to read in one call (default 10)' },
       auto_ack: { type: 'boolean', description: 'For poll: your next linxiq call confirms the events of this answer (default true); false: only action="ack" does' },
       delivery_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20, description: 'For ack: deliveryId strings returned by a prior poll' },
     },
@@ -728,7 +728,22 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       ...[...catalog.tools, ...(controller.here && !catalog.tools.has('services') ? [['services', { tool: SERVICES_TOOL, devices: [] }]] : [])]
         .filter(([name]) => !['canvas', 'note', 'show_card'].includes(name)).map(([name, entry]) => {
         const { devices } = entry
-        const tool = name === 'files' ? withCopies(entry.tool) : describeAgentTool(entry.tool, { jev: jevOn() })
+        const baseTool = name === 'files' ? withCopies(entry.tool) : describeAgentTool(entry.tool, { jev: jevOn() })
+        const tool = name === 'browser'
+          ? {
+            ...baseTool,
+            description: `${baseTool.description} Use action="status" for a read-only check of browser connection state and active sessions without launching a closed browser or opening tabs.`,
+            inputSchema: Array.isArray(baseTool.inputSchema?.properties?.action?.enum) && !baseTool.inputSchema.properties.action.enum.includes('status')
+              ? {
+                ...baseTool.inputSchema,
+                properties: {
+                  ...baseTool.inputSchema.properties,
+                  action: { ...baseTool.inputSchema.properties.action, enum: [...baseTool.inputSchema.properties.action.enum, 'status'] },
+                },
+              }
+              : baseTool.inputSchema,
+          }
+          : baseTool
         const here = name === 'services' && controller.here
           ? '; or "here": the computer you run on (a cloud sandbox or Linux server without linxiq is added to the account and started the first time, up to a minute)' : ''
         return {
@@ -1067,7 +1082,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       return { content: [{ type: 'text', text: `${JSON.stringify(draft, null, 1)}\n\n${notes.join('\n')}` }] }
     }
     const { devices } = await discover().catch(() => catalog)
-    const source = flowsSource(devices)
+    let source = flowsSource(devices)
+    if (typeof device === 'string' && device.trim() && !device.includes('/') && action !== 'run') {
+      const requestedSource = await resolveDevice(device).catch(() => undefined)
+      if (!requestedSource || requestedSource.browser) return fail(`No computer ${device} in this account`)
+      source = requestedSource
+    }
     if (!source) return fail('No computer of this account that keeps the 做法库 is online (linxiq 0.10.23-rc.16 or later).')
     if (action === 'remember') {
       if (typeof host !== 'string' || !host) return fail('remember takes host (example.com) and a note, forget or pace')
@@ -1298,7 +1318,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       // Not signed in: a link the person allows in a browser (main.mjs signInHelp), not an error to retry.
       if (failure?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp) return { content: [{ type: 'text', text: await controller.signInHelp({ email: args.email }) }], isError: true }
       if (failure) {
-        const seen = devices.map(device => `${device.name} (${device.platform}): ${(device.describe?.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`)
+        const seen = devices
+          .filter(device => device.online !== false)
+          .map(device => `${device.name} (${device.platform}): ${(device.describe?.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`)
         return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\n离线缓存，设备在线状态未核实：\n${seen.join('\n')}` : ''}` }], isError: true }
       }
       // 1.0 has no independent account notebook. Cloud-drive AGENTS.md is injected by mcp-gateway.js.
@@ -1339,8 +1361,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (typeof device !== 'string' || !device || device.includes('/')) {
         return { content: [{ type: 'text', text: 'device must be a computer name or device ID (from link_devices), not a browser' }], isError: true }
       }
-      if (action !== 'poll' && action !== 'ack') {
-        return { content: [{ type: 'text', text: 'action must be "poll" or "ack"' }], isError: true }
+      if (action !== 'poll' && action !== 'peek' && action !== 'ack') {
+        return { content: [{ type: 'text', text: 'action must be "poll", "peek", or "ack"' }], isError: true }
       }
       const computer = await controller.resolve(device)
       await authorizeDevice?.(computer, signal)
@@ -1359,13 +1381,18 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         }
         return { content: [{ type: 'text', text: JSON.stringify({ device: computer.name, device_id: computer.deviceId, acknowledged, failed, total: delivery_ids.length }) }] }
       }
-      const waitMs = Number.isInteger(wait_ms) ? Math.max(0, Math.min(25_000, wait_ms)) : 20_000
+      const isPeek = action === 'peek'
+      const waitMs = Number.isInteger(wait_ms) ? Math.max(0, Math.min(25_000, wait_ms)) : (isPeek ? 0 : 20_000)
       const maxItems = Number.isInteger(limit) ? Math.max(1, Math.min(20, limit)) : 10
       await confirming?.get(computer.deviceId)
       const items = await takeEvents(computer.deviceId, maxItems, waitMs, signal)
-      if (items.length && callId !== undefined) handed.set(callId, { deviceId: computer.deviceId, items, confirms: auto_ack !== false })
+      if (isPeek) {
+        if (items.length) giveBack({ deviceId: computer.deviceId, items })
+      } else if (items.length && callId !== undefined) {
+        handed.set(callId, { deviceId: computer.deviceId, items, confirms: auto_ack !== false })
+      }
       const events = items.map(({ deliveryId, event }) => ({ deliveryId, acked: false, event }))
-      return { content: [{ type: 'text', text: JSON.stringify({ device: computer.name, device_id: computer.deviceId, idle: events.length === 0, count: events.length, events }) }] }
+      return { content: [{ type: 'text', text: JSON.stringify({ device: computer.name, device_id: computer.deviceId, ...(isPeek ? { peek: true } : {}), idle: events.length === 0, count: events.length, events }) }] }
     }
     if (name === FLOWS && controller.flows) return callFlows(args, signal, context)
     if (name === SECRETS && controller.secrets) return callSecrets(args, signal)
@@ -1498,6 +1525,23 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           conversation: operator.conversation, plannedApps: apps,
         },
         'linxiq.com/step': { label: stepLabel(toolName === 'command' ? { action: 'command', command: [String(rest.command ?? '').slice(0, 60)] } : toolName === 'files' ? { action: rest.action ?? 'files', name: rest.path } : rest), assistant },
+      }
+      if (toolName === 'browser' && target.browser && rest.action === 'status') {
+        const prefixKey = `${target.deviceId}/${target.browser}/`
+        const activeSessions = []
+        for (const [k, st] of sessions) {
+          if (!k.startsWith(prefixKey)) continue
+          activeSessions.push({ session: k.slice(prefixKey.length), ...(st.host ? { host: st.host } : {}), steps: st.steps?.length ?? 0 })
+        }
+        return oneText({
+          device: target.name,
+          computer: target.computer,
+          browserId: target.browser,
+          running: target.closed !== true,
+          closed: target.closed === true,
+          agentProfile: target.agent === true,
+          activeSessions,
+        })
       }
       // A browser that is not running starts first (link.browserOpen); one that closed since the list starts again once.
       const start = async () => {
@@ -1713,10 +1757,10 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       }
       if (method === 'ping') return write({ jsonrpc: '2.0', id, result: {} })
       if (method === 'tools/list') {
-        // The saved list answers at once; a fresh one follows as tools/list_changed when it differs.
-        // Without one, wait for the devices at most a few seconds: a slow device must not hold every tool back.
+        // On the session's first tools/list (cold start), wait briefly for the in-flight initial discovery so
+        // remote command/files/plugin tools are included instead of returning a partial list immediately.
         const looking = discover().catch(() => {})
-        if (!catalog.tools.size) {
+        if (!catalog.tools.size || (sent === null && inflight)) {
           let timer
           const wait = new Promise(resolve => { timer = setTimeout(resolve, FIRST_LIST_WAIT_MS) })
           try { await Promise.race([looking, wait]) } finally { clearTimeout(timer) }

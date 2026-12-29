@@ -35,13 +35,12 @@ target. For vault values, use `link_secrets run` rather than placing a value in 
 { "device": "HOME-PC", "action": "read", "path": "/tmp/example.txt" }
 ```
 
-Core actions are `list`, `stat`, `read`, `write` and `mkdir`; copy operations move a file between computers without
-routing its contents through the Agent. Large reads/writes use the returned chunking fields. Remote file access has its
-own owner switch. Platform file deletion is not a `link_files` action.
+Core actions are `list`, `stat`, `read`, `write`, `mkdir`, `send` and `fetch`. `send` (`{ device, action: "send", local, path }`) and `fetch` (`{ device, action: "fetch", path, local }`) copy files directly between computers inside your MCP workspace roots without routing file contents through the Agent; for files outside workspace roots, run `linxiq files send|fetch` (alias `get`) in your shell. Large `read`/`write` calls use the returned chunking fields (at most 1 MiB per call). Remote file access has its own owner switch. Platform file deletion is not a `link_files` action.
 
 ## link_browser
 
-Every operation names a `session`. Typical sequence:
+Use `{ "device": "MacBook/Edge", "action": "status" }` for a read-only connection and active-session check without launching a closed browser or creating a tab.
+For interactive actions, name a `session`:
 
 ```json
 { "device": "MacBook/Edge", "session": "research", "action": "open", "url": "https://example.test" }
@@ -63,27 +62,27 @@ Close previews when the task is done or the user asks to stop.
 
 ## link_storage
 
-Common operations:
+Common operations (`action` or legacy `op`):
 
 - `status`, `sync`, `quota`
-- `list` with optional `prefix`
-- `read` with `path`
-- `write` with `path`, `text` and the latest `baseRev`
-- `delete` with `path` and `baseRev`
+- `list` with optional `prefix` and `includeDeleted: true` (defaults to active files only)
+- `read` with `path` (returns `text`, `rev`, `sizeBytes`, `sha256`; optional `rev` reads an older revision)
+- `write` with `path`, `text` (or `content` + `encoding: "base64"`) and `baseRev` (`0` for new files)
+- `delete` with `path` (auto-reads `baseRev` when omitted)
+- `restore` with `path` and optional `rev`
+- `history` with `path`
 - `conflicts`; `resolve` with `path` and `resolution: local | cloud | agent`
 - `pin` / `unpin` with `path`
 
 A 409 means the object changed. Neither side is silently overwritten; read again before deciding.
 
-## link_vault
-
-`{ "op": "status" }` reads vault/handoff state. `{ "op": "list" }` lists item metadata, not decrypted values.
-Secret use belongs to `link_secrets`; do not ask this tool for plaintext.
-
 ## link_secrets
 
-- `list`: optional `device`; metadata only.
-- `request`: `secret`, `method`, `url`, optional `headers` and `body`. Use `{{secret}}` only in a header value or body.
+`link_vault` and `link_env` are retired in 1.0 (vault editing happens only on the local desktop 保险箱 page). Use `link_secrets`:
+
+- `status`: optional `device`; checks vault readiness and command switch on that device.
+- `list`: optional `device`; metadata only (never plaintext).
+- `request`: `secret`, `method`, `url`, optional `headers`, `body` and `device`. Use `{{secret}}` only in a header value or body.
 - `run`: `env` maps variable names to secret names; also pass `command`, optional `cwd`, `timeoutMs` and `device`.
 - `propose`: `items` contains names, allowed hosts/policy and local source pointers, never plaintext values.
 
@@ -91,27 +90,27 @@ Host policy, HTTPS/local protocol rules, command policy and output masking remai
 
 ## link_flows
 
-Cloud registry reads:
+Two distinct stores:
 
-```json
-{ "op": "list", "visibility": "private" }
-```
+1. **Cloud Registry** (`op`):
+   - `op: "list"` with optional `visibility: "private" | "team"` and `teamId`
+   - `op: "get"` with `id`
+   - `op: "save"`, `op: "delete"`, `op: "run"` (resolves `{{secret:NAME}}` locally with masked output)
+2. **Device Flow Library (做法库)** (`action`):
+   - `action: "list"` (optional computer `device`), `read`, `run` (requires browser target `device: "<computer>/<browser>"` + `session`), `draft`, `propose`, `repair`, `remember`, `export`, `import`.
 
-Use `op: get` with `id` for one private/team flow. Device workflow operations use `action` values such as `list`, `read`,
-`run`, `draft`, `propose`, `repair`, `remember`, `export` and `import`. `run` accepts the flow `id`, target browser `device`,
-`session` and parameter values. Never put passwords or verification codes in flow params or site memories.
+Never put passwords or verification codes in flow params or site memories.
 
 ## link_services
 
-Account registry discovery uses `{ "op": "list" }`. Device-side HTTP/WS operations use:
+Account registry discovery uses `{ "action": "list" }` (or `{ "op": "list" }`). HTTP/WS shared service operations:
 
-- `list`
-- `publish` with `name`, loopback `url`, optional `slug`
-- `pause`, `resume`, `remove` with `key` or `name`
-- `call` with `target`, optional `method`, `path`, `headers`, `body`
-- `connect`, `disconnect`, `connections` for existing local service entries
+- `list`: omit `device` for account registry, or pass `device` for one computer's published services
+- `publish`: `name`, `localPort` or loopback `url`, optional `slug` and `entry`
+- `pause`, `resume`, `delete` (or `remove`): `serviceId`, `slug`, or `name`
+- `call`: `serviceId` / `slug` / `target`, optional `method`, `path`, `headers`, `body`
 
-stdio-MCP publication and `service mcp` are removed. Do not pass a `command` to publish a service.
+stdio-MCP publication, `service mcp`, and legacy `connect`/`disconnect`/`connections` actions are retired. Do not pass a `command` to publish a service.
 
 ## link_assist
 

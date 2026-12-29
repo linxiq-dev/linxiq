@@ -13,21 +13,16 @@ const LISTENER_STATE = 'plugin-listeners-v1'
 const ID_ACTIONS = new Set(['enable', 'disable', 'remove', 'rollback', 'unroute', 'untarget', 'installCatalog', 'resources'])
 const JSON_ACTIONS = new Set(['route', 'target', 'bind'])
 const STR = { type: 'string' }
-const USAGE = `linxiq plugin status
+const USAGE = `linxiq plugin list | status
 linxiq plugin catalog | peers | installCatalog <ID> | resources <ID> | bind <JSON文件>
-linxiq plugin configure <配置.json> | install <签名包目录>
+linxiq plugin configure <配置.json> | install <签名包目录或 .lxp>
 linxiq plugin trust <签名密钥ID> --key <发布者公钥.pem>
 linxiq plugin enable|disable|remove|rollback|logs <插件ID>
 linxiq plugin revoke <插件ID> --agent <Agent 的设备ID>
 linxiq plugin route|target <参数.json> | unroute <规则ID> | untarget <主控端ID>
 linxiq plugin keygen <新目录>
 linxiq plugin sign <包目录> --key-id <签名密钥ID> --key <私钥.pem>
-linxiq plugin ui
-linxiq plugin identity --as <主控名称>
-linxiq plugin listen <源设备ID> --config <配置.json> --as <主控名称>
-linxiq plugin wait --device <电脑名或设备ID> --plugin <插件ID> --as <主控名称> [--event <事件名>] [--once] [--timeout-ms <毫秒>]
-  在已有 Agent 连接上等待一条获准的事件，输出一行 JSON 后签收并退出。默认等待 24 小时，超时返回 idle。
-  示例  linxiq plugin wait --as codex --device HOME-PC --plugin wechat --event message.received --once`
+linxiq plugin ui`
 
 function usageError() {
   return new Error(`插件命令参数无效。\n${USAGE}`)
@@ -215,26 +210,27 @@ export async function runPluginCli({
   }
 
   let params
-  if (['status','catalog','peers'].includes(action)) { parameters(values, 0); params = {} }
-  else if (action === 'configure') params = { file: resolve(parameters(values, 1).value) }
-  else if (action === 'install') params = { sourceDir: resolve(parameters(values, 1).value) }
-  else if (action === 'logs') {
+  const normalizedAction = action === 'list' ? 'status' : action
+  if (['status','catalog','peers'].includes(normalizedAction)) { parameters(values, 0); params = {} }
+  else if (normalizedAction === 'configure') params = { file: resolve(parameters(values, 1).value) }
+  else if (normalizedAction === 'install') params = { sourceDir: resolve(parameters(values, 1).value) }
+  else if (normalizedAction === 'logs') {
     const { text, file } = await invokeLocal('logs', { id: parameters(values, 1).value })
     output(`${file}\n${text || '（还没有记录）'}`)
     return
   }
-  else if (action === 'trust') {
+  else if (normalizedAction === 'trust') {
     const { value, flags } = parameters(values, 1, { key: STR })
     if (!flags.key) throw usageError()
     params = { keyId: value, publicKey: readFileSync(resolve(flags.key), 'utf8') }
   }
-  else if (action === 'revoke') {
+  else if (normalizedAction === 'revoke') {
     const { value, flags } = parameters(values, 1, { agent: STR })
     if (!flags.agent) throw usageError()
     params = { pluginId: value, peerId: flags.agent }
   }
-  else if (ID_ACTIONS.has(action)) params = { id: parameters(values, 1).value }
-  else if (JSON_ACTIONS.has(action)) params = readJson(parameters(values, 1).value)
+  else if (ID_ACTIONS.has(normalizedAction)) params = { id: parameters(values, 1).value }
+  else if (JSON_ACTIONS.has(normalizedAction)) params = readJson(parameters(values, 1).value)
   else throw usageError()
-  output(JSON.stringify(await invokeLocal(action, params), null, 2))
+  output(JSON.stringify(await invokeLocal(normalizedAction, params), null, 2))
 }

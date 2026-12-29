@@ -17,6 +17,7 @@ export const STORAGE_TOOL_SCHEMA = {
     op: { type: 'string', enum: [...STORAGE_OPS] },
     path: { type: 'string' },
     prefix: { type: 'string' },
+    includeDeleted: { type: 'boolean' },
     baseRev: { type: 'integer', minimum: 0 },
     content: { type: 'string' },
     text: { type: 'string' },
@@ -83,7 +84,7 @@ export function createLinkStorageCoreTool({ v1Drive }) {
 
   return {
     name: 'link_storage',
-    description: 'Operate on the 1.0 R2 Cloud Drive: list, read, write, delete, restore (path + optional rev), history, pin, unpin, conflicts, resolve, status, sync, quota. Uses action (or legacy op). Writes/overwrites and resolve require explicit baseRev (0 for new files) and stop on conflict with current baseRev in the error; delete auto-reads current baseRev when omitted.',
+    description: 'Operate on the 1.0 R2 Cloud Drive: list (active files by default; pass includeDeleted: true to include trash), read (returns text + current rev), write, delete, restore (path + optional rev), history, pin, unpin, conflicts, resolve, status, sync, quota. Uses action (or legacy op). Writes/overwrites and resolve require explicit baseRev (0 for new files) and stop on conflict with current baseRev in the error; delete auto-reads current baseRev when omitted.',
     inputSchema: STORAGE_TOOL_SCHEMA,
     async call(args = {}) {
       const op = args.action ?? args.op
@@ -91,7 +92,7 @@ export function createLinkStorageCoreTool({ v1Drive }) {
       let out
       try {
         if (op === 'list') {
-          out = await v1Drive({ op: 'list', prefix: args.prefix, ...(args.path ? { path: args.path } : {}), includeDeleted: true })
+          out = await v1Drive({ op: 'list', prefix: args.prefix, ...(args.path ? { path: args.path } : {}), includeDeleted: args.includeDeleted === true })
         } else if (op === 'read') {
           out = await v1Drive({ op: 'read', path: args.path, ...(args.rev !== undefined ? { rev: args.rev } : {}) })
         } else if (op === 'write') {

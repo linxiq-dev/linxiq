@@ -126,7 +126,11 @@ export function getAutostart({
     try {
       const out = String(exec('systemctl', args) ?? '').trim()
       return { enabled: out === 'enabled', supported: true, mode: 'systemd' }
-    } catch {
+    } catch (err) {
+      const detail = `${err?.stdout ?? ''}\n${err?.stderr ?? ''}\n${err?.message ?? ''}`
+      const unavailable = err?.code === 'ENOENT'
+        || /System has not been booted with systemd|Failed to connect to bus|System is offline|Failed to get unit file state.*Transport endpoint|No medium found/i.test(detail)
+      if (unavailable) return { enabled: false, supported: false, mode: 'systemd', reason: 'systemd unavailable' }
       return { enabled: false, supported: true, mode: 'systemd' }
     }
   }

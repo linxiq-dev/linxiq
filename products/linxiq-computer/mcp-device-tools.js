@@ -7,7 +7,7 @@ const DEFAULT_ALLOWED_TOOLS = Object.freeze([
   'link_assist', 'link_preview', 'link_feedback', 'link_flows', 'link_secrets', 'link_services',
   'link_canvas', 'link_plugin_events',
 ])
-const RETIRED_TOOLS = new Set(['link_conventions', 'link_wechat_watch', 'link_ssh', 'link_agent', 'link_jev', 'link_mcp_hub'])
+const RETIRED_TOOLS = new Set(['link_conventions', 'link_wechat_watch', 'link_ssh', 'link_agent', 'link_jev', 'link_mcp_hub', 'link_vault', 'link_env'])
 const DEVICE_TOOL_NAME = /^link_[a-z][a-z0-9_]{1,127}$/
 
 /** Pure tool permission rule shared by list/call (explicit allowedTools replaces the default allowlist). */
@@ -26,9 +26,12 @@ export function isMcpDeviceToolPermitted(name, allowedTools) {
 export function createMcpDeviceTools({ controller, version, masterName, masterId, previewFactory, allowedTools } = {}) {
   const permitted = name => isMcpDeviceToolPermitted(name, allowedTools)
   const sessions = new Map()
+  const sessionConfigs = new Map() // sessionId -> { clientName, capabilities }
   const listeners = new Set()
 
   async function open(sessionId, agentLabel) {
+    const cfg = sessionConfigs.get(sessionId)
+    const capabilities = cfg?.capabilities && typeof cfg.capabilities === 'object' ? cfg.capabilities : {}
     const input = new PassThrough(), output = new PassThrough()
     const pending = new Map(), calls = new Map()
     let nextId = 0, closed = false
@@ -123,6 +126,12 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
         if (innerId !== undefined && !closed) input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled',
           params: { requestId: innerId, ...(reason !== undefined ? { reason: String(reason) } : {}) } }) + '\n')
       },
+      respond(message) {
+        if (!closed && message && typeof message === 'object') input.write(JSON.stringify(message) + '\n')
+      },
+      notify(method, params) {
+        if (!closed && typeof method === 'string') input.write(JSON.stringify({ jsonrpc: '2.0', method, ...(params !== undefined ? { params } : {}) }) + '\n')
+      },
       async close() {
         if (closed) return
         closed = true
@@ -139,8 +148,8 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     served.catch(error => fail(error))
     try {
       await request('initialize', {
-        protocolVersion: '2025-06-18', capabilities: {},
-        clientInfo: { name: String(agentLabel || 'unknown-agent').slice(0, 128), version: '1.0-gateway' },
+        protocolVersion: '2025-06-18', capabilities,
+        clientInfo: { name: String(agentLabel || cfg?.clientName || 'unknown-agent').slice(0, 128), version: '1.0-gateway' },
       })
       return session
     } catch (error) {
@@ -159,6 +168,20 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
   }
   return {
     onNotification(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    configure(sessionId, { clientName, capabilities } = {}) {
+      sessionConfigs.set(sessionId, {
+        clientName: clientName || 'unknown-agent',
+        capabilities: capabilities && typeof capabilities === 'object' ? capabilities : {},
+      })
+    },
+    respond(sessionId, message) {
+      const opening = sessions.get(sessionId)
+      if (opening) void opening.then(s => s.respond(message)).catch(() => {})
+    },
+    notify(sessionId, method, params) {
+      const opening = sessions.get(sessionId)
+      if (opening) void opening.then(s => s.notify(method, params)).catch(() => {})
+    },
     async list(sessionId, agentLabel) {
       const session = await get(sessionId, agentLabel)
       return session.list()
@@ -177,6 +200,7 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       if (opening) (await opening.catch(() => null))?.cancel(requestId, reason)
     },
     async closeSession(sessionId) {
+      sessionConfigs.delete(sessionId)
       const opening = sessions.get(sessionId)
       sessions.delete(sessionId)
       if (opening) await (await opening.catch(() => null))?.close()

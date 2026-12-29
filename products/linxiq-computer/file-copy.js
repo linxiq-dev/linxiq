@@ -23,7 +23,7 @@ import { linkAway } from './link-lost.js'
  * Pieces under way at once: over a relay each takes a while to be answered. One at a time where they go slowly, so that
  * the link still answers in between (link-lost.js).
  */
-const WINDOW = 4
+const WINDOW = 6
 const SLOW_MS = 3_000
 /** How long to wait before asking again while the link to that computer is away (about half a minute in all). */
 const WAITS = [1_000, 2_000, 4_000, 8_000, 15_000]
@@ -35,7 +35,7 @@ export const COPY_ACTIONS = new Set(['send', 'fetch'])
 export function withCopies(tool) {
   const { properties = {} } = tool.inputSchema ?? {}
   return { ...tool,
-    description: `${tool.description} To copy a file, do not pass its contents through yourself: send {local, path} copies one from this computer to that one, fetch {path, local} from that one to this one, of any size, with its SHA-256 compared; an existing file is kept unless overwrite is true, and a copy that fails leaves nothing. local is a full path inside your workspace; for a file elsewhere, or a big one to copy in the background, run \`linxiq files send|get\` in your own shell (the answer gives you the command).`,
+    description: `${tool.description} To copy a file, do not pass its contents through yourself: send {local, path} copies one from this computer to that one, fetch {path, local} from that one to this one, of any size, with its SHA-256 compared; an existing file is kept unless overwrite is true, and a copy that fails leaves nothing. local is a full path inside your workspace; for a file elsewhere, or a big one to copy in the background, run \`linxiq files send|fetch\` (or \`get\`) in your own shell (the answer gives you the command).`,
     inputSchema: { ...tool.inputSchema, properties: { ...properties,
       ...(Array.isArray(properties.action?.enum) ? { action: { ...properties.action, enum: [...properties.action.enum, ...COPY_ACTIONS] } } : {}),
       local: { type: 'string', description: 'For send and fetch: the file on this computer, a full path; for fetch also a folder to put it in' } } } }

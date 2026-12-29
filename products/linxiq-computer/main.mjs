@@ -840,7 +840,8 @@ async function start() {
       return found?.frame
     },
   })
-  const connectors = createConnectors({ ...settings.connectors?.computer, canvas, pages, secureDesktop, coordinator })
+  const hasDesktop = process.platform !== 'linux' || !!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY)
+  const connectors = createConnectors({ ...settings.connectors?.computer, desktop: hasDesktop, canvas, pages, secureDesktop, coordinator })
   // The browsers here (browsers.js): each connects its extension over loopback and is a connector of this computer.
   // Their screen journal (takeovers, handbacks, handoff requests) joins this computer's, named by browser.
   // An extension that runs older code than its folder (linxiq was updated while the browser was closed or not yet
@@ -3415,7 +3416,15 @@ async function start() {
       writeFileAtomic(out, bytes)
       return { ...result, savedTo: out }
     }
-    if (op === 'read') return { path: p.path, text: (await cloud.download(p.path, p.rev !== undefined ? { rev: Number(p.rev) } : {})).toString('utf8'), ...(p.rev !== undefined ? { rev: Number(p.rev) } : {}) }
+    if (op === 'read') {
+      const opts = p.rev !== undefined ? { rev: Number(p.rev) } : {}
+      if (typeof cloud.downloadWithMeta === 'function') {
+        const { bytes, rev, sizeBytes, sha256 } = await cloud.downloadWithMeta(p.path, opts)
+        return { path: p.path, text: bytes.toString('utf8'), ...(rev !== undefined ? { rev } : {}), sizeBytes, sha256 }
+      }
+      const bytes = await cloud.download(p.path, opts)
+      return { path: p.path, text: bytes.toString('utf8'), ...(p.rev !== undefined ? { rev: Number(p.rev) } : {}) }
+    }
     if (op === 'write') return cloud.putDirect({ path: p.path, baseRev: Number(p.baseRev ?? 0), bytes: Buffer.isBuffer(p.bytes) ? p.bytes : Buffer.from(String(p.text ?? ''), 'utf8') })
     if (op === 'delete') return cloud.delete({ path: p.path, baseRev: Number(p.baseRev ?? 0) })
     if (op === 'restore') return cloud.restore({ path: p.path, baseRev: Number(p.baseRev ?? 0), ...(p.targetRev !== undefined ? { targetRev: Number(p.targetRev) } : {}) })
@@ -3502,13 +3511,30 @@ async function start() {
     try { return JSON.parse(text) } catch { return { text } }
   }
   const linkSecretsCore = createLinkSecretsCoreTool({
-    getStatus: () => ({
-      device: settings.name,
-      open: vaultState?.isOpen() === true,
-      state: vaultState?.isOpen() ? 'open' : 'locked',
-      enabled: true,
-      commands: settings.connectors?.computer?.exec === true,
-    }),
+    getStatus: async ({ device } = {}) => {
+      const isLocal = !device || [settings.name, hostId, 'here'].includes(device)
+      if (isLocal) {
+        return {
+          device: settings.name,
+          open: vaultState?.isOpen() === true,
+          state: vaultState?.isOpen() ? 'open' : 'locked',
+          enabled: true,
+          commands: settings.connectors?.computer?.exec === true,
+        }
+      }
+      const link = await desktopController()
+      const target = await link.resolve(device)
+      const desc = await link.describe(target.deviceId, { quiet: true }).catch(() => target.describe ?? null)
+      const open = desc?.vault?.open === true
+      const commands = Array.isArray(desc?.connectors) && desc.connectors.some(c => Array.isArray(c?.tools) && c.tools.includes('command'))
+      return {
+        device: target.name,
+        open,
+        state: open ? 'open' : 'locked',
+        enabled: true,
+        commands,
+      }
+    },
     listEntries: async ({ device, agentLabel }) => {
       const isLocal = !device || [settings.name, hostId, 'here'].includes(device)
       if (isLocal) return secretsOperation({ action: 'list' }, { deviceId: 'local-mcp:secrets' }, { localAgent: agentLabel || 'local-mcp' })
@@ -3551,7 +3577,7 @@ async function start() {
     createLinkStorageCoreTool({ v1Drive: params => control.v1Drive(params) }),
     {
       name: 'link_flows',
-      description: `Cloud private/team flows (op list/get/save/delete/run, with {{secret:NAME}} resolved locally and masked) plus the complete device-side flow library (action ...): ${FLOWS_TOOL.description}`,
+      description: `Two distinct flow stores: (1) Cloud Registry — pass op: "list" (optional visibility: "private"|"team", teamId), "get", "save", "delete", or "run" (with {{secret:NAME}} resolved locally and masked); (2) Device Flow Library (做法库) — pass action: "list" (optional computer device), "read", "run" (browser device <computer>/<browser>), "draft", "propose", "repair", "remember", "export", or "import". ${FLOWS_TOOL.description}`,
       inputSchema: {
         ...FLOWS_TOOL.inputSchema,
         properties: {
@@ -4122,8 +4148,8 @@ async function status() {
   const settings = readSettings()
   const localSettings = readSettings(join(baseHome, 'settings.json'))
   const signIns = {
-    host:await localSignIn(baseHome, localSettings?.server, 'host'),
-    controller:await localSignIn(home, settings?.controller?.server, 'client'),
+    host: await localSignIn(baseHome, localSettings?.server, 'host'),
+    ...(settings?.controller?.server ? { controller: await localSignIn(home, settings.controller.server, 'client') } : {}),
   }
   // An Agent (--as) has a sign-in of its own and no device: the computer is told by the linxiq that runs here.
   if (agentName) {
@@ -4146,7 +4172,7 @@ async function status() {
       ...(live ? { online: live.online === true, switches: live.switches } : { switches: null, switchesNote: 'daemon not running; settings.json connectors are not authoritative until synced from server' }),
       connectors: settings.connectors,
     } : 'not signed in (linxiq login)',
-    controller: settings?.controller ?? 'not signed in (linxiq connect)', home,
+    ...(settings?.controller?.server ? { controller: settings.controller } : {}), home,
     drivers: installed.desktop ? { desktop: installed.desktopVersion } : `not installed (linxiq drivers installs Cua ${DEVICE_DRIVER_VERSIONS.desktop})`,
     // dsh-screen comes with the installer (screen video); without it the live view falls back to screenshots.
     screen: (() => { try { return JSON.parse(readFileSync(join(home, 'device-drivers', 'screen', 'screen.json'), 'utf8')).version } catch { return 'not installed (comes with the installer)' } })() }, null, 2))
@@ -4159,8 +4185,12 @@ const quietLogger = () => process.env.LINXIQ_VERBOSE === '1'
 
 async function controller() {
   const settings = readSettings() ?? {}
-  const role = settings.controller
-  if (!role?.server) fail(`Sign in as a controller first: linxiq connect${agentName ? ` --as ${agentName}` : ''}`)
+  const role = settings.controller?.server
+    ? settings.controller
+    : settings.server
+      ? { server: settings.server, name: settings.name || defaultName() }
+      : null
+  if (!role?.server) fail('请先登录灵栖账号：运行 linxiq login 或在桌面端登录。')
   await reachServer(role.server)
   const link = new LinkController({ home, server: role.server, name: role.name ?? hostname(), logger: quietLogger(), connectionSource: linkConnectionSource(agentName), clientVersion: VERSION })
   await link.start()
@@ -4499,10 +4529,29 @@ async function jevCommand() {
   fail('Jev 增强已在灵栖 1.0 中移除。')
 }
 
+const SUBCOMMAND_HELP = {
+  login: '用法：linxiq login [--server <url>] [--name <设备名>]\n登录当前电脑到灵栖账号。',
+  logout: '用法：linxiq logout\n退出当前电脑的灵栖登录。',
+  status: '用法：linxiq status\n显示客户端版本、守护进程状态、在线开关与驱动信息。',
+  devices: '用法：linxiq devices [--describe]\n列出同账号在线与离线设备及其能力。',
+  files: '用法：linxiq files send <本机文件> <电脑> <目标路径> [--overwrite]\n      linxiq files fetch|get <电脑> <远程文件> <本机路径> [--overwrite]\n直接传输文件（不经过 Agent 上下文，传输后校验 SHA-256）。',
+  storage: '用法：linxiq storage [status | sync | ls|list [前缀] | get <云端路径> [本地路径] | put <本地文件> <云端路径> [--base-rev N] | rm|delete <云端路径> [--base-rev N] | restore <云端路径> [--rev N] | history <云端路径> | quota | conflicts | resolve <路径> <local|cloud|agent>]\n操作灵栖 1.0 R2 共享云盘。',
+  autostart: '用法：linxiq autostart [status | on | off]\n查询或开关本机开机自启动。',
+  control: '用法：linxiq control status | pause | resume | disconnect | switches \'{"exec":true,"files":true}\' | checkUpdate\n向正在运行的本机灵栖守护进程发送控制指令。',
+  service: '用法：linxiq service [list | publish|update <名称> --url http://127.0.0.1:<端口> [--slug <前缀>] | pause|resume|remove <名称>]\n管理共享的本机 HTTP/WS 服务。',
+  feedback: '用法：linxiq feedback [list | send --kind problem|suggestion|other --title <标题> [--details <说明>] [--area <模块>]]\n查看或提交产品反馈。',
+  update: '用法：linxiq update [--check]\n检查并升级本机灵栖客户端。',
+  agent: '用法：linxiq agent [list | setup [--agent <id>]... | remove <id> | config | refresh]\n管理本机 AI Agent 的 MCP 网关与技能配置。',
+  mcp: '用法：linxiq mcp\n以 stdio 桥接模式连接本机唯一 Streamable HTTP MCP 网关。',
+  drivers: '用法：linxiq drivers\n安装本机桌面自动化驱动（Cua）。',
+}
+
 const command = process.argv[2]
-// `--help` or `-h` after any command prints the usage and nothing else: it never signs in, starts or changes anything
-// (an Agent finding out what the command does must not set it off).
-if (command && command !== 'plugin' && process.argv.slice(3).some(arg => arg === '--help' || arg === '-h')) { console.log(USAGE); process.exit(0) }
+// `--help` or `-h` after any command prints that subcommand's usage (falling back to global USAGE) and never acts.
+if (command && command !== 'plugin' && process.argv.slice(3).some(arg => arg === '--help' || arg === '-h')) {
+  console.log(SUBCOMMAND_HELP[command] ?? USAGE)
+  process.exit(0)
+}
 /**
  * The computer this Agent runs on, to publish a service from it (link_services with device "here"): linxiq running
  * here, signed in to the Agent's server; else, on a Linux computer without it (a cloud sandbox, a server), one this Agent
@@ -4606,10 +4655,18 @@ else if (command === 'replace-device') {
 else if (command === 'start') await start()
 else if (command === 'plugin') {
   try {
-    await runPluginCli({ args:process.argv.slice(3), home, agentName, withController, controllerServer:readSettings()?.controller?.server,
+    await runPluginCli({ args:process.argv.slice(3), home, agentName, withController, controllerServer:readSettings()?.controller?.server ?? readSettings()?.server,
       requestShared: (request, signal) => pipeCall('agentLink', { agent: agentName, home, op: 'pluginWait', args: [request] }, signal, baseHome),
       openPlugins: () => requestControl('openWebView', { page: 'plugins' }, baseHome, 20_000),
-      invoke:(action,params) => requestControl('plugins',{action,params},baseHome,180_000) })
+      invoke: async (action, params) => {
+        if (action === 'catalog') {
+          try {
+            const market = await requestControl('pluginMarket', { op: 'catalog' }, baseHome, 30_000)
+            if (market && Array.isArray(market.items)) return market
+          } catch { /* fallback to bundled/legacy catalog */ }
+        }
+        return requestControl('plugins', { action, params }, baseHome, 180_000)
+      } })
   } catch (error) { console.error(error.message); process.exitCode = 1 }
 }
 else if (command === 'session-host') await sessionHost()
@@ -5151,8 +5208,9 @@ else if (command === 'devices') await withController(async link => {
 })
 else if (command === 'files') await withController(async link => {
   const [way, ...rest] = positional, overwrite = process.argv.includes('--overwrite')
-  const [local, device, path] = way === 'send' ? rest : way === 'get' ? [rest[2], rest[0], rest[1]] : []
-  if (!local || !device || !path) throw new Error('用法：linxiq files send <本机文件> <电脑> <那台电脑上的路径> [--overwrite]，或 linxiq files get <电脑> <那台电脑上的文件> <本机路径> [--overwrite]')
+  const isFetch = way === 'fetch' || way === 'get'
+  const [local, device, path] = way === 'send' ? rest : isFetch ? [rest[2], rest[0], rest[1]] : []
+  if (!local || !device || !path) throw new Error('用法：linxiq files send <本机文件> <电脑> <那台电脑上的路径> [--overwrite]，或 linxiq files fetch|get <电脑> <那台电脑上的文件> <本机路径> [--overwrite]')
   const target = await link.resolve(device), stop = new AbortController()
   process.once('SIGINT', () => stop.abort(new Error('已取消')))
   const ask = async args => {

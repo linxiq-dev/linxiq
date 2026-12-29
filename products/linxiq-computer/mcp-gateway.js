@@ -326,11 +326,15 @@ export async function createLocalMcpGateway({
     return null
   }
 
-  function sendNotification(session, method, params = {}) {
-    const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method, params })}\n\n`
+  function sendSseMessage(session, message) {
+    const payload = `event: message\ndata: ${JSON.stringify(message)}\n\n`
     for (const res of [...session.sseResponses]) {
       try { res.write(payload) } catch { session.sseResponses.delete(res) }
     }
+  }
+
+  function sendNotification(session, method, params = {}) {
+    sendSseMessage(session, { jsonrpc: '2.0', method, params })
   }
 
   function broadcastNotification(method, params = {}) {
@@ -339,7 +343,18 @@ export async function createLocalMcpGateway({
 
   const stopSessionNotifications = sessionTools?.onNotification?.((sessionId, message) => {
     const session = sessions.get(sessionId)
-    if (session && typeof message?.method === 'string') sendNotification(session, message.method, message.params ?? {})
+    if (!session || typeof message?.method !== 'string') return
+    // Forward both server-to-client notifications AND reverse JSON-RPC requests (e.g. roots/list with `id`).
+    if (message.id !== undefined) {
+      sendSseMessage(session, {
+        jsonrpc: '2.0',
+        id: message.id,
+        method: message.method,
+        ...(message.params !== undefined ? { params: message.params } : {}),
+      })
+    } else {
+      sendNotification(session, message.method, message.params ?? {})
+    }
   })
 
   function refreshDriveWatcher() {
@@ -375,6 +390,11 @@ export async function createLocalMcpGateway({
   }
 
   async function handleJsonRpc(msg, session) {
+    // Client JSON-RPC response to a server-initiated request (e.g. roots/list sent over SSE).
+    if (msg && typeof msg === 'object' && msg.jsonrpc === '2.0' && msg.method === undefined && msg.id !== undefined) {
+      sessionTools?.respond?.(session.id, msg)
+      return null
+    }
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
       return { jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32600, message: 'Invalid Request' } }
     }
@@ -383,6 +403,11 @@ export async function createLocalMcpGateway({
 
     if (method === 'notifications/cancelled') {
       await sessionTools?.cancel?.(session.id, params?.requestId, params?.reason)
+      return null
+    }
+
+    if (method === 'notifications/roots/list_changed') {
+      sessionTools?.notify?.(session.id, method, params)
       return null
     }
 
@@ -397,6 +422,8 @@ export async function createLocalMcpGateway({
         ? params.clientInfo.name.trim().slice(0, 128)
         : 'unknown-agent'
       session.clientName = clientName
+      session.capabilities = params?.capabilities && typeof params.capabilities === 'object' ? params.capabilities : {}
+      sessionTools?.configure?.(session.id, { clientName, capabilities: session.capabilities })
       const ctx = buildContext()
       audit({ agentLabel: clientName, tool: 'mcp.initialize', target: 'local-gateway', outcome: 'ok', detail: { loadedFiles: ctx.loadedFiles, plugins: ctx.pluginsIncluded } })
       return {
@@ -1036,7 +1063,7 @@ export async function runStdioBridge({
       if (text.trim()) output.write(text.trim() + '\n')
     } catch (error) {
       needsDiscoveryRefresh = true
-      if (message && message.id !== undefined) output.write(JSON.stringify({ jsonrpc: '2.0', id: message.id,
+      if (message && message.method !== undefined && message.id !== undefined) output.write(JSON.stringify({ jsonrpc: '2.0', id: message.id,
         error: { code: -32000, message: String(error?.message ?? error) } }) + '\n')
     }
   }

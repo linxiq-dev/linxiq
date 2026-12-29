@@ -26,19 +26,45 @@ export async function pluginPeers({ server, token, hostId, fetch: request = glob
     throw new TypeError('插件授权缺少有效的 Remote 设备身份')
   }
   let list
+  let v1Devices = false
   try {
     const url = new URL('/api/v1/account/devices', server)
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw unavailable()
     const response = await request(url, { method: 'GET', headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
       redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10_000) })
-    if (!response.ok) {
+    if (response.status === 404) {
+      await response.body?.cancel()
+      const v1Url = new URL('/api/v1/devices', server)
+      const v1Resp = await request(v1Url, { method: 'GET', headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+        redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10_000) })
+      if (!v1Resp.ok) {
+        await v1Resp.body?.cancel()
+        throw unavailable()
+      }
+      list = await v1Resp.json()
+      v1Devices = true
+    } else if (!response.ok) {
       await response.body?.cancel()
       throw unavailable()
+    } else {
+      list = await response.json()
     }
-    list = await response.json()
   } catch { throw unavailable() }
 
   if (!Array.isArray(list?.items)) throw unavailable()
+  if (v1Devices) {
+    const items = []
+    const seen = new Set()
+    for (const item of list.items) {
+      if (!records(item) || item.revoked === true || item.status === 'revoked') continue
+      const id = typeof item.id === 'string' ? item.id : typeof item.deviceId === 'string' ? item.deviceId : ''
+      if (!endpointId(id) || id === hostId || seen.has(id)) continue
+      seen.add(id)
+      const name = displayName(item.name) || displayName(item.displayName)
+      if (name) items.push({ id, name })
+    }
+    return { items }
+  }
   const directory = new Map()
   for (const item of list.items) {
     if (!records(item) || !endpointId(item.deviceId)) continue

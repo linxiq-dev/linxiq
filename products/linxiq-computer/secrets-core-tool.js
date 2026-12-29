@@ -115,7 +115,7 @@ export function redactSecretVariants(text, secretValues) {
 
 /**
  * @param {{
- *   getStatus?: () => Promise<object>,
+ *   getStatus?: (query?: { device?: string, agentLabel?: string }) => Promise<object>|object,
  *   listEntries?: (query: { device?: string, agentLabel?: string }) => Promise<object|Array>|object|Array,
  *   secretsOperation?: (params: object, meta?: object) => Promise<any>,
  *   resolveAgentLabel?: (context: { agentLabel?: string, sessionId?: string, requestId?: string, device?: string, args: object }) => string|Promise<string>,
@@ -173,7 +173,8 @@ export function createLinkSecretsCoreTool({ getStatus, listEntries, secretsOpera
 
       if (action === 'status') {
         if (typeof getStatus !== 'function') throw fail('link_secrets 未配置 getStatus', 'NOT_CONFIGURED')
-        return textResult(publicStatus(await getStatus()))
+        const agentLabel = await callerLabel(input, meta)
+        return textResult(publicStatus(await getStatus({ device: input.device, agentLabel })))
       }
 
       if (action === 'list') {

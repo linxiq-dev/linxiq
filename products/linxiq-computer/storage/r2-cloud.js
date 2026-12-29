@@ -147,7 +147,7 @@ export function createR2CloudAdapter({
       return res?.object ?? res
     },
 
-    async download(path, { rev } = {}) {
+    async downloadWithMeta(path, { rev } = {}) {
       const qs = new URLSearchParams({ path })
       if (rev !== undefined) qs.set('rev', String(rev))
       const meta = await api('GET', `/api/v1/storage/download?${qs.toString()}`)
@@ -167,13 +167,21 @@ export function createR2CloudAdapter({
         })
       }
       const buf = Buffer.from(await res.arrayBuffer())
-      if (meta?.sha256) {
-        const actual = createHash('sha256').update(buf).digest('hex')
-        if (actual !== String(meta.sha256).toLowerCase()) {
-          throw Object.assign(new Error(`R2 checksum mismatch for ${path}`), { code: 'STORAGE_CHECKSUM_MISMATCH' })
-        }
+      const actual = createHash('sha256').update(buf).digest('hex')
+      if (meta?.sha256 && actual !== String(meta.sha256).toLowerCase()) {
+        throw Object.assign(new Error(`R2 checksum mismatch for ${path}`), { code: 'STORAGE_CHECKSUM_MISMATCH' })
       }
-      return buf
+      return {
+        bytes: buf,
+        rev: Number.isInteger(meta?.rev) ? meta.rev : rev,
+        sizeBytes: Number.isInteger(meta?.sizeBytes) ? meta.sizeBytes : buf.length,
+        sha256: meta?.sha256 ?? actual,
+      }
+    },
+
+    async download(path, { rev } = {}) {
+      const res = await this.downloadWithMeta(path, { rev })
+      return res.bytes
     },
 
     async delete({ path, baseRev }) {
