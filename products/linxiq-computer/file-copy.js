@@ -21,10 +21,12 @@ import { createDirectTcpEndpoint, dialDirectTcpOffer, DIRECT_TCP_CHUNK } from '.
 import { linkAway } from './link-lost.js'
 
 /**
- * Pieces under way at once: over a relay each takes a while to be answered. One at a time where they go slowly, so that
- * the link still answers in between (link-lost.js).
+ * Pieces under way at once: over a relay/TURN link keep total in-flight bytes well inside Noise
+ * resend windows and Hub queues (~1.33 MiB / 28 Noise frames for 256 KiB x 4 sends). Drops to 1
+ * while slow or recovering from a link break so the link still answers in between (link-lost.js).
  */
-const WINDOW = 6
+export const SEND_PIECE_BYTES = 262_144
+const WINDOW = 4
 const SLOW_MS = 3_000
 /** How long to wait before asking again while the link to that computer is away (about half a minute in all). */
 const WAITS = [1_000, 2_000, 4_000, 8_000, 15_000]
@@ -108,16 +110,17 @@ async function destination(path, name, { id, overwrite, check }) {
   return { file, part, handle }
 }
 
-/** `work(offset, length, await before(offset, length))` for every piece, WINDOW at a time; the first failure ends it. */
-async function pieces(size, signal, before, work) {
+/** `work(offset, length, await before(offset, length))` for every piece, `maxWindow` at a time; the first failure ends it. */
+async function pieces(size, signal, before, work, { pieceBytes = PIECE_BYTES, maxWindow = WINDOW, isThrottled = () => false, onSerialSuccess = () => {} } = {}) {
   const under = new Set()
   let failed, slow = false
-  for (let offset = 0; offset < size && !failed; offset += PIECE_BYTES) {
+  for (let offset = 0; offset < size && !failed; offset += pieceBytes) {
     signal?.throwIfAborted()
-    const length = Math.min(PIECE_BYTES, size - offset), got = await before(offset, length)
-    while (under.size >= (slow ? 1 : WINDOW)) await Promise.race(under)
+    const length = Math.min(pieceBytes, size - offset), got = await before(offset, length)
+    while (under.size >= (slow || isThrottled() ? 1 : maxWindow)) await Promise.race(under)
+    const serial = slow || isThrottled()
     const began = Date.now()
-    const run = work(offset, length, got).catch(error => { failed ??= error }).finally(() => { slow = Date.now() - began > SLOW_MS; under.delete(run) })
+    const run = work(offset, length, got).then(() => { if (serial) onSerialSuccess() }).catch(error => { failed ??= error }).finally(() => { slow = Date.now() - began > SLOW_MS; under.delete(run) })
     under.add(run)
   }
   await Promise.all(under)
@@ -127,11 +130,12 @@ async function pieces(size, signal, before, work) {
 const tooOld = error => /Supply a file operation and path/.test(String(error?.message))
   ? new Error('linxiq on that computer is too old to copy files: update it there (it needs 0.10.23-rc.39 or later), or read and write the file in pieces') : error
 /** Asked again while the link is away: every request of a copy does the same when it comes twice. */
-const patient = (ask, signal, waits) => async args => {
+const patient = (ask, signal, waits, onRetry = () => {}) => async args => {
   for (let tries = 0; ; tries++) {
     try { return await ask(args) }
     catch (error) {
       if (signal?.aborted || tries >= waits.length || !linkAway(error)) throw error
+      onRetry(error, tries)
       await new Promise(resolve => { const timer = setTimeout(done, waits[tries]); function done() { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve() } signal?.addEventListener('abort', done, { once: true }) })
     }
   }
@@ -199,7 +203,8 @@ export async function sendFile({ ask, directRpc, local, path, overwrite = false,
       }
     }
   }
-  const id = randomBytes(16).toString('hex'), again = patient(ask, signal, waits), hash = createHash('sha256')
+  let recoverySerialLeft = 0
+  const id = randomBytes(16).toString('hex'), again = patient(ask, signal, waits, () => { recoverySerialLeft = 2 }), hash = createHash('sha256')
   let target, done = 0
   try {
     target = (await ask({ action: 'put-begin', path, id, name, size, overwrite }).catch(error => { throw tooOld(error) })).path
@@ -215,7 +220,7 @@ export async function sendFile({ ask, directRpc, local, path, overwrite = false,
     }, async (offset, length, piece) => {
       await again({ action: 'put', path: target, id, offset, size, data: piece.toString('base64') })
       onProgress(done += length, size)
-    })
+    }, { pieceBytes: SEND_PIECE_BYTES, maxWindow: WINDOW, isThrottled: () => recoverySerialLeft > 0, onSerialSuccess: () => { if (recoverySerialLeft > 0) recoverySerialLeft-- } })
     signal?.throwIfAborted()
     const sha256 = hash.digest('hex')
     await again({ action: 'put-end', path: target, id, size, sha256, overwrite })
@@ -230,7 +235,8 @@ export async function sendFile({ ask, directRpc, local, path, overwrite = false,
 
 /** The other way: options and result as for sendFile. */
 export async function fetchFile({ ask, directRpc, path, local, overwrite = false, check, signal, onProgress = () => {}, waits = WAITS, allowLoopback = false }) {
-  const started = Date.now(), id = randomBytes(16).toString('hex'), again = patient(ask, signal, waits)
+  let recoverySerialLeft = 0
+  const started = Date.now(), id = randomBytes(16).toString('hex'), again = patient(ask, signal, waits, () => { recoverySerialLeft = 2 })
   // Layer 2 LAN/Tailscale Encrypted TCP fast-path for fetch
   if (typeof directRpc === 'function') {
     let tcpSession
@@ -287,7 +293,7 @@ export async function fetchFile({ ask, directRpc, path, local, overwrite = false
       if (piece.length !== length) throw new Error(`${there.path} changed there while it was read`)
       for (let at = 0; at < length;) at += (await handle.write(piece, at, length - at, offset + at)).bytesWritten
       onProgress(done += length, there.bytes)
-    })
+    }, { pieceBytes: PIECE_BYTES, maxWindow: WINDOW, isThrottled: () => recoverySerialLeft > 0, onSerialSuccess: () => { if (recoverySerialLeft > 0) recoverySerialLeft-- } })
     signal?.throwIfAborted()
     await close()
     if (await sha256Of(part) !== there.sha256) throw new Error('What arrived is not what that computer has (it changed there meanwhile, or was damaged on the way)')

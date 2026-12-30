@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
-import { copyCommand, fetchFile, onlyIn, sendFile } from '../products/linxiq-computer/file-copy.js'
+import { copyCommand, fetchFile, onlyIn, SEND_PIECE_BYTES, sendFile } from '../products/linxiq-computer/file-copy.js'
 import { partOf, partOperation, place, sweep } from '../products/linxiq-computer/computer/file-parts.js'
 import { createConnectors } from '../products/linxiq-computer/connectors.js'
 import { OwnerControl } from '../products/linxiq-computer/control.js'
@@ -39,7 +39,8 @@ test('a file goes there and comes back whole: its SHA-256 is compared, nothing e
   }
   assert.equal(readdirSync(join(there, 'new folder')).length, 4)
   assert.equal(readdirSync(join(here, 'back', 'x')).length, 4)
-  assert.equal(asked.filter(action => action === 'put').length, 0 + 1 + 1 + 7)
+  const expectedPuts = [0, 1, 1_048_576, 6_500_123].reduce((sum, size) => sum + (size ? Math.ceil(size / SEND_PIECE_BYTES) : 0), 0)
+  assert.equal(asked.filter(action => action === 'put').length, expectedPuts)
 })
 
 test('into a folder under its own name; an existing file stays, unless it is to be replaced', async t => {
@@ -240,4 +241,44 @@ test('link_files send and fetch: inside the folders the app opened, progress tol
 
 test('the command is one a shell takes as it is', { skip: process.platform === 'win32' && 'quoted for PowerShell there' }, () => {
   assert.equal(copyCommand({ action: 'fetch', local: "/Users/me/it's here", path: 'C:\\a b.txt', device: 'TOWER-PC', as: 'codex', overwrite: true }), `linxiq files fetch 'TOWER-PC:C:\\a b.txt' '/Users/me/it'\\''s here' --overwrite`)
+})
+
+test('rc.24: 10 MiB sendFile uses 256 KiB pieces (<=4 concurrent), throttles to serial recovery on link drop, and verifies SHA-256', async t => {
+  let inflight = 0, maxInflight = 0, maxPiece = 0, putCalls = 0, droppedOnce = false
+  let inflightRightAfterDrop = 0
+  const { here, there, ask, waits } = computers(t, async (args, run) => {
+    if (args.action === 'put') {
+      putCalls++
+      const len = Buffer.from(args.data, 'base64').length
+      if (len > maxPiece) maxPiece = len
+      inflight++
+      if (inflight > maxInflight) maxInflight = inflight
+      try {
+        await new Promise(r => setTimeout(r, 2))
+        // Simulate a transport drop right around 1.0 MB (5th 256 KiB piece).
+        if (!droppedOnce && putCalls === 5) {
+          droppedOnce = true
+          throw Object.assign(new Error('RPC link.mcp terminated because the remote transport closed'), { code: 'TRANSPORT_CLOSED' })
+        }
+        // 7th put call is the first fresh piece launched after the drop + retry settle -> must run serially (inflight === 1).
+        if (droppedOnce && putCalls === 7) inflightRightAfterDrop = inflight
+        return await run(args)
+      } finally {
+        inflight--
+      }
+    }
+    return run(args)
+  })
+  const size = 10 * 1024 * 1024
+  const bytes = randomBytes(size)
+  const from = join(here, 'ten-mib.bin')
+  writeFileSync(from, bytes)
+  const sent = await sendFile({ ask, waits, local: from, path: join(there, 'ten-mib.bin') })
+  assert.equal(sent.bytes, size)
+  assert.equal(sent.sha256, sha(bytes))
+  assert.ok(readFileSync(sent.to).equals(bytes))
+  assert.equal(maxPiece, SEND_PIECE_BYTES, 'sendFile must split into 256 KiB pieces')
+  assert.ok(maxInflight <= 4, `expected <=4 concurrent puts, saw ${maxInflight}`)
+  assert.equal(droppedOnce, true)
+  assert.equal(inflightRightAfterDrop, 1, 'recovery after link drop must throttle to serial (window=1)')
 })
