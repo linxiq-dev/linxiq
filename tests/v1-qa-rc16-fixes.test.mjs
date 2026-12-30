@@ -1,12 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { promisify } from 'node:util'
 import { request as httpRequest } from 'node:http'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { connect as connectSocket } from 'node:net'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createLocalMcpGateway } from '../products/linxiq-computer/mcp-gateway.js'
 import { createMcpDeviceTools, isMcpDeviceToolPermitted } from '../products/linxiq-computer/mcp-device-tools.js'
+import { OwnerControl, controlPath } from '../products/linxiq-computer/control.js'
 import { createLinkStorageCoreTool } from '../products/linxiq-computer/mcp-core-tools.js'
+
+const execFileAsync = promisify(execFile)
 import { createLinkSecretsCoreTool } from '../products/linxiq-computer/secrets-core-tool.js'
 import { createR2CloudAdapter } from '../products/linxiq-computer/storage/r2-cloud.js'
 import { callFeedback, feedbackLine } from '../products/linxiq-computer/feedback-tool.js'
@@ -401,4 +408,282 @@ test('#5/B cold-start tools/list waits for slow plugin discovery past 1.5s budge
   } finally {
     await dt.close()
   }
+})
+
+test('#3 OwnerControl dispatches fileCopy and CLI linxiq files send/fetch supports <device>:<path> over running daemon pipe', async t => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'lx-filecopy-home-'))
+  const sampleFile = join(homeDir, 'sample.bin')
+  await writeFile(sampleFile, Buffer.from('linxiq-rc19-filecopy'))
+  t.after(async () => { await rm(homeDir, { recursive: true, force: true }) })
+
+  const seen = []
+  const control = new OwnerControl({
+    home: homeDir,
+    version: '1.0.0-rc.19',
+    settings: {},
+    writeSettings: () => {},
+    runtime: () => null,
+  })
+  control.fileCopy = async (params, signal) => {
+    seen.push({ params, hasSignal: signal instanceof AbortSignal })
+    return {
+      from: params.way === 'send' ? params.local : params.path,
+      to: params.way === 'send' ? params.path : params.local,
+      bytes: 20,
+      sha256: 'deadbeef',
+      ms: 120,
+      deviceName: params.device,
+    }
+  }
+  await control.start()
+  t.after(async () => {
+    await new Promise(resolve => control.server?.close(() => resolve()) ?? resolve())
+  })
+
+  // Direct handle() check with AbortSignal
+  const ac = new AbortController()
+  const direct = await control.handle('fileCopy', {
+    way: 'send', local: sampleFile, device: 'HOME-PC', path: 'C:\\Users\\Public\\direct.bin', overwrite: true,
+  }, ac.signal)
+  assert.equal(direct.deviceName, 'HOME-PC')
+  assert.equal(seen[0].hasSignal, true)
+
+  // Raw control-socket JSON-RPC wire check (verifies OwnerControl.start -> handle('fileCopy') without Unknown method)
+  const wireReply = await new Promise((resolve, reject) => {
+    const sock = connectSocket(controlPath(homeDir))
+    let buf = ''
+    sock.setEncoding('utf8')
+    sock.once('error', reject)
+    sock.once('connect', () => {
+      sock.write(JSON.stringify({
+        id: 7,
+        method: 'fileCopy',
+        params: { way: 'fetch', local: join(homeDir, 'wire.bin'), device: 'HOME-PC', path: 'C:\\Users\\Public\\wire.bin', overwrite: true },
+      }) + '\n')
+    })
+    sock.on('data', chunk => {
+      buf += chunk
+      const nl = buf.indexOf('\n')
+      if (nl >= 0) {
+        sock.destroy()
+        resolve(JSON.parse(buf.slice(0, nl)))
+      }
+    })
+  })
+  assert.equal(wireReply.error, undefined)
+  assert.equal(wireReply.result.deviceName, 'HOME-PC')
+  assert.equal(seen[1].hasSignal, true)
+
+  // End-to-end CLI invocation against the running daemon control pipe (both 2-arg <device>:<path> and 3-arg forms)
+  const bundle = join(import.meta.dirname, '..', '.artifacts', 'linxiq', 'linxiq.mjs')
+  if (existsSync(bundle)) {
+    const env = { ...process.env, LINXIQ_HOME: homeDir }
+
+    const sendOut = await execFileAsync(process.execPath, [
+      bundle, 'files', 'send', sampleFile, 'HOME-PC:C:\\Users\\Public\\linxiq_rc18_bench_cli.bin', '--overwrite',
+    ], { env })
+    assert.match(sendOut.stdout, /已复制.*HOME-PC.*deadbeef/)
+    assert.equal(seen[2].params.way, 'send')
+    assert.equal(seen[2].params.device, 'HOME-PC')
+    assert.equal(seen[2].params.path, 'C:\\Users\\Public\\linxiq_rc18_bench_cli.bin')
+    assert.equal(seen[2].params.overwrite, true)
+
+    const fetchedPath = join(homeDir, 'returned.bin')
+    const fetchOut = await execFileAsync(process.execPath, [
+      bundle, 'files', 'fetch', 'HOME-PC:C:\\Users\\Public\\linxiq_rc18_bench_cli.bin', fetchedPath, '--overwrite',
+    ], { env })
+    assert.match(fetchOut.stdout, /已复制.*本机.*deadbeef/)
+    assert.equal(seen[3].params.way, 'fetch')
+    assert.equal(seen[3].params.device, 'HOME-PC')
+    assert.equal(seen[3].params.path, 'C:\\Users\\Public\\linxiq_rc18_bench_cli.bin')
+    assert.equal(seen[3].params.local, fetchedPath)
+
+    const threeArgPath = join(homeDir, 'three-arg.bin')
+    const fetch3Out = await execFileAsync(process.execPath, [
+      bundle, 'files', 'fetch', 'HOME-PC', 'C:\\Users\\Public\\linxiq_rc18_bench_cli.bin', threeArgPath, '--overwrite',
+    ], { env })
+    assert.match(fetch3Out.stdout, /已复制.*本机.*deadbeef/)
+    assert.equal(seen[4].params.way, 'fetch')
+    assert.equal(seen[4].params.device, 'HOME-PC')
+    assert.equal(seen[4].params.path, 'C:\\Users\\Public\\linxiq_rc18_bench_cli.bin')
+    assert.equal(seen[4].params.local, threeArgPath)
+  }
+})
+
+test('#5 cold-start tools/list waits for late onDescribed (>1.5s) in both cold and warm-fallback sessions without losing plugin tools', async () => {
+  const mac = {
+    deviceId: 'dev-mac', name: 'Mac', online: true, platform: 'darwin',
+    describe: { product: 'linxiq', appVersion: '1.0.0-rc.19', connectors: [{ type: 'computer', tools: ['computer', 'command'] }] },
+  }
+  const homePcDescribed = {
+    deviceId: 'dev-home-pc', name: 'HOME-PC', online: true, platform: 'win32',
+    describe: {
+      product: 'linxiq', appVersion: '1.0.0-rc.19',
+      connectors: [
+        { type: 'computer', tools: ['computer', 'command', 'files'] },
+        { type: 'plugin:wechat', resources: true, tools: ['wechat_accounts_read', 'wechat_sessions_read'] },
+      ],
+    },
+  }
+  const homePcTimedOut = {
+    deviceId: 'dev-home-pc', name: 'HOME-PC', online: true, platform: 'win32',
+    describeError: 'The device did not describe itself in time',
+  }
+  const wechatTools = [
+    { name: 'wechat_accounts_read', description: 'Read accounts', inputSchema: { type: 'object', properties: {} } },
+    { name: 'wechat_sessions_read', description: 'Read sessions', inputSchema: { type: 'object', properties: {} } },
+  ]
+  const dt = createMcpDeviceTools({
+    version: '1.0.0-rc.19',
+    controller: {
+      devices: async ({ describeTimeoutMs = 1500, onDescribed } = {}) => {
+        onDescribed?.(mac)
+        // HOME-PC describes 250ms AFTER the 1500ms lookup budget (exact rc.18 1510ms / 2378ms race!)
+        setTimeout(() => onDescribed?.(homePcDescribed), describeTimeoutMs + 250).unref?.()
+        await new Promise(r => setTimeout(r, describeTimeoutMs))
+        return [mac, homePcTimedOut]
+      },
+      resolve: async name => (name === 'HOME-PC' ? homePcDescribed : mac),
+      tools: async (deviceId, route) => {
+        if (deviceId === 'dev-home-pc' && route === 'plugin:wechat') {
+          await new Promise(r => setTimeout(r, 150))
+          return { tools: wechatTools }
+        }
+        return {
+          tools: [
+            { name: 'computer', description: 'computer', inputSchema: { type: 'object', properties: {} } },
+            { name: 'command', description: 'command', inputSchema: { type: 'object', properties: {} } },
+            { name: 'files', description: 'files', inputSchema: { type: 'object', properties: {} } },
+          ],
+        }
+      },
+      endOperator: async () => {},
+    },
+  })
+  try {
+    // Session 1 (completely cold): must NOT exit early at ~1.5s with only base tools; waits for late onDescribed + plugin tools
+    const s1 = await dt.list('late-cold-1', 'qa')
+    assert.ok(s1.some(t => t.name === 'link_wechat_accounts_read'), 'cold session 1 must include link_wechat_accounts_read after late onDescribed')
+    assert.ok(s1.some(t => t.name === 'link_wechat_sessions_read'), 'cold session 1 must include link_wechat_sessions_read after late onDescribed')
+
+    // Session 2 (warm cache already holds HOME-PC, yet HOME-PC lags past 1.5s AGAIN):
+    // fallback withoutPluginConnectors must NOT block late onDescribed from re-fetching plugin:wechat or poison sharedCache!
+    const s2 = await dt.list('late-cold-2', 'qa')
+    assert.ok(s2.some(t => t.name === 'link_wechat_accounts_read'), 'cold session 2 must still include link_wechat_accounts_read after fallback + late onDescribed')
+    assert.ok(s2.some(t => t.name === 'link_wechat_sessions_read'), 'cold session 2 must still include link_wechat_sessions_read after fallback + late onDescribed')
+  } finally {
+    await dt.close()
+  }
+})
+
+test('#5 MCP gateway initialize warms discovery and emits notifications/tools/list_changed over SSE when late plugin finishes past 5s', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'lx-list-changed-'))
+  t.after(async () => { await rm(dataDir, { recursive: true, force: true }) })
+
+  const mac = {
+    deviceId: 'dev-mac', name: 'Mac', online: true, platform: 'darwin',
+    describe: { product: 'linxiq', appVersion: '1.0.0-rc.19', connectors: [{ type: 'computer', tools: ['computer', 'command'] }] },
+  }
+  const homePcDescribed = {
+    deviceId: 'dev-home-pc', name: 'HOME-PC', online: true, platform: 'win32',
+    describe: {
+      product: 'linxiq', appVersion: '1.0.0-rc.19',
+      connectors: [
+        { type: 'computer', tools: ['computer', 'command', 'files'] },
+        { type: 'plugin:wechat', resources: true, tools: ['wechat_accounts_read'] },
+      ],
+    },
+  }
+  const homePcTimedOut = {
+    deviceId: 'dev-home-pc', name: 'HOME-PC', online: true, platform: 'win32',
+    describeError: 'The device did not describe itself in time',
+  }
+
+  let devicesCalled = 0
+  let fireLateHomePc = null
+  const deviceTools = createMcpDeviceTools({
+    version: '1.0.0-rc.19',
+    controller: {
+      devices: async ({ describeTimeoutMs = 1500, onDescribed } = {}) => {
+        devicesCalled++
+        onDescribed?.(mac)
+        fireLateHomePc = () => onDescribed?.(homePcDescribed)
+        await new Promise(r => setTimeout(r, Math.min(describeTimeoutMs, 200)))
+        return [mac, homePcTimedOut]
+      },
+      resolve: async name => (name === 'HOME-PC' ? homePcDescribed : mac),
+      tools: async (deviceId, route) => {
+        if (deviceId === 'dev-home-pc' && route === 'plugin:wechat') {
+          return { tools: [{ name: 'wechat_accounts_read', description: 'Read accounts', inputSchema: { type: 'object', properties: {} } }] }
+        }
+        return { tools: [{ name: 'computer', description: 'computer', inputSchema: { type: 'object', properties: {} } }] }
+      },
+      endOperator: async () => {},
+    },
+  })
+  const gateway = await createLocalMcpGateway({ dataDir, port: 0, version: '1.0.0-rc.19', sessionTools: deviceTools })
+  t.after(async () => { await gateway.close() })
+
+  const init = await postJson(gateway.url, {
+    jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'qa-client', version: '1' } },
+  })
+  assert.equal(init.status, 200)
+  const sid = init.sessionId
+
+  // Warm-up on initialize starts discovery before tools/list is even sent
+  for (let i = 0; i < 20 && devicesCalled === 0; i++) await new Promise(r => setTimeout(r, 25))
+  assert.ok(devicesCalled >= 1, 'initialize must proactively warm device discovery')
+
+  // Connect SSE stream to observe notifications/tools/list_changed
+  const sseNotifications = []
+  let sseReq
+  await new Promise((resolveReady, rejectReady) => {
+    sseReq = httpRequest(gateway.url, {
+      method: 'GET',
+      headers: { accept: 'text/event-stream', 'mcp-session-id': sid },
+    }, res => {
+      let buf = ''
+      res.setEncoding('utf8')
+      res.on('data', chunk => {
+        buf += chunk
+        if (buf.includes(': connected')) resolveReady()
+        const blocks = buf.split('\n\n')
+        buf = blocks.pop() ?? ''
+        for (const block of blocks) {
+          for (const line of block.split('\n')) {
+            if (!line.startsWith('data: ')) continue
+            const msg = JSON.parse(line.slice(6))
+            if (typeof msg.method === 'string' && msg.id === undefined) sseNotifications.push(msg.method)
+          }
+        }
+      })
+    })
+    sseReq.on('error', rejectReady)
+    sseReq.end()
+  })
+  t.after(() => { try { sseReq?.destroy() } catch { /* ignore */ } })
+
+  // First tools/list waits up to FIRST_LIST_WAIT_MS (5s) while HOME-PC is still pending, then returns base tools
+  const first = await postJson(gateway.url, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, sid)
+  assert.equal(first.status, 200)
+  const firstNames = (first.body?.result?.tools ?? []).map(t => t.name)
+  assert.ok(firstNames.includes('link_devices'))
+  assert.ok(!firstNames.includes('link_wechat_accounts_read'))
+
+  // Now HOME-PC finishes describing AFTER the 5s cutoff -> must emit notifications/tools/list_changed over SSE
+  assert.ok(typeof fireLateHomePc === 'function')
+  fireLateHomePc()
+  for (let i = 0; i < 60 && !sseNotifications.includes('notifications/tools/list_changed'); i++) {
+    await new Promise(r => setTimeout(r, 50))
+  }
+  assert.ok(
+    sseNotifications.includes('notifications/tools/list_changed'),
+    `expected notifications/tools/list_changed over SSE, saw: ${JSON.stringify(sseNotifications)}`,
+  )
+
+  // Re-listing tools now includes the late WeChat plugin tool
+  const second = await postJson(gateway.url, { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} }, sid)
+  const secondNames = (second.body?.result?.tools ?? []).map(t => t.name)
+  assert.ok(secondNames.includes('link_wechat_accounts_read'), 'second tools/list must include late plugin tool')
 })

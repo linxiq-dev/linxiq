@@ -3612,7 +3612,7 @@ async function start() {
       selfLabel: () => settings.name || defaultName(),
     }),
   ]
-  control.fileCopy = async ({ way, local, device, path, overwrite = false } = {}) => {
+  control.fileCopy = async ({ way, local, device, path, overwrite = false } = {}, signal) => {
     if (!runtime || !settings.server) throw new Error('请先登录 Linxiq 账号')
     if (!['send', 'fetch', 'get'].includes(way) || !local || !device || !path) {
       throw new Error('用法：linxiq files send <本机文件> <电脑> <目标路径> [--overwrite]，或 linxiq files fetch|get <电脑> <远程文件> <本机路径> [--overwrite]')
@@ -3620,12 +3620,12 @@ async function start() {
     const link = await desktopController()
     const target = await link.resolve(device)
     const ask = async args => {
-      const result = await callDevice(link, target.deviceId, 'computer', 'files', args)
+      const result = await callDevice(link, target.deviceId, 'computer', 'files', args, { signal })
       const text = result?.content?.[0]?.text ?? ''
       if (result?.isError) throw new Error(text)
       return JSON.parse(text)
     }
-    const copied = await (way === 'send' ? sendFile : fetchFile)({ ask, local, path, overwrite: overwrite === true })
+    const copied = await (way === 'send' ? sendFile : fetchFile)({ ask, local, path, overwrite: overwrite === true, signal })
       .catch(error => { throw new Error(String(error?.message ?? error).replace(/pass overwrite: true/g, 'pass --overwrite')) })
     return { ...copied, deviceName: target.name }
   }
@@ -5262,15 +5262,34 @@ else if (command === 'devices') await withController(async link => {
 else if (command === 'files') {
   const [way, ...rest] = positional, overwrite = process.argv.includes('--overwrite')
   const isFetch = way === 'fetch' || way === 'get'
-  const [local, device, path] = way === 'send' ? rest : isFetch ? [rest[2], rest[0], rest[1]] : []
-  if (!local || !device || !path) fail('用法：linxiq files send <本机文件> <电脑> <那台电脑上的路径> [--overwrite]，或 linxiq files fetch|get <电脑> <那台电脑上的文件> <本机路径> [--overwrite]')
+  const splitTarget = spec => {
+    const m = typeof spec === 'string' ? /^([^:]{2,}):(.+)$/.exec(spec) : null
+    return m ? [m[1], m[2]] : [undefined, undefined]
+  }
+  let local, device, path
+  if (way === 'send') {
+    if (rest.length === 2) {
+      local = rest[0]
+      ;[device, path] = splitTarget(rest[1])
+    } else {
+      ;[local, device, path] = rest
+    }
+  } else if (isFetch) {
+    if (rest.length === 2) {
+      ;[device, path] = splitTarget(rest[0])
+      local = rest[1]
+    } else {
+      ;[device, path, local] = rest
+    }
+  }
+  if (!local || !device || !path) fail('用法：linxiq files send <本机文件> <电脑> <那台电脑上的路径> [--overwrite]（或 <电脑>:<路径>），或 linxiq files fetch|get <电脑> <那台电脑上的文件> <本机路径> [--overwrite]')
   // Reuse the running daemon's warm peer connection first so CLI copy skips cold WebRTC/ICE setup.
   let warmResult = null
   try {
     warmResult = await requestControl('fileCopy', { way, local: resolve(local), device, path, overwrite }, baseHome, 30 * 60_000)
   } catch (error) {
-    // Only fall back to cold controller when the local daemon pipe itself is unavailable; real transfer errors surface directly.
-    if (!/ENOENT|ECONNREFUSED|EPIPE|无法连接|socket|pipe/i.test(String(error?.code ?? '') + ' ' + String(error?.message ?? ''))) {
+    // Fall back to cold controller when local daemon pipe is unavailable or daemon predates fileCopy.
+    if (!/ENOENT|ECONNREFUSED|EPIPE|无法连接|socket|pipe|Unknown method/i.test(String(error?.code ?? '') + ' ' + String(error?.message ?? ''))) {
       fail(error.message)
     }
   }

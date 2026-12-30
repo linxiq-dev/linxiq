@@ -424,6 +424,7 @@ export async function createLocalMcpGateway({
       session.clientName = clientName
       session.capabilities = params?.capabilities && typeof params.capabilities === 'object' ? params.capabilities : {}
       sessionTools?.configure?.(session.id, { clientName, capabilities: session.capabilities })
+      sessionTools?.warm?.(session.id, clientName)
       const ctx = buildContext()
       audit({ agentLabel: clientName, tool: 'mcp.initialize', target: 'local-gateway', outcome: 'ok', detail: { loadedFiles: ctx.loadedFiles, plugins: ctx.pluginsIncluded } })
       return {

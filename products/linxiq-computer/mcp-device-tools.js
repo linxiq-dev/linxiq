@@ -179,6 +179,9 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
         capabilities: capabilities && typeof capabilities === 'object' ? capabilities : {},
       })
     },
+    warm(sessionId, agentLabel) {
+      void get(sessionId, agentLabel).catch(() => {})
+    },
     respond(sessionId, message) {
       const opening = sessions.get(sessionId)
       if (opening) void opening.then(s => s.respond(message)).catch(() => {})

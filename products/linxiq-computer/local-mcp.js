@@ -423,7 +423,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     : (cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() })
   let sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0, listing = null
   const mergeListeners = new Set()
+  let pendingDescribes = new Set()
+  let pendingTools = 0
+  let pendingBehind = false
   const hasPendingPlugins = () => catalog.devices.some(d => !d.browser && (d.describe?.connectors ?? []).some(c => c.pending))
+  const isSettling = () => pendingDescribes.size > 0 || pendingTools > 0 || pendingBehind || hasPendingPlugins()
+  const notifyMergeListeners = () => { for (const notify of mergeListeners) { try { notify() } catch {} } }
   // Jev enhancement is retired in Linxiq 1.0 (§2.2.B).
   const jevOn = () => false
   /** The computer to read the 做法库 from: the Agent's own when it keeps one, else the online one with the most flows. */
@@ -557,41 +562,90 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
    */
   async function lookup() {
     const deadline = Date.now() + LOOKUP_BUDGET_MS, mine = ++lookups
+    pendingDescribes = new Set()
+    pendingTools = 0
+    pendingBehind = false
     // A device that is online but did not describe itself this time (it just restarted, a slow answer) keeps
     // what it said last; it is still callable and answers for itself.
     const known = new Map(catalog.devices.filter(device => !device.browser).map(device => [device.deviceId, device]))
     const results = new Map() // device name → [{ connector, offered }] once its lists are in
-    const asked = new Set()
+    const asked = new Map()   // device name → 'fallback' | 'described'
+    const askGen = new Map()  // device name → monotonic counter so a slow fallback cannot overwrite a real describe
+    const describedIds = new Set()
     let current = null // the list given ({ devices, results, known, looked }), for answers merged in behind
     /** The computer was asked again since (lookAgain): this answer is the older one. */
     const outdated = deviceId => current?.looked.has(deviceId) === true
     const pending = []
-    const ask = device => {
-      if (device.closed || asked.has(device.name)) return
-      asked.add(device.name)
-      pending.push(offeredBy(device).then(found => { if (outdated(device.deviceId)) return; results.set(device.name, found); if (current) behind() }))
+    const ask = (device, kind = 'described') => {
+      if (device.closed) return
+      const prevKind = asked.get(device.name)
+      if (prevKind === 'described' || (prevKind === 'fallback' && kind === 'fallback')) return
+      asked.set(device.name, kind)
+      const gen = (askGen.get(device.name) ?? 0) + 1
+      askGen.set(device.name, gen)
+      if (mine === lookups) pendingTools++
+      pending.push(offeredBy(device).then(found => {
+        if (outdated(device.deviceId) || askGen.get(device.name) !== gen) return
+        results.set(device.name, found)
+        if (current) behind()
+      }).finally(() => {
+        if (mine === lookups) {
+          pendingTools = Math.max(0, pendingTools - 1)
+          if (current && !isSettling()) notifyMergeListeners()
+        }
+      }))
     }
     let behindTimer = null
     // Only into the latest list: a newer lookup has the newer answers.
-    const behind = () => { behindTimer ??= setTimeout(() => { behindTimer = null; if (current && mine === lookups) merge(current) }, 50); behindTimer.unref?.() }
+    const behind = () => {
+      if (mine === lookups) pendingBehind = true
+      behindTimer ??= setTimeout(() => {
+        behindTimer = null
+        if (mine === lookups) pendingBehind = false
+        if (current && mine === lookups) merge(current)
+      }, 50)
+      behindTimer.unref?.()
+    }
     let timer
     const deadlineFailure = new Promise((_, reject) => {
       timer = setTimeout(() => reject(Object.assign(new Error('设备列表刷新超时，正在等待重新连接'), { code: 'DEVICE_LIST_TIMEOUT' })), DEVICE_LIST_TIMEOUT_MS)
     })
-    const listed = (await Promise.race([controller.devices({ describe: true, describeTimeoutMs: Math.max(250, deadline - Date.now()),
+    const rawListed = await Promise.race([controller.devices({ describe: true, describeTimeoutMs: Math.max(250, deadline - Date.now()),
       onDescribed: described => {
-        if (mine !== lookups || described.describe?.product !== 'linxiq' || outdated(described.deviceId)) return
+        if (mine !== lookups || outdated(described.deviceId)) return
+        describedIds.add(described.deviceId)
+        if (described.describe?.product !== 'linxiq') {
+          pendingDescribes.delete(described.deviceId)
+          if (current) behind()
+          return
+        }
         const fresh = expand(described)
+        // Queue tool fetches BEFORE removing from pendingDescribes so isSettling() has zero race gap.
+        // Always pass 'described' so a late real describe replaces any earlier 'fallback' (plugin-stripped) ask.
+        for (const device of fresh) ask(device, 'described')
+        pendingDescribes.delete(described.deviceId)
         if (current) {
           // Late: it takes the place of what it said last time (or joins the list), and its tools follow.
           current.devices = [...current.devices.filter(device => device.deviceId !== described.deviceId), ...fresh]
           behind()
         }
-        for (const device of fresh) ask(device)
-      } }), deadlineFailure]).catch(error => { if (mine === lookups) lookups++; throw error }).finally(() => clearTimeout(timer))).map(device => device.describe || !known.get(device.deviceId)?.describe ? device : withoutPluginConnectors({ ...device, describe: known.get(device.deviceId).describe }))
+      } }), deadlineFailure]).catch(error => {
+      if (mine === lookups) { lookups++; pendingDescribes.clear(); pendingTools = 0; pendingBehind = false }
+      throw error
+    }).finally(() => clearTimeout(timer))
+    const fallbackIds = new Set()
+    if (mine === lookups) {
+      for (const device of rawListed) {
+        if (device.online !== false && !device.harnessVersion && !device.describe && !describedIds.has(device.deviceId)) {
+          pendingDescribes.add(device.deviceId)
+          fallbackIds.add(device.deviceId)
+        }
+      }
+    }
+    const listed = rawListed.map(device => device.describe || !known.get(device.deviceId)?.describe ? device : withoutPluginConnectors({ ...device, describe: known.get(device.deviceId).describe }))
     const devices = listed.filter(device => device.describe?.product === 'linxiq').flatMap(expand)
     // Those described from memory (and any a controller described without telling as it went) are asked now.
-    for (const device of devices) ask(device)
+    for (const device of devices) ask(device, fallbackIds.has(device.deviceId) ? 'fallback' : 'described')
     const left = deadline - Date.now()
     if (left > 0) await Promise.race([Promise.all(pending), new Promise(resolve => setTimeout(resolve, left).unref?.())])
     listing = current = { devices, results, known, looked: new Set() }
@@ -716,12 +770,15 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         }
         return offered.length || (isPlugin(route) && connector.resources) ? [{ ...connector, tools: offered }] : []
       }) } }))
-    catalog = { at: hasPendingPlugins ? 0 : Date.now(), devices: described, tools, rejected: plugins.rejected }
+    const settling = hasPendingPlugins || pendingDescribes.size > 0 || pendingTools > 0 || pendingBehind
+    catalog = { at: settling ? 0 : Date.now(), devices: described, tools, rejected: plugins.rejected }
     if (cacheFile) writeCatalog(cacheFile, catalog)
-    if (sharedCache?.set && (described.length > 0 || tools.size > 0)) {
+    // Never overwrite the daemon-wide warm cache with a degraded snapshot while online devices are still
+    // describing or plugin tool lists are still in-flight (prevents stripping verified plugin tools across sessions).
+    if (sharedCache?.set && !settling && (described.length > 0 || tools.size > 0)) {
       sharedCache.set({ at: Date.now(), devices: structuredClone(described), tools: new Map([...tools].map(([k, v]) => [k, structuredClone(v)])) })
     }
-    for (const notify of mergeListeners) { try { notify() } catch {} }
+    notifyMergeListeners()
     // Tell the Agent when the list differs from the one it was last given (also after a first list answered early).
     toolsChanged()
     return catalog
@@ -1785,21 +1842,21 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       }
       if (method === 'ping') return write({ jsonrpc: '2.0', id, result: {} })
       if (method === 'tools/list') {
-        // On the session's first tools/list (cold start), wait up to FIRST_LIST_WAIT_MS for both
-        // the initial discovery AND any still-pending plugin tool lists to settle so remote
-        // command/files/plugin tools are included instead of returning a partial list.
+        // On the session's first tools/list (cold start), wait up to FIRST_LIST_WAIT_MS for the initial
+        // lookup, any online devices still describing in-flight, and any pending plugin tool lists to
+        // settle so remote command/files/plugin tools are included instead of returning a partial list.
         const deadline = Date.now() + FIRST_LIST_WAIT_MS
         const looking = discover().catch(() => {})
-        if (!catalog.tools.size || (sent === null && (inflight || hasPendingPlugins()))) {
+        if (!catalog.tools.size || (sent === null && (inflight || isSettling()))) {
           let timer
           const wait = new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now())) })
           try { await Promise.race([looking, wait]) } finally { clearTimeout(timer) }
           const left = deadline - Date.now()
-          if (sent === null && left > 50 && (!catalog.tools.size || hasPendingPlugins())) {
+          if (sent === null && left > 50 && (!catalog.tools.size || isSettling())) {
             await new Promise(resolve => {
               let done = false
               const finish = () => { if (done) return; done = true; clearTimeout(t); mergeListeners.delete(onMerge); resolve() }
-              const onMerge = () => { if (catalog.tools.size > 0 && !hasPendingPlugins()) finish() }
+              const onMerge = () => { if (catalog.tools.size > 0 && !isSettling()) finish() }
               const t = setTimeout(finish, left)
               mergeListeners.add(onMerge)
             })

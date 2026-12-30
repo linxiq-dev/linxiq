@@ -272,6 +272,7 @@ export class OwnerControl {
     if (method === 'flowsV1' && this.flowsV1) return this.flowsV1(params)
     if (method === 'servicesV1' && this.servicesV1) return this.servicesV1(params)
     if (method === 'pluginMarket' && this.pluginMarket) return this.pluginMarket(params)
+    if (method === 'fileCopy' && this.fileCopy) return this.fileCopy(params, signal)
     if (method === 'feedback' && this.feedback) return this.feedback(params)
     if (method === 'openWebView' && this.openWebView) return this.openWebView(params)
     if (method === 'webviewIpc' && this.webviewIpc) return this.webviewIpc(params)
