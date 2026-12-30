@@ -59,7 +59,7 @@ export function createAgentScopes({ home, server, token, fetch: request = global
   /** { server, items: { [agentDeviceId]: abilities }, limited: [agentDeviceId] } */
   let known = { server: undefined, items: {}, limited: [] }
   try { const saved = JSON.parse(readFileSync(file, 'utf8')); if (saved && typeof saved.items === 'object') known = saved } catch { /* none yet */ }
-  let timer, asking
+  let timer, asking, lastFetchedAt = 0
 
   async function ask({ fresh = false } = {}) {
     const base = server()
@@ -72,7 +72,7 @@ export function createAgentScopes({ home, server, token, fetch: request = global
         // A Server without narrowing: nobody is narrowed.
         if (!response.ok) {
           await response.body?.cancel()
-          if (response.status === 404) { set(base, {}); return known }
+          if (response.status === 404) { lastFetchedAt = Date.now(); set(base, {}); return known }
           return null
         }
         const { items, limited = [] } = await response.json()
@@ -80,6 +80,7 @@ export function createAgentScopes({ home, server, token, fetch: request = global
         const entries = Object.entries(items)
         if (entries.some(([, abilities]) => !Array.isArray(abilities) || abilities.some(name => typeof name !== 'string'))) return null
         if (!Array.isArray(limited) || limited.some(id => typeof id !== 'string')) return null
+        lastFetchedAt = Date.now()
         set(base, Object.fromEntries(entries.map(([id, abilities]) => [id, abilities.filter(name => ABILITIES.includes(name))])), limited)
         return known
       } catch (error) { log(`agent scopes: ${error.cause?.code ?? error.message}`) }
@@ -123,6 +124,26 @@ export function createAgentScopes({ home, server, token, fetch: request = global
       const policy = await ask({ fresh: true })
       const base = server()
       return policy && base && policy.server === new URL(base).origin ? allows(policy.items, deviceId, ability) : undefined
+    },
+    /**
+     * Fast read-only verdict for plugin discovery (`describe` / `tools/list`): reuses a recently
+     * synced scope snapshot (within `maxAgeMs`, default 15 s) without blocking every discovery RPC on
+     * a synchronous WAN round-trip, and tolerates transient control-plane blips if a recent snapshot exists.
+     */
+    async recentVerdict(deviceId, ability, maxAgeMs = 15_000) {
+      const base = server()
+      if (!base) return undefined
+      const origin = new URL(base).origin
+      const age = Date.now() - lastFetchedAt
+      if (lastFetchedAt > 0 && known.server === origin && age <= maxAgeMs) {
+        return allows(known.items, deviceId, ability)
+      }
+      const verdict = await this.freshVerdict(deviceId, ability)
+      if (verdict !== undefined) return verdict
+      if (lastFetchedAt > 0 && known.server === origin && Date.now() - lastFetchedAt <= 60_000) {
+        return allows(known.items, deviceId, ability)
+      }
+      return undefined
     },
     /** Why a call was refused, in the person's words for the Agent to pass on. */
     refusal(ability) {

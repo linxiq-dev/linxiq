@@ -24,7 +24,7 @@ export function isMcpDeviceToolPermitted(name, allowedTools) {
  * request-ID deduplication and OWN_UI enforcement), without exposing retired legacy surfaces.
  * The gateway owns HTTP security, cloud-drive context and the new v1 storage/vault tools.
  */
-export function createMcpDeviceTools({ controller, version, masterName, masterId, previewFactory, allowedTools } = {}) {
+export function createMcpDeviceTools({ controller, version, masterName, masterId, masterDeviceId, previewFactory, allowedTools } = {}) {
   const permitted = name => isMcpDeviceToolPermitted(name, allowedTools)
   const sessions = new Map()
   const sessionConfigs = new Map() // sessionId -> { clientName, capabilities }
@@ -80,7 +80,7 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       sessionController.onResourceNotification = listener => controller.onResourceNotification(sessionId, listener)
     }
     const preview = previewFactory?.(agentLabel)
-    const served = serveLocalMcp({ controller: sessionController, version, masterName, masterId, preview, sharedCache, input, output })
+    const served = serveLocalMcp({ controller: sessionController, version, masterName, masterId, masterDeviceId, preview, sharedCache, input, output })
     const fail = error => {
       for (const [, entry] of pending) { clearTimeout(entry.timer); entry.reject(error) }
       pending.clear()
@@ -253,7 +253,12 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     async call(sessionId, agentLabel, name, args, { requestId } = {}) {
       if (!permitted(name)) {
         const retired = retiredToolMessage(name)
-        throw Object.assign(new Error(retired ? `Tool ${name} is not available in the 1.0 gateway: ${retired}` : `Tool is not available in the 1.0 gateway: ${name}`), { code: 'METHOD_NOT_FOUND' })
+        const prefixed = typeof name === 'string' && !name.startsWith('link_') ? `link_${name}` : null
+        let hint = ''
+        if (!retired && prefixed && permitted(prefixed)) {
+          hint = ` Did you mean "${prefixed}"? (All Linxiq MCP tools use the "link_" prefix.)`
+        }
+        throw Object.assign(new Error(retired ? `Tool ${name} is not available in the 1.0 gateway: ${retired}` : `Tool is not available in the 1.0 gateway: ${name}.${hint}`), { code: 'METHOD_NOT_FOUND' })
       }
       const session = await get(sessionId, agentLabel)
       return session.call(name, args, requestId)

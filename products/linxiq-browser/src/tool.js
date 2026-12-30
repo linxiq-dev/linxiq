@@ -59,7 +59,7 @@ export const DESCRIPTION = [
 
 export const SCHEMA = {
   type: 'object', additionalProperties: false, required: ['session', 'action'], properties: {
-    session: { type: 'string', description: 'Named session (one tab); reuse it for related operations.' },
+    session: { type: 'string', description: 'Named session (one tab); reuse it for related operations. Optional only for action="status".' },
     action: { type: 'string', enum: ACTIONS },
     url: { type: 'string', description: 'HTTP(S) address for open.' },
     ref: { type: 'string', description: 'Reference from the latest snapshot or find, for example @e1. For snapshot: list only this region; for screenshot: only this element.' },

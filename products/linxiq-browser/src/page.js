@@ -181,11 +181,11 @@ export async function snapshot(tabId, { offset, ref, withDoc = false } = {}) {
     catch { if (frame.frameId === 0) throw new Error('The page did not answer (it may be loading); try again'); continue }
     const k = frame.frameId === 0 ? 0 : frameK(tabId, frame.frameId)
     if (!k) doc = shot.doc
-    if (!k) sections.push(...(shot.lines.length ? shot.lines : [start ? '(no more controls)' : '(no controls)']))
+    if (!k) sections.push(...(shot.lines.length ? shot.lines : [start ? '(no more controls)' : '(no controls; use action "text" to read page text)']))
     else if (shot.lines.length) sections.push(`- frame ${JSON.stringify(shot.title || new URL(shot.url).host)} (f${k}, ${new URL(shot.url).host}):`, ...shot.lines.map(line => `  ${prefixed(line, k)}`))
     if (shot.truncated) sections.push(k ? `  - (more controls than listed: snapshot with the ref of one of this frame's regions lists it; find looks for one by its words)` : moreNote(shot))
   }
-  const text = sections.join('\n') || '(no controls on this page)'
+  const text = sections.join('\n') || '(no controls on this page; use action "text" to read page text)'
   return withDoc ? { text, doc } : text
 }
 

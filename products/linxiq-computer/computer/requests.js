@@ -7,6 +7,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { imageDimensions } from '../../../core/sdk/device/images.js'
+import { compactImage } from '../images.js'
 
 /** How long a finished result answers a repeated request. */
 const RESULT_TTL_MS = 120_000
@@ -20,11 +21,17 @@ export function captureToolImages() {
   const images = []
   const attachments = {
     async saveImage({ data, mediaType, name }) {
-      const bytes = Buffer.from(data)
-      const { width, height } = imageDimensions(bytes, mediaType)
+      const rawBytes = Buffer.from(data)
+      const rawBase64 = rawBytes.toString('base64')
+      const compacted = compactImage({ mediaType, name, dataBase64: rawBase64 })
+      const finalMediaType = compacted?.mediaType ?? mediaType
+      const finalName = compacted?.name ?? name
+      const finalBase64 = compacted?.dataBase64 ?? rawBase64
+      const finalBytes = finalBase64 === rawBase64 ? rawBytes : Buffer.from(finalBase64, 'base64')
+      const { width, height } = imageDimensions(finalBytes, finalMediaType)
       const attachmentId = `remote-image-${randomUUID()}`
-      images.push({ attachmentId, mediaType, name, width, height, dataBase64: bytes.toString('base64') })
-      return { attachmentId, mediaType, bytes: bytes.length, width, height, ...(name ? { name } : {}) }
+      images.push({ attachmentId, mediaType: finalMediaType, name: finalName, width, height, dataBase64: finalBase64 })
+      return { attachmentId, mediaType: finalMediaType, bytes: finalBytes.length, width, height, ...(finalName ? { name: finalName } : {}) }
     },
   }
   return { images, attachments }

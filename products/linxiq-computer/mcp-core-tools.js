@@ -48,6 +48,8 @@ export const SERVICES_TOOL_SCHEMA = {
     path: { type: 'string' },
     headers: { type: 'object' },
     body: { type: 'string' },
+    limit: { type: 'integer', minimum: 1, maximum: 500 },
+    offset: { type: 'integer', minimum: 0 },
   },
   additionalProperties: false,
 }
@@ -229,7 +231,15 @@ export function createLinkServicesCoreTool(deps) {
         if (args.device && !deps.isLocalDevice(args.device)) return callDevice({ action: 'list', device: args.device })
         const items = await registryItems()
         const localById = new Map((deps.services()?.list?.().items ?? []).filter(i => i?.id).map(i => [i.id, i]))
-        return textResult({ items: items.map(s => normalizeDto(s, localById.get(s.id))) })
+        const normalized = items.map(s => normalizeDto(s, localById.get(s.id)))
+        if (args.limit !== undefined || args.offset !== undefined) {
+          const total = normalized.length
+          const offset = Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0
+          const limit = Number.isInteger(args.limit) ? Math.max(1, Math.min(500, args.limit)) : total
+          const page = normalized.slice(offset, offset + limit)
+          return textResult({ items: page, total, offset, limit, hasMore: offset + page.length < total })
+        }
+        return textResult({ items: normalized })
       }
 
       if (action === 'publish') {

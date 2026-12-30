@@ -803,7 +803,7 @@ export async function createLocalMcpGateway({
 }
 
 /** Minimal node:http request helper that NEVER injects browser Sec-Fetch-* or Origin headers. */
-function localHttpRequest(targetUrl, { method = 'POST', headers = {}, body } = {}) {
+function localHttpRequest(targetUrl, { method = 'POST', headers = {}, body, timeoutMs = 180_000 } = {}) {
   const parsed = new URL(targetUrl)
   return new Promise((resolvePromise, reject) => {
     const req = httpRequest(
@@ -834,6 +834,11 @@ function localHttpRequest(targetUrl, { method = 'POST', headers = {}, body } = {
         res.on('error', reject)
       },
     )
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(Object.assign(new Error('Local MCP gateway request timed out'), { code: 'ETIMEDOUT' }))
+      })
+    }
     req.on('error', reject)
     if (body !== undefined && body !== null) req.write(body)
     req.end()
@@ -841,10 +846,15 @@ function localHttpRequest(targetUrl, { method = 'POST', headers = {}, body } = {
 }
 
 const SSE_RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000]
+const GATEWAY_RESTART_BACKOFF_MS = [300, 700, 1500]
 
 function isSocketError(error) {
   const code = String(error?.code ?? error?.cause?.code ?? '')
   return /^(?:ECONN|EPIPE|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN)/.test(code)
+}
+
+function isConnRefused(error) {
+  return String(error?.code ?? error?.cause?.code ?? '') === 'ECONNREFUSED'
 }
 
 /**
@@ -1065,14 +1075,33 @@ export async function runStdioBridge({
         attempt = sendOnce()
         resp = await attempt.promise
       } catch (error) {
-        if (!isInitialize && isSocketError(error)) {
+        if (isSocketError(error)) {
           needsDiscoveryRefresh = true
           refreshTargetUrl()
-          // Only retry when discovery points at a new gateway URL (old process is gone, so retry is not a duplicate on a live handler).
-          if (targetUrl !== attempt.target) {
-            await recoverSession(attempt.sid)
-            attempt = sendOnce()
-            resp = await attempt.promise
+          // Retry safely when:
+          //  (a) discovery moved to a new gateway URL (old process is gone), OR
+          //  (b) ECONNREFUSED on the same port (gateway restarted & reuses preferredPort; handler never ran).
+          const canRetryNewPort = !isInitialize && targetUrl !== attempt.target
+          const canRetryRefused = isConnRefused(error)
+          if (canRetryNewPort || canRetryRefused) {
+            let lastErr = error
+            let recovered = false
+            const delays = canRetryNewPort ? [0, ...GATEWAY_RESTART_BACKOFF_MS] : GATEWAY_RESTART_BACKOFF_MS
+            for (const waitMs of delays) {
+              if (waitMs > 0) await new Promise(r => setTimeout(r, waitMs))
+              refreshTargetUrl()
+              try {
+                if (!isInitialize) await recoverSession(attempt.sid)
+                attempt = sendOnce()
+                resp = await attempt.promise
+                recovered = true
+                break
+              } catch (retryErr) {
+                lastErr = retryErr
+                if (!isConnRefused(retryErr) && targetUrl === attempt.target) break
+              }
+            }
+            if (!recovered) throw lastErr
           } else {
             throw error
           }

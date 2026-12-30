@@ -244,12 +244,15 @@ export function directServices({ connect, lookup, enabled, device, tcpEndpoint =
           }
         }
         // 2. Reverse dial: open ephemeral listener here and ask target host to dial out to us
-        let revResolve, revReject
+        let revResolve, revReject, revSession = null
         const revWait = new Promise((res, rej) => { revResolve = res; revReject = rej })
+        // Always attach a rejection sink so a timeout or late cleanup can never become an unhandledRejection.
+        revWait.catch(() => {})
         const revOffer = await tcpEndpoint.createOffer({
           context: `svc:${device()}:${deviceId}`,
           ttlMs: 3_500,
           onSession: session => {
+            revSession = session
             const prevClose = session.onClose
             session.onClose = () => {
               if (tcpSessions.get(deviceId)?.session === session) tcpSessions.delete(deviceId)
@@ -259,20 +262,24 @@ export function directServices({ connect, lookup, enabled, device, tcpEndpoint =
           },
         })
         if (revOffer) {
-          const timer = setTimeout(() => revReject(new Error('reverse dial timeout')), TCP_DIAL_TIMEOUT_MS + 350)
-          timer.unref?.()
+          let timer = null
           try {
             const revAck = await client.rpc('service.direct', { op: 'direct_tcp_reverse', service: service.id, host: service.host, offer: revOffer }, undefined, { timeoutMs: 1_500 })
             if (revAck?.connected) {
+              // Arm the wait timer ONLY once the peer confirmed it connected, so slow WAN RPCs never reject an unawaited promise.
+              timer = setTimeout(() => revReject(new Error('reverse dial timeout')), TCP_DIAL_TIMEOUT_MS + 500)
+              timer.unref?.()
               const session = await revWait
-              clearTimeout(timer)
               tcpSessions.set(deviceId, { session })
               return session
             }
+            // Peer did not confirm connection; close any raced session cleanly.
+            if (revSession && !revSession.closed) revSession.close()
           } catch {
-            // Reverse dial not reachable either
+            // Reverse dial not reachable either; close any raced session cleanly.
+            if (revSession && !revSession.closed) revSession.close()
           } finally {
-            clearTimeout(timer)
+            if (timer) clearTimeout(timer)
           }
         }
         negativeTcpCache.set(deviceId, Date.now() + 20_000)

@@ -38,11 +38,19 @@ export const FILE_PIECE_BYTES = 1_048_576
 
 export async function localFileOperation(request = {}) {
   if (PART_ACTIONS.has(request.action)) return partOperation(request)
-  const { action, path, data, encoding = 'utf8', overwrite = false, offset, length, append = false } = request
+  const { action, path, data, encoding = 'utf8', overwrite = false, offset, length, limit, append = false } = request
   if (!['list', 'read', 'write', 'stat', 'mkdir'].includes(action)) throw new Error(`Invalid file action "${action ?? ''}". Use list, stat, read, write, or mkdir (or send/fetch via link_files).`)
   if (typeof path !== 'string' || !path || path.includes('\0')) throw new Error(`path is required for file action "${action}".`)
   const file = resolve(path)
-  if (action === 'list') { const entries = await readdir(file, { withFileTypes: true }); return { path: file, entries: entries.slice(0, 1000).map(e => ({ name: e.name, directory: e.isDirectory(), symlink: e.isSymbolicLink() })), truncated: entries.length > 1000 } }
+  if (action === 'list') {
+    const entries = await readdir(file, { withFileTypes: true })
+    const total = entries.length
+    const start = Number.isInteger(offset) && offset >= 0 ? offset : 0
+    const pageLimit = Number.isInteger(limit) ? Math.max(1, Math.min(1000, limit)) : 200
+    const page = entries.slice(start, start + pageLimit).map(e => ({ name: e.name, directory: e.isDirectory(), symlink: e.isSymbolicLink() }))
+    const hasMore = start + page.length < total
+    return { path: file, entries: page, total, offset: start, limit: pageLimit, hasMore, truncated: hasMore }
+  }
   if (action === 'stat') { const s = await stat(file); return { path: file, directory: s.isDirectory(), bytes: s.size, modifiedAt: s.mtimeMs } }
   if (action === 'mkdir') { await mkdir(file, { recursive: true }); return { path: file, created: true } }
   if (!['utf8', 'base64'].includes(encoding)) throw new Error('Use utf8 or base64 encoding')

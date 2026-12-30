@@ -719,6 +719,10 @@ function installConsoleTimestamps() {
 
 async function start() {
   installConsoleTimestamps()
+  // Never let an auxiliary background probe rejection (e.g. direct-TCP race) kill the whole daemon process.
+  process.on('unhandledRejection', reason => {
+    console.warn('[runtime] unhandled rejection:', reason instanceof Error ? (reason.stack || reason.message) : String(reason))
+  })
   const settings = readSettings() ?? { name: defaultName(), connectors: { computer: { exec: false, files: false } } }
   process.env.LINXIQ_DEVICE_NAME = settings.name || defaultName()
   // Kept running by systemd: an Agent here then only hands it a proxy, it never starts a second one (hereComputer).
@@ -1875,6 +1879,7 @@ async function start() {
       try { control.check({deviceId:id}); return agentScopes.allows(id,'plugins') } catch { return false }
     },
     freshAllows: id => agentScopes.freshVerdict(id,'plugins'),
+    discoveryAllows: id => agentScopes.recentVerdict(id,'plugins'),
     onToolsChanged: () => { announceTools('plugins'); void pluginMcpBridge?.sync?.().catch(() => {}) },
     onSubscriptionsEnded: items => {
       for (const { peer, connectionId, connector, uri } of items) {
@@ -2027,10 +2032,35 @@ async function start() {
     serviceDisconnect: params => serviceAccess.disconnect(params?.target),
     serviceConnections: () => serviceAccess.connections(),
   }
-  setTimeout(() => {
-    services.start()
-    void serviceAccess.start().catch(error => console.log(`service entries: ${error.message}`))
-  }, 10_000).unref?.()
+  let servicesStarted = false, servicesStartTimer = null
+  const startServicesSoon = (delayMs = 500) => {
+    if (servicesStarted || stopping) return
+    clearTimeout(servicesStartTimer)
+    servicesStartTimer = setTimeout(() => {
+      servicesStartTimer = null
+      if (servicesStarted || stopping) return
+      servicesStarted = true
+      services.start()
+      void serviceAccess.start().catch(error => console.log(`service entries: ${error.message}`))
+    }, delayMs)
+    servicesStartTimer.unref?.()
+  }
+  const syncDeviceNameFromServer = (current = runtime) => {
+    if (!current || !settings.server || !hostId) return
+    void serviceSharing.change('/api/v1/devices', 'GET').then(data => {
+      if (current !== runtime || !settings.server) return
+      const rows = Array.isArray(data?.items) ? data.items : Array.isArray(data?.devices) ? data.devices : []
+      const mine = rows.find(row => (row?.id ?? row?.deviceId) === hostId)
+      const serverName = typeof mine?.name === 'string' ? mine.name.trim() : ''
+      if (serverName && serverName !== settings.name) {
+        settings.name = serverName
+        process.env.LINXIQ_DEVICE_NAME = serverName
+        writeSettings(settings)
+      }
+    }, () => {})
+  }
+  // Fallback timer in case control connection comes online late; connectRemote triggers startServicesSoon(500) immediately once connected.
+  startServicesSoon(10_000)
   /** A web page in the person's default browser (in their session, also from the Windows service). */
   const openInBrowser = url => {
     const [app, args] = process.platform === 'win32' ? [join(process.env.SystemRoot, 'System32', 'rundll32.exe'), ['url.dll,FileProtocolHandler', url]]
@@ -3138,6 +3168,8 @@ async function start() {
       onOnline: info => {
         void syncVault({ requestHandoff: true })
         scheduleV1DriveSync({ immediate: true })
+        startServicesSoon(200)
+        syncDeviceNameFromServer(current)
         if (info?.reconnected) {
           console.log('host control reconnected; dropping stale peer links and refreshing MCP catalog')
           if (desktopLink) void desktopLink.then(link => link.dropAll?.()).catch(() => {})
@@ -3162,6 +3194,8 @@ async function start() {
     hostId = current.currentIdentity().deviceId
     if (settings.server) {
       refreshToolPermissions(current)
+      syncDeviceNameFromServer(current)
+      startServicesSoon(300)
       void storage.start()
       void agentScopes.start()
       void plugins.pulse().catch(() => {})
@@ -3472,7 +3506,17 @@ async function start() {
   }
   control.flowsV1 = async ({ op = 'list', ...p } = {}) => {
     const client = v1CloudFlows()
-    if (op === 'list') return { items: await client.list({ visibility: p.visibility, teamId: p.teamId }) }
+    if (op === 'list') {
+      const items = await client.list({ visibility: p.visibility, teamId: p.teamId })
+      if ((p.limit !== undefined || p.offset !== undefined) && Array.isArray(items)) {
+        const total = items.length
+        const offset = Number.isInteger(p.offset) && p.offset >= 0 ? p.offset : 0
+        const limit = Number.isInteger(p.limit) ? Math.max(1, Math.min(500, p.limit)) : total
+        const page = items.slice(offset, offset + limit)
+        return { items: page, total, offset, limit, hasMore: offset + page.length < total }
+      }
+      return { items }
+    }
     if (op === 'get') return client.get(p.id)
     if (op === 'save') return client.save(p.flow, { id: p.id, baseRev: p.baseRev })
     if (op === 'delete') return client.remove(p.id, { baseRev: p.baseRev })
@@ -3577,7 +3621,7 @@ async function start() {
   const mcpCoreTools = [
     {
       name: 'link_secrets',
-      description: `Use vault secrets and environment variables without seeing plaintext (op status/list/request/run). ${SECRETS_TOOL.description}`,
+      description: 'Use vault secrets without seeing plaintext (op/action: status, list, request with {{secret}} to whitelisted HTTPS hosts, run with masked env, or propose local metadata pointers).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -3603,7 +3647,7 @@ async function start() {
     createLinkStorageCoreTool({ v1Drive: params => control.v1Drive(params) }),
     {
       name: 'link_flows',
-      description: `Two distinct flow stores: (1) Cloud Registry — pass op: "list" (optional visibility: "private"|"team", teamId), "get", "save", "delete", or "run" (with {{secret:NAME}} resolved locally and masked); (2) Device Flow Library (做法库) — pass action: "list" (optional computer device), "read", "run" (browser device <computer>/<browser>), "draft", "propose", "repair", "remember", "export", or "import". ${FLOWS_TOOL.description}`,
+      description: 'Cloud flow registry (op: list [visibility/teamId/limit/offset], get, save, delete, run with local {{secret:NAME}}) and device 做法库 (action: list [device/limit/offset], read, run, draft, propose, repair, remember, export, import). Never store raw passwords/OTPs.',
       inputSchema: {
         ...FLOWS_TOOL.inputSchema,
         properties: {
@@ -3614,6 +3658,8 @@ async function start() {
           baseRev: { type: 'number' },
           flow: { type: 'object' },
           params: { type: 'object' },
+          limit: { type: 'integer', minimum: 1, maximum: 500 },
+          offset: { type: 'integer', minimum: 0 },
         },
         required: [], anyOf: [{ required: ['action'] }, { required: ['op'] }],
       },
@@ -3641,7 +3687,7 @@ async function start() {
   control.fileCopy = async ({ way, local, device, path, overwrite = false } = {}, signal) => {
     if (!runtime || !settings.server) throw new Error('请先登录 Linxiq 账号')
     if (!['send', 'fetch', 'get'].includes(way) || !local || !device || !path) {
-      throw new Error('用法：linxiq files send <本机文件> <电脑> <目标路径> [--overwrite]，或 linxiq files fetch|get <电脑> <远程文件> <本机路径> [--overwrite]')
+      throw new Error('用法：linxiq files send <本机文件> <电脑>:<目标路径> [--overwrite]（或 <本机文件> <电脑> <目标路径>）；linxiq files fetch|get <电脑>:<远程文件> <本机路径> [--overwrite]（或 <电脑> <远程文件> <本机路径>）')
     }
     const link = await desktopController()
     const target = await link.resolve(device)
@@ -3673,18 +3719,15 @@ async function start() {
   }
   const withAccountLink = run => async (...args) => run(await desktopController(), ...args)
   mcpDeviceTools = createMcpDeviceTools({
-    version: VERSION, masterName: settings.name, masterId: settings.machineId,
+    version: VERSION, masterName: settings.name, masterId: settings.machineId, masterDeviceId: () => hostId,
     controller: {
       devices: withAccountLink(async (link, options) => {
-        const started = Date.now()
         if (options?.describe && typeof link.listed === 'function') {
           await link.listed({ force: options?.forceRefresh === true }).catch(() => {})
         }
-        const budget = typeof options?.describeTimeoutMs === 'number'
-          ? Math.max(400, options.describeTimeoutMs - (Date.now() - started))
-          : options?.describeTimeoutMs
-        const nextOpts = options ? { ...options, ...(budget !== undefined ? { describeTimeoutMs: budget } : {}) } : options
-        const rows = await link.devices(nextOpts)
+        // Keep the full describeTimeoutMs budget for peer describes instead of letting a slow
+        // WAN GET /api/v1/devices round-trip starve describe & plugin:wechat tools/list.
+        const rows = await link.devices(options)
         if (!options?.describe || !hostId) return rows
         return Promise.all(rows.map(async row => {
           if (row.deviceId !== hostId || row.describe || row.online === false) return row
@@ -4628,7 +4671,7 @@ const SUBCOMMAND_HELP = {
   logout: '用法：linxiq logout\n退出当前电脑的灵栖登录。',
   status: '用法：linxiq status\n显示客户端版本、守护进程状态、在线开关与驱动信息。',
   devices: '用法：linxiq devices [--describe]\n列出同账号在线与离线设备及其能力。',
-  files: '用法：linxiq files send <本机文件> <电脑> <目标路径> [--overwrite]\n      linxiq files fetch|get <电脑> <远程文件> <本机路径> [--overwrite]\n直接传输文件（不经过 Agent 上下文，传输后校验 SHA-256）。',
+  files: '用法：linxiq files send <本机文件> <电脑>:<目标路径> [--overwrite]\n      linxiq files send <本机文件> <电脑> <目标路径> [--overwrite]\n      linxiq files fetch|get <电脑>:<远程文件> <本机路径> [--overwrite]\n      linxiq files fetch|get <电脑> <远程文件> <本机路径> [--overwrite]\n直接传输文件（不经过 Agent 上下文，传输后校验 SHA-256）。',
   storage: '用法：linxiq storage [status | sync | ls|list [前缀] | get <云端路径> [本地路径] | put <本地文件> <云端路径> [--base-rev N] | rm|delete <云端路径> [--base-rev N] | restore <云端路径> [--rev N] | history <云端路径> | quota | conflicts | resolve <路径> <local|cloud|agent>]\n操作灵栖 1.0 R2 共享云盘。',
   autostart: '用法：linxiq autostart [status | on | off]\n查询或开关本机开机自启动。',
   control: '用法：linxiq control status | pause | resume | disconnect | switches \'{"exec":true,"files":true}\' | checkUpdate\n向正在运行的本机灵栖守护进程发送控制指令。',

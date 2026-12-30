@@ -24,9 +24,18 @@ export function proxyVariables(input) {
 export const RESTART_WITH_PROXY = 75
 
 const ISO_PREFIX_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/
+const ROUTINE_STDERR_WARN_RE = /direct WebRTC failed; trying TURN|TURN WebRTC failed; using relay|WebRTC attempt failed; trying the next transport|Cua SDK not found|not installed|agent scopes:|local mcp gateway:|browsers:|services:|runtime\] unhandled rejection/i
 const DEFAULT_MAX_LOG_BYTES = 5 * 1024 * 1024
 const DEFAULT_MAX_BACKUPS = 3
 const DEFAULT_MAX_LINE_BYTES = 64 * 1024
+
+function truncateUtf8Safe(text, maxBytes) {
+  const buf = Buffer.from(text, 'utf8')
+  if (buf.length <= maxBytes) return text
+  let end = maxBytes
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1
+  return buf.subarray(0, end).toString('utf8') + '…[truncated]'
+}
 
 /**
  * Line-oriented rotating log writer with ISO-8601 UTC timestamps and real-time byte-size rotation.
@@ -72,13 +81,14 @@ export function createRotatingLogWriter({
   }
 
   function formatLine(tag, rawLine) {
-    let text = String(rawLine ?? '').replace(/\r$/, '')
-    if (Buffer.byteLength(text, 'utf8') > maxLineBytes) {
-      text = Buffer.from(text, 'utf8').subarray(0, maxLineBytes).toString('utf8') + '…[truncated]'
-    }
+    const original = String(rawLine ?? '').replace(/\r$/, '')
+    const effectiveTag = tag === 'err' && ROUTINE_STDERR_WARN_RE.test(original) ? 'warn' : tag
+    const text = Buffer.byteLength(original, 'utf8') > maxLineBytes
+      ? truncateUtf8Safe(original, maxLineBytes)
+      : original
     if (ISO_PREFIX_RE.test(text)) return text + '\n'
     const ts = now().toISOString()
-    return tag ? `${ts} [${tag}] ${text}\n` : `${ts} ${text}\n`
+    return effectiveTag ? `${ts} [${effectiveTag}] ${text}\n` : `${ts} ${text}\n`
   }
 
   function writeLine(tag, rawLine) {
