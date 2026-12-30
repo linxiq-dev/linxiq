@@ -14,7 +14,7 @@
  */
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -195,14 +195,28 @@ export function createLinuxUpdater({ runtime, dir, exec = defaultExec }) {
       if (!folder) { rmSync(next, { recursive: true, force: true }); throw new Error('The package holds no linxiq.mjs') }
       return folder
     },
-    /** Swaps the folders; the caller then restarts the runtime. */
-    install(staged) {
+    /** Swaps the folders and keeps a rollback copy in `<home>/updates/rollback`; the caller then restarts the runtime. */
+    install(staged, { version: nextVersion } = {}) {
       rmSync(old, { recursive: true, force: true })
       const moved = join(dirname(runtime), `.${basename(runtime)}.incoming`)
       rmSync(moved, { recursive: true, force: true })
       renameSync(staged, moved)
       renameSync(runtime, old)
       try { renameSync(moved, runtime) } catch (error) { renameSync(old, runtime); throw error }
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+        const rollbackDir = join(dir, 'rollback')
+        rmSync(rollbackDir, { recursive: true, force: true })
+        cpSync(old, rollbackDir, { recursive: true })
+        writeFileSync(join(dir, 'pending-update.json'), JSON.stringify({
+          runtime,
+          backup: rollbackDir,
+          version: typeof nextVersion === 'string' ? nextVersion : null,
+          updatedAt: new Date().toISOString(),
+        }) + '\n', { mode: 0o600 })
+      } catch {
+        // Best-effort rollback backup: never fail the swap itself.
+      }
       rmSync(next, { recursive: true, force: true })
       rmSync(old, { recursive: true, force: true })
     },

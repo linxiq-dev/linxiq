@@ -872,14 +872,19 @@ export async function runStdioBridge({
   fetchImpl = null,
 } = {}) {
   let resolvedDiscoveryDir = dataDir ?? null
-  let targetUrl = gatewayUrl || url
+  let targetUrl = gatewayUrl || url || ''
   if (!targetUrl) {
     const resolvedDir = dataDir ?? resolvePaths().dataDir
     resolvedDiscoveryDir = resolvedDir
-    const info = JSON.parse(readFileSync(gatewayFile(resolvedDir), 'utf8'))
-    targetUrl = info.url
+    try {
+      const info = JSON.parse(readFileSync(gatewayFile(resolvedDir), 'utf8'))
+      if (info && typeof info.url === 'string') targetUrl = info.url.trim()
+    } catch {
+      // Daemon may be stopped or mid-restart; stay alive and resolve gateway.json per request
+      // instead of crashing stdout before MCP initialize can receive a structured JSON-RPC error.
+      targetUrl = ''
+    }
   }
-  if (!targetUrl) throw new Error('Local Linxiq MCP gateway is not running (gateway.json missing)')
 
   // Re-read gateway.json when target changes; tolerate a temporarily missing/partial file by keeping the old value.
   function refreshTargetUrl() {
@@ -1061,7 +1066,17 @@ export async function runStdioBridge({
     const isInitialize = message?.method === 'initialize'
     try {
       if (rehandshakePromise) await rehandshakePromise.catch(() => {})
-      else if (needsDiscoveryRefresh) refreshTargetUrl()
+      else if (needsDiscoveryRefresh || !targetUrl) refreshTargetUrl()
+
+      if (!targetUrl) {
+        // Brief grace wait in case the daemon is mid-restart, then return a clean JSON-RPC error instead of hanging.
+        for (const waitMs of [300, 700]) {
+          await new Promise(r => setTimeout(r, waitMs))
+          refreshTargetUrl()
+          if (targetUrl) break
+        }
+        if (!targetUrl) throw new Error('Local Linxiq MCP gateway is not running (gateway.json missing); start the linxiq daemon first.')
+      }
 
       const sendOnce = () => {
         const target = targetUrl

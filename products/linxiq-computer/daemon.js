@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdirSync, openSync, closeSync, statSync, renameSync, writeSync, existsSync, unlinkSync } from 'node:fs'
+import { cpSync, mkdirSync, openSync, closeSync, statSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync, existsSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { once } from 'node:events'
 import { setTimeout } from 'node:timers/promises'
@@ -161,7 +161,57 @@ export function createRotatingLogWriter({
 // over its local control pipe (`proxy`, from an Agent whose environment has it): it reaches this supervisor over the
 // IPC channel and is kept here in memory only, for the runtime started again with it (never written to disk, so a
 // service manager such as systemd can keep linxiq running without holding the credentials).
-export async function supervise({ home, args, script = process.argv[1] }) {
+const RESTART_FOR_UPDATE = 76
+const HEALTHY_UPDATE_UPTIME_MS = 15_000
+const RAPID_CRASH_UPTIME_MS = 10_000
+const ROLLBACK_AFTER_CRASHES = 3
+
+function readPendingUpdate(home) {
+  try {
+    const file = join(home, 'updates', 'pending-update.json')
+    if (!existsSync(file)) return null
+    const info = JSON.parse(readFileSync(file, 'utf8'))
+    if (!info || typeof info.runtime !== 'string' || typeof info.backup !== 'string') return null
+    return { file, ...info }
+  } catch { return null }
+}
+
+function confirmPendingUpdate(home, writer) {
+  const pending = readPendingUpdate(home)
+  if (!pending) return
+  try { rmSync(pending.file, { force: true }) } catch {}
+  try { rmSync(pending.backup, { recursive: true, force: true }) } catch {}
+  writer?.writeLine('sup', `confirmed update ${pending.version ?? '(unknown)'}; cleaned rollback backup`)
+}
+
+function rollbackPendingUpdate(home, writer) {
+  const pending = readPendingUpdate(home)
+  if (!pending || !existsSync(join(pending.backup, 'linxiq.mjs'))) return false
+  const { runtime, backup, version, file } = pending
+  const failedDir = join(home, 'updates', `failed-${(version || 'unknown').replace(/[^A-Za-z0-9._-]/g, '_')}`)
+  try {
+    rmSync(failedDir, { recursive: true, force: true })
+    try { renameSync(runtime, failedDir) } catch { cpSync(runtime, failedDir, { recursive: true }); rmSync(runtime, { recursive: true, force: true }) }
+    try { renameSync(backup, runtime) } catch { cpSync(backup, runtime, { recursive: true }); rmSync(backup, { recursive: true, force: true }) }
+    rmSync(file, { force: true })
+    if (version) {
+      const badFile = join(home, 'updates', 'bad-versions.json')
+      let list = []
+      try { list = JSON.parse(readFileSync(badFile, 'utf8')); if (!Array.isArray(list)) list = [] } catch { list = [] }
+      if (!list.some(e => (typeof e === 'string' ? e : e?.version) === version)) {
+        list.push({ version, rolledBackAt: new Date().toISOString() })
+        writeFileSync(badFile, JSON.stringify(list.slice(-20), null, 2) + '\n', { mode: 0o600 })
+      }
+    }
+    writer?.writeLine('sup', `new version ${version ?? '(unknown)'} crashed repeatedly on startup; rolled back to previous version`)
+    return true
+  } catch (error) {
+    writer?.writeLine('err', `rollback failed: ${error?.message ?? error}`)
+    return false
+  }
+}
+
+export async function supervise({ home, args, script = process.argv[1], healthyMs = HEALTHY_UPDATE_UPTIME_MS, rapidCrashMs = RAPID_CRASH_UPTIME_MS, rollbackThreshold = ROLLBACK_AFTER_CRASHES }) {
   const dir = join(home, 'logs')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const log = join(dir, 'runtime.log')
@@ -169,11 +219,13 @@ export async function supervise({ home, args, script = process.argv[1] }) {
   const lifetime = new AbortController()
   const stop = () => lifetime.abort()
   process.once('SIGINT', stop); process.once('SIGTERM', stop)
-  let retry = 1000, proxy
+  let retry = 1000, proxy, rapidPendingCrashes = 0
   const useEnvProxy = process.platform === 'linux' && process.env.NODE_USE_ENV_PROXY === undefined && proxyVariables(process.env)
   try {
     while (!lifetime.signal.aborted) {
       const started = Date.now()
+      const hasPendingUpdate = Boolean(readPendingUpdate(home))
+      let confirmTimer = null
       writer.writeLine('sup', `starting runtime (${script})`)
       const child = spawn(process.execPath, [script, 'start', ...args], {
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'], windowsHide: true,
@@ -184,6 +236,14 @@ export async function supervise({ home, args, script = process.argv[1] }) {
           ...(proxy ? { ...proxy, NODE_USE_ENV_PROXY: '1', LINXIQ_PROXY_HANDED: '1' } : {}),
         },
       })
+      if (hasPendingUpdate && healthyMs > 0) {
+        confirmTimer = globalThis.setTimeout(() => {
+          confirmTimer = null
+          rapidPendingCrashes = 0
+          confirmPendingUpdate(home, writer)
+        }, healthyMs)
+        confirmTimer.unref?.()
+      }
       const drained = Promise.all([
         writer.pipeStream(child.stdout, 'out'),
         writer.pipeStream(child.stderr, 'err'),
@@ -192,12 +252,26 @@ export async function supervise({ home, args, script = process.argv[1] }) {
       const kill = () => child.kill()
       lifetime.signal.addEventListener('abort', kill, { once: true })
       const [code, signal] = await once(child, 'exit').catch(() => [-1, null])
+      if (confirmTimer) { globalThis.clearTimeout(confirmTimer); confirmTimer = null }
       lifetime.signal.removeEventListener('abort', kill)
       await drained.catch(() => {})
-      writer.writeLine('sup', `runtime exited code=${code ?? 'null'}${signal ? ` signal=${signal}` : ''} uptimeMs=${Date.now() - started}`)
+      const uptimeMs = Date.now() - started
+      writer.writeLine('sup', `runtime exited code=${code ?? 'null'}${signal ? ` signal=${signal}` : ''} uptimeMs=${uptimeMs}`)
       if (code === RESTART_WITH_PROXY && proxy) continue
-      if (code === 0 || code === 73 || (code === 1 && Date.now() - started < 500 && retry >= 30_000)) break
-      if (Date.now() - started > 60_000) retry = 1000
+      if (code === RESTART_FOR_UPDATE) { retry = 1000; rapidPendingCrashes = 0; continue }
+      if (uptimeMs >= healthyMs && hasPendingUpdate) { rapidPendingCrashes = 0; confirmPendingUpdate(home, writer) }
+      if (hasPendingUpdate && code !== 0 && code !== 73 && uptimeMs < rapidCrashMs) {
+        rapidPendingCrashes++
+        if (rapidPendingCrashes >= rollbackThreshold && rollbackPendingUpdate(home, writer)) {
+          rapidPendingCrashes = 0
+          retry = 1000
+          continue
+        }
+      } else {
+        rapidPendingCrashes = 0
+      }
+      if (code === 0 || code === 73 || (code === 1 && uptimeMs < 500 && retry >= 30_000)) break
+      if (uptimeMs > 60_000) retry = 1000
       writer.writeLine('sup', `restarting runtime in ${retry}ms`)
       await setTimeout(retry, undefined, { signal: lifetime.signal }).catch(() => {})
       retry = Math.min(retry * 2, 30_000)

@@ -723,6 +723,7 @@ async function start() {
   process.on('unhandledRejection', reason => {
     console.warn('[runtime] unhandled rejection:', reason instanceof Error ? (reason.stack || reason.message) : String(reason))
   })
+  let accountBusy = false, stopping = false
   const settings = readSettings() ?? { name: defaultName(), connectors: { computer: { exec: false, files: false } } }
   process.env.LINXIQ_DEVICE_NAME = settings.name || defaultName()
   // Kept running by systemd: an Agent here then only hands it a proxy, it never starts a second one (hereComputer).
@@ -2279,7 +2280,6 @@ async function start() {
       if (process.platform !== 'linux' || !settings.addedBy || settings.access?.control) await ensureControllerRole(settings)
     } catch (error) { console.warn(`The controller role is not ready (${error?.code ?? error?.message}); other computers cannot be opened from here.`) }
   }
-  let accountBusy = false, stopping = false
   let continuity, continuityPending, replacing = false
   control.deviceContinuity = () => continuity
   async function syncDeviceContinuity({ replace, desktop = false } = {}) {
@@ -5300,8 +5300,11 @@ else if (command === 'feedback') {
   const json = process.argv.includes('--json'), limit = option('--limit')
   const auditAgent = option('--as') || option('--label') || 'cli'
   const req = async (method, path, body) => {
-    try { return await requestControl('feedback', { method, path, ...(body !== undefined ? { body } : {}) }, home, 60_000) }
-    catch (error) { throw Object.assign(new Error(error?.message ?? String(error)), { code: error?.code }) }
+    try {
+      const reply = await requestControl('feedback', { method, path, ...(body !== undefined ? { body } : {}) }, home, 60_000)
+      if (reply === null) throw new Error('本机灵栖守护进程未运行，请先启动灵栖（linxiq daemon）')
+      return reply
+    } catch (error) { throw Object.assign(new Error(error?.message ?? String(error)), { code: error?.code }) }
   }
   const print = data => {
     if (json) { console.log(JSON.stringify(data, null, 2)); return }

@@ -272,8 +272,17 @@ export function createAutoUpdate({ home, version, server, possible = () => true,
     return file
   }
 
+  /** Versions that previously crashed repeatedly on boot and were automatically rolled back by daemon.js. */
+  function isRolledBackBadVersion(ver) {
+    if (!ver) return false
+    try {
+      const parsed = JSON.parse(readFileSync(join(dir, 'bad-versions.json'), 'utf8'))
+      return Array.isArray(parsed) && parsed.some(entry => (typeof entry === 'string' ? entry : entry?.version) === ver)
+    } catch { return false }
+  }
+
   /** A Mac or Linux release from the homepage (self-update.js): downloaded, checked, staged; installed when idle. */
-  async function onceFromSite({ look, interrupt }) {
+  async function onceFromSite({ look, interrupt, asked }) {
     const why = updater.blocked()
     if (why === 'managed') { state = { state: 'managed', reason: 'Updated by the system service timer (host.sh)' }; return state }
     if (why) { state = { state: 'unsupported', reason: why }; return state }
@@ -295,6 +304,11 @@ export function createAutoUpdate({ home, version, server, possible = () => true,
       if (!response.ok) throw new Error(`site: HTTP ${response.status}`)
       const release = siteRelease(await response.json(), base, updater.kind)
       if (!release || !newerVersion(release.version, version)) { state = { state: 'current', version, published: release?.version ?? null, at: new Date().toISOString() }; return state }
+      if (!asked && isRolledBackBadVersion(release.version)) {
+        log(`auto-update: skipping ${release.version} (previously rolled back after startup crash)`)
+        state = { state: 'skipped', version: release.version, reason: 'previously rolled back after startup crash', at: new Date().toISOString() }
+        return state
+      }
       if (look) { state = { state: 'available', version: release.version }; return state }
       // A Mac's update is checked by its code signature (self-update.js); the Agent package by its signed SHA256SUMS.
       if (updater.kind === 'agent') await checkSignedSums(release)
@@ -315,7 +329,7 @@ export function createAutoUpdate({ home, version, server, possible = () => true,
       return waits(ready.version)
     }
     installs(ready.version)
-    updater.install(ready.staged)
+    updater.install(ready.staged, { version: ready.version })
     ready = null
     restart()
     return state
@@ -327,7 +341,7 @@ export function createAutoUpdate({ home, version, server, possible = () => true,
     const { look = false, interrupt = false } = asked ?? {}
     if (platform !== 'win32') {
       if (!updater) { state = { state: 'unsupported', reason: `No self-update on ${platform}` }; return state }
-      try { return await onceFromSite({ look, interrupt }) } catch (error) {
+      try { return await onceFromSite({ look, interrupt, asked: Boolean(asked) }) } catch (error) {
         ready = null
         state = { state: 'error', error: error.message, at: new Date().toISOString() }
         log(`auto-update: ${error.message}`)
