@@ -171,6 +171,7 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     }
     return sessions.get(sessionId)
   }
+  let daemonWarming = null
   return {
     onNotification(listener) { listeners.add(listener); return () => listeners.delete(listener) },
     configure(sessionId, { clientName, capabilities } = {}) {
@@ -181,6 +182,23 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     },
     warm(sessionId, agentLabel) {
       void get(sessionId, agentLabel).catch(() => {})
+    },
+    /** Proactively populate warmCatalog in the background right after daemon startup so the first MCP session is instant. */
+    warmDaemon() {
+      if (daemonWarming || (warmCatalog && Date.now() - warmCatalog.at < 60_000)) return daemonWarming ?? Promise.resolve()
+      const sid = `__daemon_warm_${Date.now()}`
+      daemonWarming = (async () => {
+        try {
+          const session = await get(sid, 'daemon-warmup')
+          await session.list()
+        } catch {
+          // Best-effort warmup; failures never affect daemon startup.
+        } finally {
+          await this.closeSession(sid).catch(() => {})
+          daemonWarming = null
+        }
+      })()
+      return daemonWarming
     },
     respond(sessionId, message) {
       const opening = sessions.get(sessionId)

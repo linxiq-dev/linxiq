@@ -10,7 +10,8 @@ import { desktopMirror } from './mirror.js'
 import { privateFolder } from '../private-folder.js'
 import { storageEngine } from './sync.js'
 import { storageHttp } from './http.js'
-import { directServices,servicePeerHost } from './service-peer.js'
+import { directServices, servicePeerHost } from './service-peer.js'
+import { createDirectFileHost } from '../file-copy.js'
 import { startProvider } from './native.js'
 
 export function sharedStorage({home,server,token,enabled,online=()=>true,files,controller,device,check,open,openFolder,service,system=false}) {
@@ -31,7 +32,38 @@ export function sharedStorage({home,server,token,enabled,online=()=>true,files,c
     return result
   }
   const api=(op,data)=>request(op,data,lifetime?.signal??AbortSignal.timeout(30000))
-  const lookup=async host=>api('service',{host})
+  let serviceLookupCache = null
+  const lookup = async host => {
+    const wanted = String(host ?? '').toLowerCase()
+    if (!wanted) throw Error('服务不存在')
+    // Prefer 1.0 GET /api/v1/services (supports own + team-shared services); fall back to legacy storage/service for old test mocks.
+    if (!serviceLookupCache || Date.now() - serviceLookupCache.at > 15_000) {
+      try {
+        const endpoint = new URL('/api/v1/services', server())
+        const auth = await token()
+        const res = await fetch(endpoint, { redirect: 'error', headers: { authorization: 'Bearer ' + auth }, signal: AbortSignal.timeout(10_000) })
+        if (res.ok) {
+          const data = await res.json().catch(() => null)
+          if (Array.isArray(data?.items)) {
+            serviceLookupCache = { at: Date.now(), items: data.items }
+          }
+        }
+      } catch { /* fallback below */ }
+    }
+    if (serviceLookupCache) {
+      const hit = serviceLookupCache.items.find(item => String(item.host ?? '').toLowerCase() === wanted)
+      if (hit) {
+        return {
+          ...hit,
+          device: hit.deviceId ?? hit.device,
+          deviceId: hit.deviceId ?? hit.device,
+          user: hit.userId ?? hit.user,
+          userId: hit.userId ?? hit.user,
+        }
+      }
+    }
+    return api('service', { host: wanted })
+  }
   const direct=directServices({connect,lookup,device,enabled})
   const trusted=new Map()
   async function authorize(peer,ability,{directOnly=true}={}) {
@@ -39,14 +71,31 @@ export function sharedStorage({home,server,token,enabled,online=()=>true,files,c
         !check(peer,ability)) throw Error('未获准的设备')
     let verified=trusted.get(peer.connectionId)
     if (!verified || verified.until<=Date.now() || verified.device!==peer.deviceId) {
-      const {user}=await api('peer',{id:peer.deviceId})
+      let user = peer.userId || peer.accountUserId
+      if (!user) {
+        try {
+          const endpoint = new URL('/api/v1/devices', server())
+          const auth = await token()
+          const res = await fetch(endpoint, { redirect: 'error', headers: { authorization: 'Bearer ' + auth }, signal: AbortSignal.timeout(10_000) })
+          if (res.ok) {
+            const data = await res.json().catch(() => null)
+            const row = (data?.items ?? []).find(d => d.id === peer.deviceId || d.deviceId === peer.deviceId)
+            if (row?.userId) user = row.userId
+          }
+        } catch { /* fallback below */ }
+      }
+      if (!user) {
+        const legacy = await api('peer', { id: peer.deviceId })
+        user = legacy.user
+      }
       verified={user,device:peer.deviceId,until:Date.now()+15000}
       trusted.set(peer.connectionId,verified)
       peer.signal.addEventListener('abort',()=>trusted.delete(peer.connectionId),{once:true})
     }
     return verified.user
   }
-  const handleService=servicePeerHost({lookup,device,open:service,authorize:peer=>authorize(peer,'services')})
+  const handleService=servicePeerHost({lookup,device,open:service,authorize:(peer,opts)=>authorize(peer,'services',opts)})
+  const handleDirectFile=createDirectFileHost({ allowed: peer => enabled() && files() && !peer.assist && !peer.organization && check(peer, 'files') })
   async function subscribe(engine,signal) {
     while(!signal.aborted) {
       try {
@@ -126,6 +175,8 @@ export function sharedStorage({home,server,token,enabled,online=()=>true,files,c
   async function close() {
     lifetime?.abort()
     direct.close()
+    handleService.close?.()
+    handleDirectFile.close?.()
     trusted.clear()
     await opening?.catch(()=>{})
     const old=session
@@ -153,7 +204,7 @@ export function sharedStorage({home,server,token,enabled,online=()=>true,files,c
   }
   return {
     start:()=>ready().catch(()=>{}),close,stop:()=>{clearInterval(monitor);return close()},
-    show:async()=>open((await ready()).http.open()),direct:direct.open,
+    show:async()=>open((await ready()).http.open()),direct:direct.open,directHandle:direct,
     subscribe(fn) { listeners.add(fn); return ()=>listeners.delete(fn) },
     tree:async({sync=false}={})=>{
       const currentSession=await ready()
@@ -260,6 +311,10 @@ export function sharedStorage({home,server,token,enabled,online=()=>true,files,c
       'service.direct':async(data,peer)=>{
         if(!enabled() || !check(peer,'services')) throw Error('服务已暂停')
         return handleService(data,peer)
+      },
+      'file.direct.tcp':async(data,peer)=>{
+        if(!enabled() || !files() || !check(peer,'files')) throw Error('Remote file access (files) is turned off on this computer')
+        return handleDirectFile(data,peer)
       },
     },
     tool:{name:'storage',description:'共享存储。tree 列出项目文件和版本。read 读取小文件。write 必须提供 baseRev，新文件填 0，冲突会保留两份。delete、restore、move、copy、pin、unpin 使用当前版本。路径为 项目/文件 或 storage:///项目/文件。',

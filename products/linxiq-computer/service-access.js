@@ -40,10 +40,17 @@ const fail = (message, code) => Object.assign(new Error(message), { code })
  * @param {{ home: string, server: () => string | undefined, account: () => string | undefined, token: () => Promise<string>,
  *   fetch?: typeof fetch, log?: (line: string) => void, upstream?: { request: typeof httpsRequest, connect: typeof tlsConnect } }} options
  */
-export function createServiceAccess({ home, direct: _direct, server, account, token, fetch: request = globalThis.fetch, log = () => {},
+export function createServiceAccess({ home, direct, server, account, token, fetch: request = globalThis.fetch, log = () => {},
   upstream = { request: httpsRequest, connect: tlsConnect } }) {
   const listening = new Map()
   let catalog, entries = [], loadedFrom
+
+  async function tryDirectStream(serviceInfo) {
+    if (!direct) return null
+    const connector = typeof direct === 'function' ? direct.connectStream : direct.connectStream
+    if (typeof connector !== 'function') return null
+    try { return await connector(serviceInfo) } catch { return null }
+  }
 
   async function api(method, path, body) {
     const base = server()
@@ -67,7 +74,17 @@ export function createServiceAccess({ home, direct: _direct, server, account, to
           if (!rawUrl) return []
           const parsed = new URL(rawUrl)
           if (parsed.protocol !== 'https:') return []
-          return [{ name: item.name, host: parsed.host.toLowerCase(), hostname: parsed.hostname.toLowerCase(), port: Number(parsed.port || 443), url: `https://${parsed.host}/` }]
+          return [{
+            id: item.id,
+            deviceId: item.deviceId ?? item.device,
+            version: item.version,
+            status: item.status,
+            name: item.name,
+            host: parsed.host.toLowerCase(),
+            hostname: parsed.hostname.toLowerCase(),
+            port: Number(parsed.port || 443),
+            url: `https://${parsed.host}/`,
+          }]
         } catch { return [] }
       })
       catalog = { at: Date.now(), found }
@@ -154,6 +171,24 @@ export function createServiceAccess({ home, direct: _direct, server, account, to
       return { address: { host: parsed.hostname, port, servername: parsed.hostname }, headers: outgoing(req.headers, parsed.host, access), path: req.url }
     }
     const proxy = createServer(async (req, res) => {
+      // Layer 2: try direct LAN Encrypted TCP / P2P stream BEFORE forwarding request body
+      // (never replays non-idempotent writes across transports once a path is chosen).
+      const directConn = await tryDirectStream(entry.host)
+      if (directConn?.stream) {
+        const { stream } = directConn
+        const headers = outgoing(req.headers, entry.host, null)
+        headers.connection = 'close'
+        const out = localRequest({ method: req.method, path: req.url, headers, createConnection: () => stream }, answer => {
+          const replyHeaders = { ...answer.headers }
+          delete replyHeaders.connection; delete replyHeaders['keep-alive']; delete replyHeaders['transfer-encoding']
+          res.writeHead(answer.statusCode ?? 502, replyHeaders)
+          answer.pipe(res)
+        })
+        out.on('error', error => { stream.destroy(); failed(res, error) })
+        res.on('close', () => { stream.destroy(); out.destroy() })
+        req.pipe(out)
+        return
+      }
       let via
       try { via = await route(req) } catch (error) { failed(res, error); return }
       const out = upstream.request({ ...via.address, method: req.method, path: via.path, headers: via.headers }, answer => {
@@ -167,6 +202,17 @@ export function createServiceAccess({ home, direct: _direct, server, account, to
       req.pipe(out)
     })
     proxy.on('upgrade', async (req, socket, head) => {
+      const directConn = await tryDirectStream(entry.host)
+      if (directConn?.stream) {
+        const remote = directConn.stream
+        const headers = { ...outgoing(req.headers, entry.host, null), connection: 'Upgrade', upgrade: req.headers.upgrade }
+        remote.write(`${req.method} ${req.url} HTTP/1.1\r\n${Object.entries(headers).map(([name, value]) => `${name}: ${value}`).join('\r\n')}\r\n\r\n`)
+        if (head?.length) remote.write(head)
+        remote.pipe(socket); socket.pipe(remote)
+        const close = () => { remote.destroy(); socket.destroy() }
+        for (const side of [remote, socket]) for (const event of ['error', 'end', 'close']) side.on(event, close)
+        return
+      }
       let via
       try { via = await route(req) } catch { socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n'); return }
       const remote = upstream.connect({ ...via.address, ALPNProtocols: ['http/1.1'] }, () => {
@@ -240,7 +286,6 @@ export function createServiceAccess({ home, direct: _direct, server, account, to
     /** One request to a service (the Agents' link_services call): its answer, the body cut at 64 KB. */
     async call({ target, method = 'GET', path, headers = {}, body, actor: _actor, signal }) {
       const found = await resolve(target)
-      const issued = await tokenFor(found.host)
       const at = typeof path === 'string' && path.startsWith('/') ? path : found.path
       const payload = body === undefined || body === null ? undefined : typeof body === 'string' ? body : JSON.stringify(body)
       const merged = {}
@@ -250,6 +295,40 @@ export function createServiceAccess({ home, direct: _direct, server, account, to
       }
       delete merged.authorization
       if (payload && typeof body !== 'string' && !merged['content-type']) merged['content-type'] = 'application/json'
+
+      // Layer 2: try direct LAN Encrypted TCP / P2P stream first for same-account/team devices
+      const directConn = await tryDirectStream(found)
+      if (directConn?.stream) {
+        const { stream } = directConn
+        const reqHeaders = { ...merged, host: found.host, connection: 'close', ...(payload !== undefined ? { 'content-length': String(Buffer.byteLength(payload)) } : {}) }
+        return await new Promise((resolveCall, rejectCall) => {
+          const timer = setTimeout(() => { stream.destroy(); rejectCall(new Error('Direct service call timed out')) }, 60_000)
+          timer.unref?.()
+          const onAbort = () => { clearTimeout(timer); stream.destroy(); rejectCall(signal?.reason ?? new Error('Aborted')) }
+          signal?.addEventListener('abort', onAbort, { once: true })
+          const reqOut = localRequest({ method: String(method).toUpperCase(), path: at, headers: reqHeaders, createConnection: () => stream }, answer => {
+            const chunks = []
+            let total = 0
+            answer.on('data', c => {
+              total += c.length
+              if (total <= 128 * 1024) chunks.push(c)
+            })
+            answer.on('end', () => {
+              clearTimeout(timer)
+              signal?.removeEventListener('abort', onAbort)
+              const text = Buffer.concat(chunks).toString('utf8')
+              const kept = Object.fromEntries(Object.entries(answer.headers).filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
+              resolveCall({ status: answer.statusCode ?? 502, headers: kept, body: text.slice(0, 65_536), ...(text.length > 65_536 ? { truncated: text.length } : {}) })
+            })
+            answer.on('error', err => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); rejectCall(err) })
+          })
+          reqOut.on('error', err => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); stream.destroy(); rejectCall(err) })
+          if (payload !== undefined) reqOut.write(payload)
+          reqOut.end()
+        })
+      }
+
+      const issued = await tokenFor(found.host)
       merged.authorization = `Bearer ${issued.token}`
       const response = await request(`https://${found.host}${at}`, {
         method: String(method).toUpperCase(), redirect: 'manual', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),

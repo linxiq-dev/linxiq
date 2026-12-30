@@ -29,6 +29,7 @@ const NAMES = { control: '操作桌面', command: '执行命令', files: '读写
 /** The ability a controller's call needs here, or null for one that needs none (listing tools, ending a session). */
 export function abilityOf(method, params) {
   if (method.startsWith('storage.')) return 'files'
+  if (method === 'file.direct.tcp') return 'files'
   if (method === 'service.direct') return 'services'
   if (method === 'link.end' || method === 'link.flows') return null
   // Personal WeChat wake RPC is owner-desktop-only (verified inside wechat-wake.js) and requires plugins ability.

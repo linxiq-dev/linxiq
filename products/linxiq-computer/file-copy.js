@@ -10,13 +10,14 @@
  *                            .git, settings of Agents), and no folder that holds the home folder
  *   linxiq files send, get   the same copy as a command the Agent runs in its own shell: anywhere that shell may go
  */
-import { constants } from 'node:fs'
+import { constants, createReadStream, createWriteStream } from 'node:fs'
 import { lstat, mkdir, open, realpath, rm, stat } from 'node:fs/promises'
 import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { partOf, PIECE_BYTES, place, sha256Of } from './computer/file-parts.js'
 import { safeName } from './computer/file-transfer.js'
+import { createDirectTcpEndpoint, dialDirectTcpOffer, DIRECT_TCP_CHUNK } from './direct-tcp.js'
 import { linkAway } from './link-lost.js'
 
 /**
@@ -139,13 +140,65 @@ const patient = (ask, signal, waits) => async args => {
 const stopped = (error, done, size, left = 'no part of the file was left') => Object.assign(new Error(`${String(error?.message ?? error).replace(/\.$/, '')}. It stopped after ${megabytes(done)} of ${megabytes(size)}; ${left}.`), { code: error?.code })
 
 /**
- * @param {{ ask(args: object): Promise<any>, local: string, path: string, overwrite?: boolean, check?: (path: string) => void,
- *   signal?: AbortSignal, onProgress?: (done: number, size: number) => void, waits?: number[] }} options
- *   ask: one request to that computer's files tool; check: onlyIn's
+ * @param {{ ask(args: object): Promise<any>, directRpc?: (args: object) => Promise<any>, local: string, path: string, overwrite?: boolean, check?: (path: string) => void,
+ *   signal?: AbortSignal, onProgress?: (done: number, size: number) => void, waits?: number[], allowLoopback?: boolean }} options
+ *   ask: one request to that computer's files tool; directRpc: optional LAN encrypted TCP fast-path RPC; check: onlyIn's
  * @returns {Promise<{ from: string, to: string, bytes: number, sha256: string, ms: number }>}
  */
-export async function sendFile({ ask, local, path, overwrite = false, check, signal, onProgress = () => {}, waits = WAITS }) {
+export async function sendFile({ ask, directRpc, local, path, overwrite = false, check, signal, onProgress = () => {}, waits = WAITS, allowLoopback = false }) {
   const started = Date.now(), { handle, size, name } = await source(local, check)
+  // Layer 2 LAN/Tailscale Encrypted TCP fast-path: skips Base64 & per-piece RPC (300–1000+ Mbps).
+  // Any connect/negotiation failure BEFORE transfer starts falls back cleanly to chunked RPC below.
+  if (typeof directRpc === 'function' && size >= 64 * 1024) {
+    let tcpSession
+    try {
+      const offerReply = await directRpc({ op: 'send_offer', path, name, size, overwrite }).catch(() => null)
+      if (offerReply?.tcp && offerReply.targetPath) {
+        tcpSession = await dialDirectTcpOffer(offerReply.tcp, { timeoutMs: 300, allowLoopback })
+        const stream = await tcpSession.openStream({ op: 'send', transferId: offerReply.transferId }, { timeoutMs: 3_000 })
+        const hash = createHash('sha256')
+        let done = 0
+        try {
+          const buf = Buffer.allocUnsafe(DIRECT_TCP_CHUNK)
+          for (let offset = 0; offset < size;) {
+            signal?.throwIfAborted()
+            const want = Math.min(DIRECT_TCP_CHUNK, size - offset)
+            const { bytesRead } = await handle.read(buf, 0, want, offset)
+            if (!bytesRead) throw new Error(`${local} became shorter while it was read`)
+            const slice = Buffer.from(buf.subarray(0, bytesRead))
+            hash.update(slice)
+            if (!stream.write(slice)) await new Promise((res, rej) => { stream.once('drain', res); stream.once('error', rej); stream.once('close', () => rej(new Error('Direct TCP closed'))) })
+            offset += bytesRead
+            onProgress(done = offset, size)
+          }
+          stream.end()
+          // Wait for host SHA-256 commit confirmation frame over the same stream
+          const ackChunks = []
+          for await (const c of stream) ackChunks.push(c)
+          const ack = JSON.parse(Buffer.concat(ackChunks).toString('utf8'))
+          const sha256 = hash.digest('hex')
+          if (!ack?.ok || ack.sha256 !== sha256) throw new Error(ack?.error || 'Direct TCP file verification failed')
+          await handle.close()
+          tcpSession.close()
+          return { from: resolve(local), to: ack.path || offerReply.targetPath, bytes: size, sha256, ms: Date.now() - started, transport: 'lan-tcp' }
+        } catch (transferErr) {
+          tcpSession.close()
+          // Only fall back if zero bytes were committed and error was a transport drop? Throw if aborted or policy error.
+          if (signal?.aborted || transferErr?.code === 'EEXIST' || /already exists|is a folder/i.test(String(transferErr?.message))) {
+            await handle.close()
+            throw transferErr
+          }
+          // Otherwise fall through to reliable chunked RPC below!
+        }
+      }
+    } catch (offerErr) {
+      tcpSession?.close()
+      if (signal?.aborted || /already exists|is a folder/i.test(String(offerErr?.message))) {
+        await handle.close()
+        throw offerErr
+      }
+    }
+  }
   const id = randomBytes(16).toString('hex'), again = patient(ask, signal, waits), hash = createHash('sha256')
   let target, done = 0
   try {
@@ -176,8 +229,53 @@ export async function sendFile({ ask, local, path, overwrite = false, check, sig
 }
 
 /** The other way: options and result as for sendFile. */
-export async function fetchFile({ ask, path, local, overwrite = false, check, signal, onProgress = () => {}, waits = WAITS }) {
+export async function fetchFile({ ask, directRpc, path, local, overwrite = false, check, signal, onProgress = () => {}, waits = WAITS, allowLoopback = false }) {
   const started = Date.now(), id = randomBytes(16).toString('hex'), again = patient(ask, signal, waits)
+  // Layer 2 LAN/Tailscale Encrypted TCP fast-path for fetch
+  if (typeof directRpc === 'function') {
+    let tcpSession
+    try {
+      const offerReply = await directRpc({ op: 'fetch_offer', path }).catch(() => null)
+      if (offerReply?.tcp && offerReply.bytes >= 64 * 1024 && offerReply.path) {
+        const name = String(offerReply.path).split(/[\\/]/).pop()
+        const dest = await destination(local, name, { id, overwrite, check })
+        let closed = false
+        const closeHandle = async () => { if (!closed) { closed = true; await dest.handle.close() } }
+        try {
+          tcpSession = await dialDirectTcpOffer(offerReply.tcp, { timeoutMs: 300, allowLoopback })
+          const stream = await tcpSession.openStream({ op: 'fetch', transferId: offerReply.transferId }, { timeoutMs: 3_000 })
+          const hash = createHash('sha256')
+          let done = 0
+          for await (const chunk of stream) {
+            signal?.throwIfAborted()
+            hash.update(chunk)
+            for (let at = 0; at < chunk.length;) {
+              at += (await dest.handle.write(chunk, at, chunk.length - at, done + at)).bytesWritten
+            }
+            done += chunk.length
+            onProgress(done, offerReply.bytes)
+          }
+          await closeHandle()
+          tcpSession.close()
+          const sha256 = hash.digest('hex')
+          if (done !== offerReply.bytes || (offerReply.sha256 && sha256 !== offerReply.sha256)) {
+            throw new Error('Direct TCP fetched file size/hash mismatch')
+          }
+          await place(dest.part, dest.file, overwrite)
+          return { from: offerReply.path, to: dest.file, bytes: offerReply.bytes, sha256, ms: Date.now() - started, transport: 'lan-tcp' }
+        } catch (err) {
+          tcpSession?.close()
+          await closeHandle()
+          await rm(dest.part, { force: true })
+          if (signal?.aborted) throw err
+          // Fall back cleanly to chunked RPC below!
+        }
+      }
+    } catch (err) {
+      tcpSession?.close()
+      if (signal?.aborted || /already exists|is a folder|not inside your workspace|hidden/i.test(String(err?.message))) throw err
+    }
+  }
   const there = await ask({ action: 'sha256', path }).catch(error => { throw tooOld(error) })
   const name = String(there.path).split(/[\\/]/).pop()
   const { file, part, handle } = await destination(local, name, { id, overwrite, check })
@@ -196,6 +294,114 @@ export async function fetchFile({ ask, path, local, overwrite = false, check, si
     await place(part, file, overwrite)
     return { from: there.path, to: file, bytes: there.bytes, sha256: there.sha256, ms: Date.now() - started }
   } catch (error) { throw stopped(error, done, there.bytes) } finally { await close(); await rm(part, { force: true }) }
+}
+
+/**
+ * Host-side RPC handler for `file.direct.tcp` (gated by the computer's `files` switch & peer permission).
+ * Streams raw AES-256-GCM encrypted 64 KiB chunks directly to/from disk with SHA-256 verification and atomic rename.
+ */
+export function createDirectFileHost({ allowed, tcpEndpoint = createDirectTcpEndpoint(), allowLoopback = false } = {}) {
+  const transfers = new Map() // transferId -> { op, file, part, size, overwrite, sha256, expiresAt }
+  const prune = () => {
+    const now = Date.now()
+    for (const [k, v] of transfers) if (v.expiresAt <= now) transfers.delete(k)
+  }
+
+  const handleStream = async (meta, stream) => {
+    prune()
+    const entry = transfers.get(meta?.transferId)
+    if (!entry || entry.op !== meta?.op) return false
+    transfers.delete(meta.transferId)
+
+    if (entry.op === 'send') {
+      void (async () => {
+        const hash = createHash('sha256')
+        let received = 0
+        const ws = createWriteStream(entry.part, { flags: 'wx', mode: 0o600 })
+        const waitDrain = () => new Promise((res, rej) => {
+          const onDrain = () => { ws.off('error', onErr); res() }
+          const onErr = err => { ws.off('drain', onDrain); rej(err) }
+          ws.once('drain', onDrain)
+          ws.once('error', onErr)
+        })
+        const closeWs = () => new Promise((res, rej) => {
+          if (ws.closed) { res(); return }
+          const onClose = () => { ws.off('error', onErr); res() }
+          const onErr = err => { ws.off('close', onClose); rej(err) }
+          ws.once('close', onClose)
+          ws.once('error', onErr)
+          ws.end()
+        })
+        try {
+          // Use stream.iterator({ destroyOnReturn: false }) so EOF on the readable half
+          // does NOT destroy the Duplex's writable half before we send the JSON SHA-256 ack!
+          for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
+            received += chunk.length
+            if (received > entry.size) throw new Error('Incoming file exceeded declared size')
+            hash.update(chunk)
+            if (!ws.write(chunk)) await waitDrain()
+          }
+          // Wait for 'close' so the file descriptor is fully released before rename on Windows.
+          await closeWs()
+          if (received !== entry.size) throw new Error('Incomplete direct TCP file upload')
+          const sha256 = hash.digest('hex')
+          await place(entry.part, entry.file, entry.overwrite)
+          stream.end(JSON.stringify({ ok: true, path: entry.file, bytes: received, sha256 }))
+        } catch (err) {
+          try { ws.destroy() } catch {}
+          await rm(entry.part, { force: true }).catch(() => {})
+          try { stream.end(JSON.stringify({ ok: false, error: err?.message || 'Upload failed' })) } catch {}
+        }
+      })()
+      return true
+    }
+
+    if (entry.op === 'fetch') {
+      const rs = createReadStream(entry.file, { highWaterMark: DIRECT_TCP_CHUNK })
+      rs.on('error', () => stream.destroy())
+      rs.pipe(stream)
+      return true
+    }
+    return false
+  }
+
+  const handle = async (data, peer) => {
+    if (!allowed?.(peer)) throw new Error('Remote file access (files) is turned off on this computer')
+    prune()
+    const op = data?.op
+    if (op === 'send_offer') {
+      const size = Number(data.size)
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid file size')
+      let file = resolve(String(data.path ?? ''))
+      if (/[\\/]$/.test(String(data.path ?? '')) || (await stat(file).catch(() => null))?.isDirectory()) {
+        file = join(file, safeName(String(data.name ?? 'file')))
+      }
+      await mkdir(dirname(file), { recursive: true })
+      const taken = await lstat(file).catch(() => null)
+      if (taken?.isDirectory()) throw new Error(`${file} is a folder`)
+      if (taken && !data.overwrite) throw new Error(`${file} already exists; pass overwrite: true to replace it`)
+      const transferId = randomBytes(16).toString('hex')
+      const part = partOf(file, transferId)
+      const offer = await tcpEndpoint.createOffer({ context: `file:${transferId}`, ttlMs: 8_000, onStream: handleStream })
+      if (!offer) return { unavailable: true }
+      transfers.set(transferId, { op: 'send', file, part, size, overwrite: data.overwrite === true, expiresAt: Date.now() + 15_000 })
+      return { tcp: offer, transferId, targetPath: file }
+    }
+    if (op === 'fetch_offer') {
+      const file = resolve(String(data.path ?? ''))
+      const info = await stat(file)
+      if (!info.isFile()) throw new Error(`${file} is not a file`)
+      const sha256 = await sha256Of(file)
+      const transferId = randomBytes(16).toString('hex')
+      const offer = await tcpEndpoint.createOffer({ context: `file:${transferId}`, ttlMs: 8_000, onStream: handleStream })
+      if (!offer) return { unavailable: true }
+      transfers.set(transferId, { op: 'fetch', file, bytes: Number(info.size), sha256, expiresAt: Date.now() + 15_000 })
+      return { tcp: offer, transferId, path: file, bytes: Number(info.size), sha256 }
+    }
+    throw new Error('Unknown file.direct.tcp op')
+  }
+  handle.close = () => { transfers.clear(); tcpEndpoint.close() }
+  return handle
 }
 
 const megabytes = bytes => bytes < 10_000 ? `${bytes} bytes` : `${(bytes / 1e6).toFixed(bytes < 1e6 ? 2 : 1)} MB`

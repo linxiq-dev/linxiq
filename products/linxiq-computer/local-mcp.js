@@ -56,6 +56,10 @@ function writeBytes(data, encoding) {
 }
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */
 const FIRST_LIST_WAIT_MS = 5_000
+/** Right after daemon restart when zero remote tools have been discovered yet, allow extra cold-boot time for controller connect. */
+const COLD_EMPTY_WAIT_MS = 10_000
+/** Short extra grace for link_devices when a known plugin-bearing peer is still settling just past LOOKUP_BUDGET_MS. */
+const LINK_DEVICES_PLUGIN_GRACE_MS = 600
 /** How long one device's tool list may take, answered behind the list when it is late (LOOKUP_BUDGET_MS). */
 const TOOLS_TIMEOUT_MS = 6_000
 /** How long link_devices waits for the devices in all: those slower keep what they said last time until they answer. */
@@ -330,6 +334,26 @@ function withoutPluginConnectors(device) {
   if (!device.describe) return device
   return { ...device, describe: { ...device.describe, connectors: (device.describe.connectors ?? [])
     .filter(connector => !isPlugin(connector?.type) && !isPlugin(connector?.connector)) } }
+}
+
+/**
+ * Fallback for an online device still describing in-flight past LOOKUP_BUDGET_MS: never claim its cached plugin
+ * tools as verified (security boundary), yet preserve each previously seen plugin connector as `pending: true` so
+ * `link_devices` shows `discovering…` instead of silently omitting the plugin.
+ */
+function withPendingPluginConnectors(device) {
+  if (!device.describe) return device
+  return {
+    ...device,
+    describe: {
+      ...device.describe,
+      connectors: (device.describe.connectors ?? []).map(connector => (
+        isPlugin(connector?.type) || isPlugin(connector?.connector)
+          ? { ...connector, tools: [], pending: true }
+          : connector
+      )),
+    },
+  }
 }
 
 function connectorFor(device, connector) {
@@ -642,7 +666,11 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         }
       }
     }
-    const listed = rawListed.map(device => device.describe || !known.get(device.deviceId)?.describe ? device : withoutPluginConnectors({ ...device, describe: known.get(device.deviceId).describe }))
+    const listed = rawListed.map(device => {
+      if (device.describe || !known.get(device.deviceId)?.describe) return device
+      const base = { ...device, describe: known.get(device.deviceId).describe }
+      return fallbackIds.has(device.deviceId) ? withPendingPluginConnectors(base) : withoutPluginConnectors(base)
+    })
     const devices = listed.filter(device => device.describe?.product === 'linxiq').flatMap(expand)
     // Those described from memory (and any a controller described without telling as it went) are asked now.
     for (const device of devices) ask(device, fallbackIds.has(device.deviceId) ? 'fallback' : 'described')
@@ -686,6 +714,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   }
   /** The tools each connector of a device offers now; null for one that did not say in time. */
   const offeredBy = (device, options) => Promise.all((device.describe.connectors ?? []).flatMap(connector => {
+    if (connector?.pending) return []
     const route = connectorFor(device, connector)
     return route ? [{ connector, route }] : []
   }).map(async ({ connector, route }) => {
@@ -759,9 +788,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         const offered = [...new Set(names.filter(name => isPlugin(route)
           ? plugins.tools.get(name)?.routes.get(device.deviceId) === route
           : isBuiltinTool(name, connector.type) && !plugins.tools.has(name)))]
-        if (isPlugin(route) && !offered.length && names.length > 0) {
+        if (isPlugin(route) && !offered.length && (names.length > 0 || connector.pending)) {
           const entry = results.get(device.name)?.find(item => item.route === route && item.connector.type === connector.type)
-          // Only mark pending while offeredBy is genuinely still in-flight past LOOKUP_BUDGET_MS;
+          // Only mark pending while offeredBy / live describe is genuinely still in-flight past LOOKUP_BUDGET_MS;
           // an explicit failure/denial (entry present with offered === null) removes the plugin immediately.
           if (!entry) {
             hasPendingPlugins = true
@@ -1248,7 +1277,10 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     try {
       const check = await onlyIn(await workspace())
-      const done = await (action === 'send' ? sendFile : fetchFile)({ ask, local, path, overwrite: overwrite === true, check, signal, onProgress })
+      const directRpc = typeof controller.directFile === 'function'
+        ? req => controller.directFile(target.deviceId, req, signal)
+        : undefined
+      const done = await (action === 'send' ? sendFile : fetchFile)({ ask, directRpc, local, path, overwrite: overwrite === true, check, signal, onProgress })
       return { content: [{ type: 'text', text: copiedText(done, action === 'send' ? `Copied to ${target.name}` : `Copied from ${target.name}`) }] }
     } catch (error) {
       if (error.code !== 'OUTSIDE_WORKSPACE') throw error
@@ -1394,7 +1426,20 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     if (name === `${PREFIX}devices`) {
       let failure
-      const { devices } = await discover(args.refresh === true).catch(error => { failure = lastError = error; return catalog })
+      await discover(args.refresh === true).catch(error => { failure = lastError = error; return catalog })
+      // If a known plugin-bearing peer is still settling just past LOOKUP_BUDGET_MS, wait briefly so
+      // direct `link_devices { refresh: true }` returns verified plugin tools instead of flashing discovering.
+      if (!failure && hasPendingPlugins() && isSettling()) {
+        await new Promise(resolve => {
+          let done = false
+          const finish = () => { if (done) return; done = true; clearTimeout(t); mergeListeners.delete(onMerge); resolve() }
+          const onMerge = () => { if (!hasPendingPlugins() && !isSettling()) finish() }
+          const t = setTimeout(finish, LINK_DEVICES_PLUGIN_GRACE_MS)
+          t.unref?.()
+          mergeListeners.add(onMerge)
+        })
+      }
+      const { devices } = catalog
       // A list that could not be fetched now is not "all offline": say why, and show the old list only as last seen.
       failure ??= lastError && Date.now() - catalog.at >= DISCOVERY_TTL_MS ? lastError : undefined
       // Not signed in: a link the person allows in a browser (main.mjs signInHelp), not an error to retry.
@@ -1844,14 +1889,16 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (method === 'tools/list') {
         // On the session's first tools/list (cold start), wait up to FIRST_LIST_WAIT_MS for the initial
         // lookup, any online devices still describing in-flight, and any pending plugin tool lists to
-        // settle so remote command/files/plugin tools are included instead of returning a partial list.
-        const deadline = Date.now() + FIRST_LIST_WAIT_MS
+        // settle. Right after daemon restart, if zero remote tools are known yet (cold controller boot),
+        // allow up to COLD_EMPTY_WAIT_MS before giving up with an empty remote list.
+        const started = Date.now()
+        const deadline = () => started + (sent === null && catalog.tools.size === 0 ? COLD_EMPTY_WAIT_MS : FIRST_LIST_WAIT_MS)
         const looking = discover().catch(() => {})
         if (!catalog.tools.size || (sent === null && (inflight || isSettling()))) {
           let timer
-          const wait = new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now())) })
+          const wait = new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline() - Date.now())) })
           try { await Promise.race([looking, wait]) } finally { clearTimeout(timer) }
-          const left = deadline - Date.now()
+          const left = deadline() - Date.now()
           if (sent === null && left > 50 && (!catalog.tools.size || isSettling())) {
             await new Promise(resolve => {
               let done = false

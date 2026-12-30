@@ -2000,7 +2000,7 @@ async function start() {
       // A stdio MCP service runs a command here: only with remote commands on (the switch link_command needs).
       commands: () => settings.connectors?.computer?.exec === true }) })
   // Calling the account's services from here without a browser (service-access.js): tokens, local entries, one call.
-  serviceAccess = createServiceAccess({ home, direct: storage.direct, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
+  serviceAccess = createServiceAccess({ home, direct: storage.directHandle, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line) })
   control.services = {
     services: () => services.list(),
@@ -3625,7 +3625,10 @@ async function start() {
       if (result?.isError) throw new Error(text)
       return JSON.parse(text)
     }
-    const copied = await (way === 'send' ? sendFile : fetchFile)({ ask, local, path, overwrite: overwrite === true, signal })
+    const directRpc = req => askOver(link, target.deviceId,
+      remote => remote.client.rpc('file.direct.tcp', req, signal, { timeoutMs: 8_000 }),
+      { reads: req?.op === 'fetch_offer' })
+    const copied = await (way === 'send' ? sendFile : fetchFile)({ ask, directRpc, local, path, overwrite: overwrite === true, signal })
       .catch(error => { throw new Error(String(error?.message ?? error).replace(/pass overwrite: true/g, 'pass --overwrite')) })
     return { ...copied, deviceName: target.name }
   }
@@ -3684,6 +3687,9 @@ async function start() {
         }
       },
       call: withAccountLink((link, deviceId, connector, name, args, options) => callDevice(link, deviceId, connector, name, args, options)),
+      directFile: withAccountLink((link, deviceId, params, signal) => askOver(link, deviceId,
+        remote => remote.client.rpc('file.direct.tcp', params, signal, { timeoutMs: 8_000 }),
+        { reads: params?.op === 'fetch_offer' })),
       endOperator: withAccountLink((link, deviceId, session) => link.endOperator(deviceId, session)),
       browserOpen: withAccountLink((link, deviceId, browser) => link.browserOpen(deviceId, browser)),
       browserProfiles: withAccountLink((link, deviceId, params) => link.browserProfiles(deviceId, params)),
@@ -3753,6 +3759,11 @@ async function start() {
     void refreshSiteLeaseKey()
     void pluginMcpBridge.sync().catch(() => {})
     setInterval(() => { void pluginMcpBridge?.sync?.().catch(() => {}) }, 10_000).unref?.()
+    // Proactively warm controller + warmCatalog in background once signed in so the first MCP session
+    // after a daemon restart does not pay cold signaling + peer-describe startup latency.
+    if (runtime && settings.server) {
+      setTimeout(() => { if (runtime && settings.server && !stopping) void mcpDeviceTools.warmDaemon?.() }, 1_200).unref?.()
+    }
   } catch (error) {
     console.warn(`local mcp gateway: ${error.message}`)
   }

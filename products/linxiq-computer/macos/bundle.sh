@@ -36,21 +36,22 @@ node "$root/products/linxiq-computer/build.mjs" --out "$runtime" >/dev/null
 # The browser extension linxiq installs into the browsers here (browser-install.js), next to the runtime.
 extension="$out/browser-extension"
 node "$root/products/linxiq-browser/build.mjs" --out "$extension" >/dev/null
-for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/mcp products/linxiq-computer/pages products/linxiq-computer/webview-shell products/dsh-screen; do
+for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/mcp products/linxiq-computer/pages products/linxiq-computer/webview-shell products/linxiq-computer/rtc-worker products/dsh-screen; do
   cargo build --locked --release --manifest-path "$root/$crate/Cargo.toml" --target-dir "$root/$crate/target"
 done
 tray="$root/products/linxiq-computer/tray/target/release"
 view="$root/products/linxiq-computer/view/target/release/linxiq-view"
 # What Agents run as their linxiq MCP server (mcp-hub.js).
 mcp="$root/products/linxiq-computer/mcp/target/release/linxiq-mcp"
-# Desktop web windows (pages.js) and 1.0 system WebView shell (webview-shell).
+# Desktop web windows (pages.js), 1.0 system WebView shell, and isolated Rust WebRTC direct worker.
 pages="$root/products/linxiq-computer/pages/target/release/linxiq-pages"
 webview_shell="$root/products/linxiq-computer/webview-shell/target/release/linxiq-webview-shell"
+rtc_worker="$root/products/linxiq-computer/rtc-worker/target/release/linxiq-rtc-worker"
 screen="$root/products/dsh-screen/target/release/dsh-screen"
 if [ "$mode" = --update ]; then
   dest="${LINXIQ_HOME:-$HOME/.local/share/linxiq}/app"
   mkdir -p "$dest"
-  cp "$runtime" "$tray/linxiq-tray" "$view" "$pages" "$webview_shell" "$mcp" "$screen" "$dest/"
+  cp "$runtime" "$tray/linxiq-tray" "$view" "$pages" "$webview_shell" "$rtc_worker" "$mcp" "$screen" "$dest/"
   rm -rf "$dest/browser-extension" && cp -R "$extension" "$dest/browser-extension"
   for part in preview skills terminal canvas; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
   webui_src="${LINXIQ_WEBUI_DIR:-$root/../linxiq-remote/products/remote-server/dist/public}"
@@ -103,7 +104,7 @@ else
   cp "$view" "$viewer_binary"
   cp "$screen" "$macos/"
 fi
-cp "$tray/linxiq-app" "$tray/linxiq-tray" "$webview_shell" "$mcp" "$macos/"
+cp "$tray/linxiq-app" "$tray/linxiq-tray" "$webview_shell" "$rtc_worker" "$mcp" "$macos/"
 swiftc -O -target "$(uname -m)-apple-macos${minimum}" "$root/products/linxiq-computer/macos/device-key.swift" -o "$macos/linxiq-device-key"
 # Give the device and remote windows their own application identity so LaunchServices can
 # launch the menu bar app even when a window is already open.

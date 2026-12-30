@@ -9,10 +9,11 @@
  */
 import { duplexPair } from 'node:stream'
 import { createPublicKey, verify } from 'node:crypto'
-import { createServer, request as httpRequest } from 'node:http'
-import { request as httpsRequest } from 'node:https'
+import { Agent as HttpAgent, createServer, request as httpRequest } from 'node:http'
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
 import { connect as netConnect } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
+import { directRequest, directResponse, normalizeDirectMode } from './service-direct-resource.js'
 
 export const GATEWAY_PORTS = [47831, 47832, 47833]
 const HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade'])
@@ -99,6 +100,8 @@ function replyHeaders(headers, service) {
 export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_PORTS, onCall = () => {} }) {
   /** Open connections per service, with the version that let them in. */
   const open = new Map()
+  const upstreamHttpAgent = new HttpAgent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 15_000 })
+  const upstreamHttpsAgent = new HttpsAgent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 15_000, rejectUnauthorized: false })
   let server, port, key, keyRaw
   const currentKey = () => {
     const raw = edgeKey()
@@ -145,15 +148,24 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
       service.handle(req, res, claims)
       return
     }
-    const send = target.protocol === 'https:' ? httpsRequest : httpRequest
-    const upstream = send({ hostname: target.hostname, port: target.port || (target.protocol === 'https:' ? 443 : 80), method: req.method, path: req.url,
-      headers: forwardHeaders(req, service, false), ...(target.protocol === 'https:' ? { rejectUnauthorized: false } : {}) }, answer => {
+    const isHttps = target.protocol === 'https:'
+    const send = isHttps ? httpsRequest : httpRequest
+    const upstream = send({
+      hostname: target.hostname,
+      port: target.port || (isHttps ? 443 : 80),
+      method: req.method,
+      path: req.url,
+      agent: isHttps ? upstreamHttpsAgent : upstreamHttpAgent,
+      headers: forwardHeaders(req, service, false),
+      ...(isHttps ? { rejectUnauthorized: false } : {}),
+    }, answer => {
       res.writeHead(answer.statusCode ?? 502, replyHeaders(answer.headers, service))
       // Node keeps the headers back until the first piece of the body: an event stream with nothing to say yet would
       // look to its visitor like a connection that never opened.
       if (answer.headers['content-length'] === undefined) res.flushHeaders()
       answer.pipe(res)
     })
+    upstream.on('socket', s => { try { s.setNoDelay(true) } catch {} })
     const untrack = track(service.id, claims, () => { upstream.destroy(); res.destroy() }, service.version)
     res.on('close', () => { untrack(); upstream.destroy() })
     upstream.on('error', error => page(res, 502, '应用没有响应', `电脑上的服务（${target.host}）没有响应：${error.code ?? error.message}`))
@@ -200,7 +212,73 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
   const internal = createServer(handle)
   internal.on('upgrade',upgrade)
   internal.on('clientError',(_error,socket)=>socket.destroy())
+
+  function directRoute({ id, host, version, user } = {}) {
+    const service = route(id)
+    if (!service?.active || service.handle || !service.target) return undefined
+    const normHost = value => String(value ?? '').toLowerCase().replace(/:443$/, '')
+    if (service.host && normHost(host) !== normHost(service.host)) return undefined
+    if (service.version !== version) return undefined
+    if (service.userIds && !service.userIds.includes(user)) return undefined
+    if (normalizeDirectMode(service.directMode) === 'off') return undefined
+    return service
+  }
+
+  function directRead(binding, spec, signal) {
+    const service = directRoute(binding)
+    if (!service) return Promise.resolve({ ok: false, code: 'REVOKED' })
+    const checked = directRequest({ mode: service.directMode, paths: service.directPaths }, spec)
+    if (!checked.ok) return Promise.resolve({ ok: false, code: checked.code, reason: checked.reason })
+    if (signal?.aborted) return Promise.resolve({ ok: false, code: 'ABORTED' })
+    try { onCall(service, { u: binding.user, g: binding.user, k: 'browser-direct', v: service.version }) } catch {}
+
+    const target = service.target
+    const isHttps = target.protocol === 'https:'
+    const send = isHttps ? httpsRequest : httpRequest
+    const headers = { ...checked.headers, host: target.host, 'x-forwarded-proto': 'https', 'x-forwarded-host': service.host }
+    // Local service credentials stay on host; visitor cookies are NEVER sent on direct reads.
+    if (service.authorization) headers.authorization = service.authorization
+
+    return new Promise(resolve => {
+      let settled = false
+      const done = value => { if (!settled) { settled = true; resolve(value) } }
+      const upstream = send({
+        hostname: target.hostname,
+        port: target.port || (isHttps ? 443 : 80),
+        method: checked.method,
+        path: checked.path,
+        agent: isHttps ? upstreamHttpsAgent : upstreamHttpAgent,
+        headers,
+        ...(isHttps ? { rejectUnauthorized: false } : {}),
+      }, answer => {
+        const validated = directResponse(answer)
+        if (!validated.ok) {
+          answer.destroy()
+          untrack()
+          done({ ok: false, code: validated.code, reason: validated.reason })
+          return
+        }
+        const abort = () => { untrack(); answer.destroy(); upstream.destroy() }
+        answer.on('close', untrack)
+        answer.on('end', untrack)
+        done({ ok: true, status: validated.status, headers: validated.headers, stream: answer, abort })
+      })
+      upstream.on('socket', s => { try { s.setNoDelay(true) } catch {} })
+      const untrack = track(service.id, { v: service.version, u: binding.user }, () => upstream.destroy(), service.version)
+      const onAbort = () => { untrack(); upstream.destroy(); done({ ok: false, code: 'ABORTED' }) }
+      signal?.addEventListener?.('abort', onAbort, { once: true })
+      upstream.on('close', () => signal?.removeEventListener?.('abort', onAbort))
+      upstream.on('error', error => {
+        untrack()
+        done({ ok: false, code: 'UPSTREAM_ERROR', reason: error.code ?? error.message })
+      })
+      upstream.end()
+    })
+  }
+
   return {
+    directRoute,
+    directRead,
     peer({id,host,version,user},device) {
       const service=route(id)
       if (!service?.active || service.host!==host || service.version!==version ||
@@ -226,6 +304,8 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     close() {
       for (const set of open.values()) for (const entry of [...set]) entry.closable()
       open.clear()
+      try { upstreamHttpAgent.destroy() } catch {}
+      try { upstreamHttpsAgent.destroy() } catch {}
       server?.close(); server?.closeAllConnections?.(); server = undefined; port = undefined
     },
   }

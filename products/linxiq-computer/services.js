@@ -18,6 +18,8 @@ import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { createGateway } from './service-gateway.js'
+import { createBrowserDirectBridge } from './service-browser-direct.js'
+import { normalizeDirectMode, normalizeDirectPaths } from './service-direct-resource.js'
 import { createWorkbenchChannel, WORKBENCH_PUBLISHER_HOST, WORKBENCH_PUBLISHER_PATH } from './service-workbench-channel.js'
 
 const BEAT_MS = 30_000
@@ -130,7 +132,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
   /** Services that did not answer just now, by key: how often in a row, since when. And those whose turn is being told, or could not be. */
   const silent = new Map(), telling = new Set(), untold = new Set()
   const times = { beat: BEAT_MS, sync: SYNC_MS, ...timing }
-  let channel
+  let channel, browserDirect
   const currentDeviceId = () => {
     try { return deviceIdOf?.() || undefined } catch { return undefined }
   }
@@ -141,12 +143,18 @@ export function createServices({ home, direct, server, account, token, deviceId:
         const found = remote.get(item.key)
         if (!found || (found.id !== id && item.id !== id)) continue
         return { id: found.id ?? id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), target: new URL(item.target), host: found.host, version: found.version,
+          directMode: found.directMode ?? 'opt_in', directPaths: found.directPaths ?? [],
           active: found.status === 'active' && (found.localPort === undefined || item.localPort === undefined || found.localPort === item.localPort) }
       }
       return undefined
     },
     log,
     onCall: (service, claims) => onCall(service.name, claims),
+  })
+  browserDirect = createBrowserDirectBridge({
+    gateway,
+    iceServers: () => publisher?.stunServers ?? [],
+    log,
   })
 
   const files = () => {
@@ -200,11 +208,13 @@ export function createServices({ home, direct, server, account, token, deviceId:
     }
     const hostSuffix = answer.serviceHostSuffix || answer.hostSuffix || publisher?.hostSuffix
     const assertionPublicKey = answer.pluginLeasePublicKey || answer.assertionPublicKey || publisher?.assertionPublicKey
+    const stunServers = Array.isArray(answer.stunServers) ? answer.stunServers.filter(u => typeof u === 'string' && /^stuns?:/i.test(u)) : (publisher?.stunServers ?? [])
     const nextPub = {
       publisherHost,
       publisherUrl: answer.publisherUrl || `wss://${publisherHost}${WORKBENCH_PUBLISHER_PATH}`,
       ...(hostSuffix ? { hostSuffix } : {}),
       ...(assertionPublicKey ? { assertionPublicKey } : {}),
+      ...(stunServers.length ? { stunServers } : {}),
     }
     if (JSON.stringify(nextPub) !== JSON.stringify(publisher)) { publisher = nextPub; save() }
     return publisher
@@ -226,6 +236,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
     channel = createWorkbenchChannel({
       url: () => publisher?.publisherUrl,
       gatewayPort: () => gateway.port,
+      direct: () => browserDirect,
       ...(WebSocketImpl ? { WebSocketImpl } : {}),
       log,
       timing,
@@ -247,6 +258,8 @@ export function createServices({ home, direct, server, account, token, deviceId:
       localPort: dto.localPort,
       url: dtoUrl(dto),
       version: dto.version,
+      directMode: normalizeDirectMode(dto.directMode),
+      directPaths: normalizeDirectPaths(dto.directPaths),
       status: dto.status ?? 'active',
       paused: dto.status === 'paused',
       disabled: dto.status === 'paused_by_plan' || (dto.status !== undefined && dto.status !== 'active' && dto.status !== 'paused'),
@@ -283,8 +296,12 @@ export function createServices({ home, direct, server, account, token, deviceId:
     for (const [key, before] of remote) {
       const after = next.get(key)
       // Paused, removed, or version changed (config edited): connections let in before end now.
-      if (!after || after.status !== 'active') { if (before.id) gateway.revoke(before.id, Infinity) }
-      else if (after.version !== before.version) gateway.revoke(before.id, after.version)
+      if (!after || after.status !== 'active') {
+        if (before.id) { gateway.revoke(before.id, Infinity); browserDirect.revoke(before.id, Infinity) }
+      } else if (after.version !== before.version) {
+        gateway.revoke(before.id, after.version)
+        browserDirect.revoke(before.id, after.version)
+      }
     }
     remote = next
     // Removed on the Server: gone here too after two consecutive syncs confirm it (a single snapshot never deletes it).
@@ -297,6 +314,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
       if (misses < 2) { missingSince.set(item.key, misses); kept.push(item); continue }
       log(`services: ${item.name} was removed on the Server`)
       gateway.revoke(item.id, Infinity)
+      browserDirect.revoke(item.id, Infinity)
       remote.delete(item.key)
       missingSince.delete(item.key)
     }
@@ -372,6 +390,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
   }
   function stopAll() {
     closeChannel()
+    browserDirect.close()
     gateway.close()
     clearInterval(beat); beat = undefined
     clearInterval(syncTimer); syncTimer = undefined
@@ -442,8 +461,8 @@ export function createServices({ home, direct, server, account, token, deviceId:
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
       const prevTarget = item.target, prevPort = item.localPort
       Object.assign(item, { name: dto.name ?? label, target, localPort: dto.localPort ?? localPort, id: dto.id, host: dto.host, url: dtoUrl(dto) ?? item.url, at: Date.now() })
-      if (prevTarget !== item.target && item.id) gateway.revoke(item.id, Infinity)
-      else if (prevPort && prevPort !== item.localPort) gateway.revoke(item.id, Infinity)
+      if (prevTarget !== item.target && item.id) { gateway.revoke(item.id, Infinity); browserDirect.revoke(item.id, Infinity) }
+      else if (prevPort && prevPort !== item.localPort) { gateway.revoke(item.id, Infinity); browserDirect.revoke(item.id, Infinity) }
       if (dto.slug) item.slug = dto.slug
       if (item.entry) {
         // item.entry reflects what the visitor lands on; dto.entry is authoritative from the Server.
@@ -479,7 +498,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
       try { await call('DELETE', `/api/v1/services/${encodeURIComponent(item.id)}`) }
       catch (error) { if (error.code !== 'SERVICE_NOT_FOUND' && error.code !== 'HTTP_404' && error.code !== 'HTTP_405') throw error }
     }
-    if (item.id) gateway.revoke(item.id, Infinity)
+    if (item.id) { gateway.revoke(item.id, Infinity); browserDirect.revoke(item.id, Infinity) }
     items = items.filter(entry => entry !== item); remote.delete(item.key); health.delete(item.key)
     save()
     if (!items.length) stopAll()
@@ -496,7 +515,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
     const entry = dto?.id ? toRemote(dto, item.key) : toRemote({ id: item.id, slug: item.slug, host: item.host, localPort: item.localPort, version: (remote.get(item.key)?.version ?? 1) + 1, status: paused ? 'paused' : 'active', entry: item.entry ?? '/' }, item.key)
     item.paused = paused
     remote.set(item.key, entry)
-    if (paused) gateway.revoke(item.id, Infinity)
+    if (paused) { gateway.revoke(item.id, Infinity); browserDirect.revoke(item.id, Infinity) }
     save()
     return view(item)
   }

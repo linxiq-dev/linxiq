@@ -184,10 +184,16 @@ async function setupHarness(t, appHandler, { onUpgrade } = {}) {
     assert.ok(edge.connections[index], `connection ${index} never arrived`)
     return edge.connections[index]
   }
-  const handshake = async (conn, expectedTicket = currentTicket) => {
+  const handshake = async (conn, expectedTicket = currentTicket, { version = WORKBENCH_VERSION } = {}) => {
     const hello = await conn.nextFrame(f => f.kind === 'json' && f.msg.t === 'hello')
-    assert.deepEqual(hello.msg, { t: 'hello', v: WORKBENCH_VERSION, ticket: expectedTicket })
-    conn.sendJson({ t: 'ready', v: WORKBENCH_VERSION })
+    assert.equal(hello.msg.t, 'hello')
+    assert.equal(hello.msg.ticket, expectedTicket)
+    assert.ok(hello.msg.v === 1 || hello.msg.v === 2)
+    if (version === 2) {
+      conn.sendJson({ t: 'ready', v: 2, window: 2 * 1024 * 1024, chunk: 64 * 1024 })
+    } else {
+      conn.sendJson({ t: 'ready', v: WORKBENCH_VERSION })
+    }
     for (let i = 0; i < 50 && !channel.status().connected; i++) await new Promise(r => setTimeout(r, 5))
     assert.equal(channel.status().connected, true)
   }

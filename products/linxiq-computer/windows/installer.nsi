@@ -303,6 +303,7 @@ Section "linxiq"
   !insertmacro NewAgentProgram
   File "${STAGE}\linxiq-pages.exe"
   File "${STAGE}\linxiq-webview-shell.exe"
+  File "${STAGE}\linxiq-rtc-worker.exe"
   File "${STAGE}\linxiq-storage.exe"
   File "${STAGE}\linxiq-storage-user.mjs"
   File "${STAGE}\linxiq.mjs"
@@ -432,6 +433,15 @@ Section "linxiq"
   SetRegView 32
 
   CreateShortcut "$SMPROGRAMS\灵栖 linxiq.lnk" "$INSTDIR\linxiq-tray.exe"
+  ; Permit LAN-only direct encrypted TCP & WebRTC fast-paths on Private networks (never Public networks).
+  nsExec::Exec `netsh advfirewall firewall delete rule name="Linxiq Direct LAN"`
+  Pop $0
+  nsExec::Exec `netsh advfirewall firewall add rule name="Linxiq Direct LAN" dir=in action=allow program="$INSTDIR\node\node.exe" profile=private enable=yes`
+  Pop $0
+  nsExec::Exec `netsh advfirewall firewall delete rule name="Linxiq Direct RTC"`
+  Pop $0
+  nsExec::Exec `netsh advfirewall firewall add rule name="Linxiq Direct RTC" dir=in action=allow program="$INSTDIR\linxiq-rtc-worker.exe" profile=private enable=yes`
+  Pop $0
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "灵栖 linxiq"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
@@ -465,6 +475,10 @@ Section "Uninstall"
     Delete "$DATA_DIR\service\sas-policy-before.txt"
   sasRestored:
   Delete "$SMPROGRAMS\灵栖 linxiq.lnk"
+  nsExec::Exec `netsh advfirewall firewall delete rule name="Linxiq Direct LAN"`
+  Pop $0
+  nsExec::Exec `netsh advfirewall firewall delete rule name="Linxiq Direct RTC"`
+  Pop $0
   nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$k=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment',$$true); $$p=[string]$$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$d='$INSTDIR\bin'; $$k.SetValue('Path',((($$p -split ';') | Where-Object { $$_ -and $$_ -ne $$d }) -join ';'),[Microsoft.Win32.RegistryValueKind]::ExpandString); $$k.Close()"`
   Pop $0
   SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
