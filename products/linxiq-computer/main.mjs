@@ -41,7 +41,7 @@ import { localSignIn, resumeCloudHost } from './cloud-host.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { tmpdir } from 'node:os'
 import { hostname, homedir, platform, userInfo } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -704,8 +704,23 @@ function labelled(value, name) {
   return value
 }
 
+const ISO_TS_PREFIX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/
+function installConsoleTimestamps() {
+  if (process.env.LINXIQ_LOG_TIMESTAMPED === '1' || console.__linxiqTimestamped) return
+  console.__linxiqTimestamped = true
+  for (const [method, tag] of [['log', 'info'], ['warn', 'warn'], ['error', 'error']]) {
+    const orig = console[method].bind(console)
+    console[method] = (...args) => {
+      if (args.length && typeof args[0] === 'string' && ISO_TS_PREFIX.test(args[0])) return orig(...args)
+      return orig(`${new Date().toISOString()} [${tag}]`, ...args)
+    }
+  }
+}
+
 async function start() {
+  installConsoleTimestamps()
   const settings = readSettings() ?? { name: defaultName(), connectors: { computer: { exec: false, files: false } } }
+  process.env.LINXIQ_DEVICE_NAME = settings.name || defaultName()
   // Kept running by systemd: an Agent here then only hands it a proxy, it never starts a second one (hereComputer).
   if (process.env.INVOCATION_ID && settings.server && settings.supervisor !== 'systemd') { settings.supervisor = 'systemd'; writeSettings(settings) }
   const closedPermissions = { exec: false, files: false }
@@ -2118,7 +2133,7 @@ async function start() {
   control.jevStats = () => ({ enabled: false })
   control.paths = { get: () => resolvePaths(), migrate: params => migrateDirectory(params) }
   control.autostart = { get: () => getAutostart({ dataDir: home, mode: resolvedPaths.mode }), set: enabled => setAutostart(enabled, { dataDir: home, installDir: resolvedPaths.installDir, mode: resolvedPaths.mode }), cleanQuit: () => requestCleanQuit({ dataDir: home, mode: resolvedPaths.mode }) }
-  let mcpGateway = null, browserHubService = null, agentOnboarding = null
+  let mcpGateway = null, mcpDeviceTools = null, browserHubService = null, agentOnboarding = null
   let pluginMcpBridge = null
   const prepareWindowVault = async () => {
     await ensureHostIdentityLoaded()
@@ -2266,8 +2281,11 @@ async function start() {
     if (LAB || runtime !== current) return
     void syncDeviceContinuity().catch(error => {
       if (runtime !== current) return
-      continuity = { state: 'pending', code: typeof error.code === 'string' ? error.code : 'DEVICE_KEY_UNAVAILABLE' }
-      if (![404, 403].includes(error.status) && !['DEVICE_KEY_CHANGED', 'REQUEST_CONFLICT'].includes(error.code)) {
+      const unsupported = error.status === 404 || error.code === 'NOT_FOUND' || error.code === 'METHOD_NOT_FOUND'
+      continuity = unsupported
+        ? { state: 'unsupported', reason: 'not used on 1.0 server' }
+        : { state: 'pending', code: typeof error.code === 'string' ? error.code : 'DEVICE_KEY_UNAVAILABLE' }
+      if (!unsupported && error.status !== 403 && !['DEVICE_KEY_CHANGED', 'REQUEST_CONFLICT'].includes(error.code)) {
         setTimeout(() => checkDeviceContinuity(current), 60_000).unref?.()
       }
     })
@@ -3117,7 +3135,15 @@ async function start() {
         if (frame.type === 'vault.handoff.notify') onVaultHandoff(frame.payload)
         if (frame.type === 'cloud.event' && frame.payload.kind === 'storage') scheduleV1DriveSync({ immediate: true })
       },
-      onOnline: () => { void syncVault({ requestHandoff: true }); scheduleV1DriveSync({ immediate: true }) },
+      onOnline: info => {
+        void syncVault({ requestHandoff: true })
+        scheduleV1DriveSync({ immediate: true })
+        if (info?.reconnected) {
+          console.log('host control reconnected; dropping stale peer links and refreshing MCP catalog')
+          if (desktopLink) void desktopLink.then(link => link.dropAll?.()).catch(() => {})
+          mcpDeviceTools?.onControlReconnect?.()
+        }
+      },
       createPeerRouter: (context, send) => {
         if (!context.assist && !context.organization) peerSenders.set(context.connectionId, { deviceId: context.peerDeviceId, send })
         terminalSenders.set(context.connectionId, send)
@@ -3646,13 +3672,13 @@ async function start() {
     return result
   }
   const withAccountLink = run => async (...args) => run(await desktopController(), ...args)
-  const mcpDeviceTools = createMcpDeviceTools({
+  mcpDeviceTools = createMcpDeviceTools({
     version: VERSION, masterName: settings.name, masterId: settings.machineId,
     controller: {
       devices: withAccountLink(async (link, options) => {
         const started = Date.now()
         if (options?.describe && typeof link.listed === 'function') {
-          await link.listed().catch(() => {})
+          await link.listed({ force: options?.forceRefresh === true }).catch(() => {})
         }
         const budget = typeof options?.describeTimeoutMs === 'number'
           ? Math.max(400, options.describeTimeoutMs - (Date.now() - started))
@@ -3670,6 +3696,13 @@ async function start() {
           } catch { return row }
         }))
       }),
+      dropAll: () => { if (desktopLink) void desktopLink.then(link => link.dropAll?.()).catch(() => {}) },
+      allowedRoots: () => [
+        ...(Array.isArray(settings.mcpAllowedRoots) ? settings.mcpAllowedRoots : []),
+        ...(typeof process.env.LINXIQ_MCP_ROOTS === 'string' && process.env.LINXIQ_MCP_ROOTS.trim()
+          ? process.env.LINXIQ_MCP_ROOTS.split(delimiter)
+          : []),
+      ].map(p => String(p ?? '').trim()).filter(Boolean),
       resolve: withAccountLink((link, name) => link.resolve(name)),
       resolveBrowser: withAccountLink((link, name) => link.resolveBrowser(name)),
       tools: withAccountLink((link, deviceId, connector, options) => link.tools(deviceId, connector, options)),

@@ -15,10 +15,9 @@ export const FEEDBACK_STATUS = { new: '未读', seen: '已看', planned: '已排
 export const FEEDBACK_TOOL = {
   name: 'link_feedback',
   description: [
-    'Feedback to the team that makes linxiq (反馈): something in linxiq that failed, got in your way or could be better — a tool error or an unexpected result, a description that misled you, a step that was slow or took many calls, something missing. The team reads every item and answers; this is how linxiq changes.',
-    'send {kind, title, details?, area?}: kind problem | suggestion | other; title one line; details what you did, what happened and what you expected (tool names, the arguments in outline, error codes, how often); area the tool or part (link_computer, link_services, sign-in…). When something comes up, tell your user in a line what you would report and ask whether to send it; send only once they agree, one item per issue.',
-    'list: this account\'s feedback with its status and the team\'s replies; read it before sending the same thing again.',
-    'About linxiq only: never passwords, codes, keys, personal data, or the contents of files, pages, screens or messages.',
+    'Send product feedback (send {kind, title, details?, area?}) or list feedback (list {limit?, offset?, includeDetails?}) to the Linxiq team.',
+    'When an issue arises, summarize it in one line for your user and ask whether to send it; send only once they agree, one item per issue.',
+    'About linxiq only: never passwords, codes, keys, personal data, or private file/page/screen/message contents.',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -28,6 +27,9 @@ export const FEEDBACK_TOOL = {
       title: { type: 'string', maxLength: 120, description: 'For send: one line, what it is about' },
       details: { type: 'string', maxLength: 4000, description: 'For send: what you did, what happened, what you expected' },
       area: { type: 'string', maxLength: 64, description: 'For send: the tool or part of linxiq (link_computer, link_services, sign-in…)' },
+      limit: { type: 'integer', minimum: 1, maximum: 100, description: 'For list: max items to return (default 20, max 100)' },
+      offset: { type: 'integer', minimum: 0, description: 'For list: items to skip (default 0)' },
+      includeDetails: { type: 'boolean', description: 'For list: include truncated feedback details body (default false)' },
     },
     required: ['action'],
     additionalProperties: false,
@@ -41,9 +43,13 @@ const day = at => {
 }
 
 /** One feedback item as a line (and its reply under it). */
-export function feedbackLine(item) {
+export function feedbackLine(item, { includeDetails = false } = {}) {
   const who = item.by?.name ? `, ${item.by.name}` : ''
+  const detailText = includeDetails && typeof item.details === 'string' && item.details.trim()
+    ? `\n  详情：${item.details.trim().slice(0, 300)}${item.details.trim().length > 300 ? '…' : ''}`
+    : ''
   return `- [${FEEDBACK_STATUS[item.status] ?? item.status}] ${item.kind}: ${item.title} (${day(item.at ?? item.createdAt ?? Date.now())}${who}${item.area ? `, ${item.area}` : ''})`
+    + detailText
     + (item.reply ? `\n  回复：${item.reply}` : '')
 }
 
@@ -52,11 +58,19 @@ export function feedbackLine(item) {
  * application (its MCP client name: claude-code, codex…); `version` linxiq's version here.
  */
 export async function callFeedback(args, { request, agent, version }) {
-  const { action, kind, title, details, area } = args ?? {}
+  const { action, kind, title, details, area, limit, offset, includeDetails } = args ?? {}
   if (action === 'list') {
-    const { items = [] } = await request('GET', '/api/v1/feedback?limit=30')
+    const pageLimit = Number.isInteger(limit) ? Math.max(1, Math.min(100, limit)) : 20
+    const pageOffset = Number.isInteger(offset) && offset >= 0 ? offset : 0
+    const fetchLimit = Math.min(100, pageOffset + pageLimit)
+    const { items = [] } = await request('GET', `/api/v1/feedback?limit=${fetchLimit}`)
     if (!items.length) return text('No feedback from this account yet.')
-    return text([`This account's feedback (${items.length}, newest first):`, ...items.map(feedbackLine)].join('\n'))
+    const slice = pageOffset > 0 ? items.slice(pageOffset, pageOffset + pageLimit) : items.slice(0, pageLimit)
+    if (!slice.length) return text(`No feedback items at offset ${pageOffset} (total available: ${items.length}).`)
+    const header = pageOffset > 0 || items.length > slice.length
+      ? `This account's feedback (showing ${pageOffset + 1}–${pageOffset + slice.length} of ${items.length}, newest first):`
+      : `This account's feedback (${slice.length}, newest first):`
+    return text([header, ...slice.map(item => feedbackLine(item, { includeDetails: includeDetails === true }))].join('\n'))
   }
   if (action !== 'send') return text('action is send or list', true)
   const clean = value => typeof value === 'string' && value.trim() ? value.trim() : undefined

@@ -79,6 +79,7 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
             deviceId: item.deviceId ?? item.device,
             version: item.version,
             status: item.status,
+            ...(typeof item.publisherConnected === 'boolean' ? { publisherConnected: item.publisherConnected } : {}),
             name: item.name,
             host: parsed.host.toLowerCase(),
             hostname: parsed.hostname.toLowerCase(),
@@ -330,14 +331,37 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
 
       const issued = await tokenFor(found.host)
       merged.authorization = `Bearer ${issued.token}`
-      const response = await request(`https://${found.host}${at}`, {
-        method: String(method).toUpperCase(), redirect: 'manual', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
-        headers: merged,
-        ...(payload !== undefined ? { body: payload } : {}),
-      })
+      const targetUrl = `https://${found.host}${at}`
+      let response
+      try {
+        response = await request(targetUrl, {
+          method: String(method).toUpperCase(), redirect: 'manual', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
+          headers: merged,
+          ...(payload !== undefined ? { body: payload } : {}),
+        })
+      } catch (error) {
+        const causeCode = error?.cause?.code || error?.code
+        const causeMsg = error?.cause?.message || error?.message || String(error)
+        const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError' || causeCode === 'UND_ERR_CONNECT_TIMEOUT'
+        const detail = isTimeout
+          ? `调用服务 ${found.name}（${found.host}${at}）超时（60s），请检查发布端设备及本机应用是否正常响应`
+          : `调用服务 ${found.name}（${found.host}${at}）网络失败：${causeCode ? `${causeCode} ` : ''}${causeMsg}${found.publisherConnected === false ? '（该服务发布通道当前处于断开状态）' : ''}`
+        throw fail(detail, isTimeout ? 'SERVICE_CALL_TIMEOUT' : 'SERVICE_UNREACHABLE')
+      }
       const text = await response.text()
       const kept = Object.fromEntries([...response.headers].filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
-      return { status: response.status, headers: kept, body: text.slice(0, 65_536), ...(text.length > 65_536 ? { truncated: text.length } : {}) }
+      const diagnostic = response.status === 503
+        ? 'Edge returned 503: the host publisher channel is currently disconnected (publisherConnected=false) or reconnecting.'
+        : response.status === 502
+          ? 'Edge returned 502: the host local upstream application did not respond.'
+          : undefined
+      return {
+        status: response.status,
+        headers: kept,
+        body: text.slice(0, 65_536),
+        ...(text.length > 65_536 ? { truncated: text.length } : {}),
+        ...(diagnostic ? { diagnostic } : {}),
+      }
     },
     /** Opens the entries kept from before (after signing in or a restart). */
     async start() {

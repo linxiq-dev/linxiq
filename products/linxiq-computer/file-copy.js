@@ -411,6 +411,13 @@ export const copiedText = ({ from, to, bytes, sha256, ms }, way) =>
   `${way}: ${from} → ${to}, ${bytes} bytes${bytes >= 10_000 ? ` (${megabytes(bytes)})` : ''} in ${(ms / 1000).toFixed(1)} s${ms > 300 && bytes > 1e5 ? `, ${(bytes / 1e3 / ms).toFixed(1)} MB/s` : ''}. SHA-256 ${sha256}, the same on both computers.`
 
 const quoted = text => process.platform === 'win32' ? `"${text}"` : `'${String(text).replace(/'/g, `'\\''`)}'`
-/** The same copy as a command for the Agent's own shell. */
-export const copyCommand = ({ action, local, path, overwrite, device, command = 'linxiq', as }) =>
-  [command, 'files', ...(action === 'send' ? ['send', quoted(local), quoted(device), quoted(path)] : ['get', quoted(device), quoted(path), quoted(local)]), ...(as ? ['--as', as] : []), ...(overwrite ? ['--overwrite'] : [])].join(' ')
+/** The same copy as a 1.0 CLI command for the Agent's own shell (no retired --as flag). */
+export const copyCommand = ({ action, local, path, overwrite, device, command = 'linxiq' }) => {
+  const remote = `${device}:${path}`
+  return [
+    command,
+    'files',
+    ...(action === 'send' ? ['send', quoted(local), quoted(remote)] : ['fetch', quoted(remote), quoted(local)]),
+    ...(overwrite ? ['--overwrite'] : []),
+  ].join(' ')
+}

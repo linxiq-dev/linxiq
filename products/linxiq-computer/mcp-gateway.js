@@ -27,6 +27,7 @@ import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { gatewayFile, resolvePaths } from './paths.js'
 import { linesOf } from './lines.js'
+import { retiredToolMessage, validateToolArguments } from './mcp-validate.js'
 
 export const MCP_PROTOCOL_VERSION = '2025-06-18'
 export const CONTEXT_URI = 'linxiq://context'
@@ -285,7 +286,7 @@ export async function createLocalMcpGateway({
     })
   }
 
-  async function buildToolList(session = null) {
+  async function buildToolListWithMeta(session = null) {
     const list = []
     const seen = new Set()
     const add = tool => {
@@ -297,7 +298,19 @@ export async function createLocalMcpGateway({
     for (const tool of coreToolMap.values()) {
       add({ name: tool.name, description: tool.description || tool.name, inputSchema: tool.inputSchema ?? { type: 'object', properties: {} } })
     }
-    const builtins = session && sessionTools ? await sessionTools.list(session.id, session.clientName) : await builtinTools()
+    let meta
+    let builtins
+    if (session && sessionTools) {
+      if (typeof sessionTools.listWithMeta === 'function') {
+        const res = await sessionTools.listWithMeta(session.id, session.clientName)
+        builtins = res?.tools ?? []
+        meta = res?._meta
+      } else {
+        builtins = await sessionTools.list(session.id, session.clientName)
+      }
+    } else {
+      builtins = await builtinTools()
+    }
     for (const tool of builtins ?? []) add(tool)
     add(LINK_CONTEXT_TOOL)
 
@@ -312,7 +325,11 @@ export async function createLocalMcpGateway({
         })
       }
     }
-    return list
+    return { tools: list, _meta: meta }
+  }
+
+  async function buildToolList(session = null) {
+    return (await buildToolListWithMeta(session)).tools
   }
 
   function resolvePluginTool(mappedName) {
@@ -443,7 +460,8 @@ export async function createLocalMcpGateway({
     }
 
     if (method === 'tools/list') {
-      return { jsonrpc: '2.0', id, result: { tools: await buildToolList(session) } }
+      const { tools, _meta } = await buildToolListWithMeta(session)
+      return { jsonrpc: '2.0', id, result: { tools, ...(_meta ? { _meta } : {}) } }
     }
 
     if (method === 'resources/list') {
@@ -497,6 +515,10 @@ export async function createLocalMcpGateway({
       const agentLabel = session.clientName || 'unknown-agent'
 
       if (toolName === 'link_context') {
+        const check = validateToolArguments(toolName, LINK_CONTEXT_TOOL.inputSchema, args)
+        if (!check.ok) {
+          return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: `[INVALID_ARGUMENTS] ${check.error}` }] } }
+        }
         const ctx = buildContext()
         audit({ agentLabel, tool: toolName, target: CONTEXT_URI, outcome: 'ok' })
         return {
@@ -511,6 +533,11 @@ export async function createLocalMcpGateway({
 
       const pluginMatch = resolvePluginTool(toolName)
       if (pluginMatch) {
+        const check = validateToolArguments(toolName, pluginMatch.tool?.inputSchema, args)
+        if (!check.ok) {
+          audit({ agentLabel, tool: toolName, target: `plugin:${pluginMatch.pluginId}`, outcome: 'error', detail: { code: 'INVALID_ARGUMENTS' } })
+          return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: `[INVALID_ARGUMENTS] ${check.error}` }] } }
+        }
         try {
           const result = pluginMatch.dynamic?.call
             ? await pluginMatch.dynamic.call(pluginMatch.rawToolName, args, { agentLabel, sessionId: session.id })
@@ -532,6 +559,19 @@ export async function createLocalMcpGateway({
 
       try {
         const coreHandler = coreToolMap.get(toolName)
+        if (coreHandler) {
+          const check = validateToolArguments(toolName, coreHandler.inputSchema, args)
+          if (!check.ok) {
+            audit({ agentLabel, tool: toolName, target: String(args?.device ?? 'local'), outcome: 'error', detail: { code: 'INVALID_ARGUMENTS' } })
+            return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: `[INVALID_ARGUMENTS] ${check.error}` }] } }
+          }
+        } else {
+          const retired = retiredToolMessage(toolName)
+          if (retired && (!sessionTools?.isPermitted || !sessionTools.isPermitted(toolName))) {
+            audit({ agentLabel, tool: toolName, target: 'local', outcome: 'denied', detail: { code: 'RETIRED_TOOL' } })
+            return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: `[RETIRED_TOOL] ${retired}` }] } }
+          }
+        }
         let result = coreHandler?.call
           ? await coreHandler.call(args, { agentLabel, sessionId: session.id, requestId: id })
           : sessionTools

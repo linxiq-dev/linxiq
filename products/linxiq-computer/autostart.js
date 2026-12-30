@@ -120,34 +120,45 @@ export function getAutostart({
   }
 
   if (platform === 'linux') {
-    const scopeFlags = effectiveMode === 'service' ? [] : ['--user']
     const unavailablePattern = /System has not been booted with systemd|Failed to connect to bus|System is offline|Failed to get unit file state.*Transport endpoint|No medium found|\boffline\b/i
-    // `systemctl is-enabled` reads unit symlinks from disk without contacting the bus, so probe
-    // `is-system-running` first to detect containers/VMs where systemd (or user systemd) is offline.
-    try {
-      const state = String(exec('systemctl', [...scopeFlags, 'is-system-running']) ?? '').trim()
-      if (/^offline$/i.test(state)) {
-        return { enabled: false, supported: false, mode: 'systemd', reason: 'systemd unavailable' }
+    const probeSystemdScope = (flags, modeLabel) => {
+      // `systemctl is-enabled` reads unit symlinks from disk without contacting the bus, so probe
+      // `is-system-running` first to detect containers/VMs where systemd (or user systemd) is offline.
+      try {
+        const state = String(exec('systemctl', [...flags, 'is-system-running']) ?? '').trim()
+        if (/^offline$/i.test(state)) return { available: false }
+      } catch (err) {
+        const stateOut = String(err?.stdout ?? '').trim()
+        const detail = `${stateOut}\n${err?.stderr ?? ''}\n${err?.message ?? ''}`
+        // `degraded` / `starting` / `initializing` / `maintenance` exit non-zero yet systemd IS live.
+        const liveState = /^(running|degraded|starting|initializing|maintenance)$/i.test(stateOut)
+        if (!liveState && (err?.code === 'ENOENT' || unavailablePattern.test(detail))) {
+          return { available: false }
+        }
       }
-    } catch (err) {
-      const stateOut = String(err?.stdout ?? '').trim()
-      const detail = `${stateOut}\n${err?.stderr ?? ''}\n${err?.message ?? ''}`
-      // `degraded` / `starting` / `initializing` / `maintenance` exit non-zero yet systemd IS live.
-      const liveState = /^(running|degraded|starting|initializing|maintenance)$/i.test(stateOut)
-      if (!liveState && (err?.code === 'ENOENT' || unavailablePattern.test(detail))) {
-        return { enabled: false, supported: false, mode: 'systemd', reason: 'systemd unavailable' }
+      try {
+        const out = String(exec('systemctl', [...flags, 'is-enabled', LINUX_SYSTEMD_UNIT]) ?? '').trim()
+        return { available: true, result: { enabled: out === 'enabled', supported: true, mode: modeLabel } }
+      } catch (err) {
+        const detail = `${err?.stdout ?? ''}\n${err?.stderr ?? ''}\n${err?.message ?? ''}`
+        if (err?.code === 'ENOENT' || unavailablePattern.test(detail)) return { available: false }
+        const notFound = /No such file or directory|not-found|could not be found/i.test(detail)
+        return { available: true, notFound, result: { enabled: false, supported: true, mode: modeLabel } }
       }
     }
-    const args = [...scopeFlags, 'is-enabled', LINUX_SYSTEMD_UNIT]
-    try {
-      const out = String(exec('systemctl', args) ?? '').trim()
-      return { enabled: out === 'enabled', supported: true, mode: 'systemd' }
-    } catch (err) {
-      const detail = `${err?.stdout ?? ''}\n${err?.stderr ?? ''}\n${err?.message ?? ''}`
-      const unavailable = err?.code === 'ENOENT' || unavailablePattern.test(detail)
-      if (unavailable) return { enabled: false, supported: false, mode: 'systemd', reason: 'systemd unavailable' }
-      return { enabled: false, supported: true, mode: 'systemd' }
+
+    if (effectiveMode === 'service') {
+      const sys = probeSystemdScope([], 'systemd')
+      return sys.available ? sys.result : { enabled: false, supported: false, mode: 'systemd', reason: 'systemd unavailable' }
     }
+
+    const userScope = probeSystemdScope(['--user'], 'systemd')
+    if (userScope.available) return userScope.result
+
+    // Headless Linux servers often run a system-level /etc/systemd/system/linxiq.service without user D-Bus.
+    const sysFallback = probeSystemdScope([], 'systemd-system')
+    if (sysFallback.available && !sysFallback.notFound) return sysFallback.result
+    return { enabled: false, supported: false, mode: 'systemd', reason: 'systemd unavailable' }
   }
 
   return { enabled: false, supported: false, mode: effectiveMode }

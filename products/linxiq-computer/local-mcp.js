@@ -14,8 +14,9 @@
  * the first reuse them. The tool list follows the devices online; changes send tools/list_changed.
  */
 import { readFileSync, writeFileSync, renameSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { delimiter, isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { retiredToolMessage, validateToolArguments } from './mcp-validate.js'
 import { MCP_PROTOCOL_VERSION } from './mcp.js'
 import { callAgentTool, describeAgentTool } from './agent-decision.js'
 import { LINK_CANVAS } from './canvas.js'
@@ -67,8 +68,9 @@ const LOOKUP_BUDGET_MS = 1_500
 const DEVICE_LIST_TIMEOUT_MS = 2_600
 /** What a computer says changed is looked at this much later: several changes come together (a plugin starts, then its tools). */
 const CHANGED_MS = 250
-/** Never ask the Server for the device list more often than this, even when asked to refresh (it rate-limits). */
+/** Never ask the Server for the device list more often than this on passive calls; explicit refresh:true uses 1 s. */
 const LOOKUP_GAP_MS = 5_000
+const FORCE_LOOKUP_GAP_MS = 1_000
 /** Resources (or templates) listed of one plugin, at most. */
 const MAX_LISTED = 5_000
 /** And in so many pages: one that always names another page would have no end. */
@@ -289,8 +291,20 @@ const newer = (a, b) => {
  * run_steps observation) and the window list in an older shape (_legacy_windows). The device keeps them for
  * DSH's decision services; here the copies the text already carries are dropped, which halves a read.
  */
+function sniffImageMime(dataBase64, fallback) {
+  if (typeof dataBase64 !== 'string') return fallback
+  if (dataBase64.startsWith('iVBORw0KGgo')) return 'image/png'
+  if (dataBase64.startsWith('/9j/')) return 'image/jpeg'
+  if (dataBase64.startsWith('UklGR')) return 'image/webp'
+  return fallback
+}
+
 export function compactResult(content) {
   return (content ?? []).map(part => {
+    if (part?.type === 'image' && typeof part.data === 'string') {
+      const mimeType = sniffImageMime(part.data, part.mimeType)
+      return mimeType && mimeType !== part.mimeType ? { ...part, mimeType } : part
+    }
     if (part?.type !== 'text' || !part.text?.startsWith('{')) return part
     let value
     try { value = JSON.parse(part.text) } catch { return part }
@@ -443,8 +457,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   const cacheFile = controller.home ? join(controller.home, 'mcp-catalog.json') : null
   const warm = sharedCache?.get?.()
   let catalog = warm
-    ? { at: 0, devices: structuredClone(warm.devices), tools: new Map([...warm.tools].map(([k, v]) => [k, structuredClone(v)])) }
-    : (cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() })
+    ? { at: 0, devices: structuredClone(warm.devices), tools: new Map([...warm.tools].map(([k, v]) => [k, structuredClone(v)])), unreachable: [] }
+    : (cacheFile ? { ...readCatalog(cacheFile), unreachable: [] } : { at: 0, devices: [], tools: new Map(), unreachable: [] })
   let sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0, listing = null
   const mergeListeners = new Set()
   let pendingDescribes = new Set()
@@ -453,6 +467,23 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   const hasPendingPlugins = () => catalog.devices.some(d => !d.browser && (d.describe?.connectors ?? []).some(c => c.pending))
   const isSettling = () => pendingDescribes.size > 0 || pendingTools > 0 || pendingBehind || hasPendingPlugins()
   const notifyMergeListeners = () => { for (const notify of mergeListeners) { try { notify() } catch {} } }
+  const discoveryMeta = () => {
+    const pendingDeviceCount = pendingDescribes.size
+    const pendingPluginDevices = catalog.devices
+      .filter(d => !d.browser && (d.describe?.connectors ?? []).some(c => c.pending))
+      .map(d => d.name)
+    const unreachableDevices = (catalog.unreachable ?? []).map(({ name, deviceId, platform, reason }) => ({ name, deviceId, platform, reason }))
+    const complete = !inflight && !isSettling() && unreachableDevices.length === 0 && !lastError
+    if (complete) return null
+    return {
+      complete: false,
+      ...(pendingDeviceCount ? { pendingDeviceCount } : {}),
+      ...(pendingPluginDevices.length ? { pendingPluginDevices } : {}),
+      ...(unreachableDevices.length ? { unreachableDevices } : {}),
+      ...(lastError ? { error: lastError.message } : {}),
+      retryHint: 'Device or plugin tool discovery is incomplete; call link_devices with refresh:true or re-list tools after notifications/tools/list_changed.',
+    }
+  }
   // Jev enhancement is retired in Linxiq 1.0 (§2.2.B).
   const jevOn = () => false
   /** The computer to read the 做法库 from: the Agent's own when it keeps one, else the online one with the most flows. */
@@ -472,10 +503,21 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   // What this server asks of the Agent's app (only where its workspace is), by request id.
   const answers = new Map()
   let hasRoots = false, roots = null
-  /** The folders the Agent's app opened (MCP roots), asked once and again after it says they changed; none when it names none. */
+  /** The folders the Agent's app opened (MCP roots) merged with explicit local opt-in roots (`settings.mcpAllowedRoots` / `LINXIQ_MCP_ROOTS`). */
+  function configuredAllowedRoots() {
+    const fromCtrl = typeof controller.allowedRoots === 'function' ? controller.allowedRoots() : controller.allowedRoots
+    const fromEnv = typeof process.env.LINXIQ_MCP_ROOTS === 'string' && process.env.LINXIQ_MCP_ROOTS.trim()
+      ? process.env.LINXIQ_MCP_ROOTS.split(delimiter)
+      : []
+    const combined = [...(Array.isArray(fromCtrl) ? fromCtrl : []), ...fromEnv]
+      .map(p => String(p ?? '').trim())
+      .filter(p => p && isAbsolute(p))
+    return [...new Set(combined)]
+  }
   function workspace() {
-    if (!hasRoots) return Promise.resolve([])
-    return roots ??= new Promise(resolve => {
+    const extra = configuredAllowedRoots()
+    if (!hasRoots) return Promise.resolve(extra)
+    return (roots ??= new Promise(resolve => {
       const id = `linxiq-${randomUUID()}`, done = message => { clearTimeout(timer); answers.delete(id); resolve(message?.result?.roots) }
       const timer = setTimeout(done, ROOTS_WAIT_MS)
       answers.set(id, done)
@@ -483,7 +525,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }).then(list => {
       if (!Array.isArray(list)) { roots = null; return [] }
       return list.flatMap(root => { try { return [fileURLToPath(root.uri)] } catch { return [] } })
-    })
+    })).then(mcpRoots => extra.length ? [...new Set([...mcpRoots, ...extra])] : mcpRoots)
   }
   // Tool calls in flight by the Agent's request id, for notifications/cancelled.
   const calls = new Map()
@@ -542,8 +584,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
 
   /** Online linxiq runtimes, their connectors and each connector tool's schema; one lookup at a time. */
   function discover(force = false) {
-    if (!force && Date.now() - catalog.at < DISCOVERY_TTL_MS) return Promise.resolve(catalog)
-    if (Date.now() - lastLookup < LOOKUP_GAP_MS) {
+    if (!force && Date.now() - catalog.at < DISCOVERY_TTL_MS && !(catalog.unreachable?.length)) return Promise.resolve(catalog)
+    const minGap = force ? FORCE_LOOKUP_GAP_MS : LOOKUP_GAP_MS
+    if (Date.now() - lastLookup < minGap) {
       if (inflight) return inflight
       const pendingIds = [...new Set(catalog.devices
         .filter(d => !d.browser && (d.describe?.connectors ?? []).some(c => c.pending))
@@ -555,7 +598,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     lastLookup = Date.now()
     // The last failure (not signed in, the Server unreachable) is told when there is nothing else to show.
-    inflight ??= lookup().then(found => { lastError = null; return found }, error => {
+    inflight ??= lookup(force).then(found => { lastError = null; return found }, error => {
       lastError = error
       catalog = { ...catalog, devices: catalog.devices.map(withoutPluginConnectors),
         tools: new Map([...catalog.tools].filter(([, entry]) => !entry.routes)), rejected: new Map() }
@@ -584,7 +627,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
    * and one still connecting (a relay-only network, a link falling back) keeps what it said and offered last time.
    * Its answers, when they come, are merged in behind and the Agent is told the tools changed.
    */
-  async function lookup() {
+  async function lookup(force = false) {
     const deadline = Date.now() + LOOKUP_BUDGET_MS, mine = ++lookups
     pendingDescribes = new Set()
     pendingTools = 0
@@ -596,7 +639,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     const asked = new Map()   // device name → 'fallback' | 'described'
     const askGen = new Map()  // device name → monotonic counter so a slow fallback cannot overwrite a real describe
     const describedIds = new Set()
-    let current = null // the list given ({ devices, results, known, looked }), for answers merged in behind
+    const unreachable = new Map() // deviceId → { deviceId, name, platform, reason } for online devices whose describe failed without cache
+    let current = null // the list given ({ devices, results, known, looked, unreachable }), for answers merged in behind
     /** The computer was asked again since (lookAgain): this answer is the older one. */
     const outdated = deviceId => current?.looked.has(deviceId) === true
     const pending = []
@@ -634,10 +678,11 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     const deadlineFailure = new Promise((_, reject) => {
       timer = setTimeout(() => reject(Object.assign(new Error('设备列表刷新超时，正在等待重新连接'), { code: 'DEVICE_LIST_TIMEOUT' })), DEVICE_LIST_TIMEOUT_MS)
     })
-    const rawListed = await Promise.race([controller.devices({ describe: true, describeTimeoutMs: Math.max(250, deadline - Date.now()),
+    const rawListed = await Promise.race([controller.devices({ describe: true, describeTimeoutMs: Math.max(250, deadline - Date.now()), forceRefresh: force,
       onDescribed: described => {
         if (mine !== lookups || outdated(described.deviceId)) return
         describedIds.add(described.deviceId)
+        unreachable.delete(described.deviceId)
         if (described.describe?.product !== 'linxiq') {
           pendingDescribes.delete(described.deviceId)
           if (current) behind()
@@ -661,8 +706,23 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     if (mine === lookups) {
       for (const device of rawListed) {
         if (device.online !== false && !device.harnessVersion && !device.describe && !describedIds.has(device.deviceId)) {
-          pendingDescribes.add(device.deviceId)
+          const isTimeout = !device.describeError || /did not describe itself in time/i.test(String(device.describeError))
+          if (isTimeout) {
+            pendingDescribes.add(device.deviceId)
+            // Guard against a background describe that never calls onDescribed (e.g. rejects later).
+            setTimeout(() => {
+              if (mine === lookups && pendingDescribes.delete(device.deviceId) && current) behind()
+            }, 8_000).unref?.()
+          }
           fallbackIds.add(device.deviceId)
+          if (!known.get(device.deviceId)?.describe) {
+            unreachable.set(device.deviceId, {
+              deviceId: device.deviceId,
+              name: device.name,
+              platform: device.platform,
+              reason: device.describeError || 'did not describe in time',
+            })
+          }
         }
       }
     }
@@ -676,7 +736,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     for (const device of devices) ask(device, fallbackIds.has(device.deviceId) ? 'fallback' : 'described')
     const left = deadline - Date.now()
     if (left > 0) await Promise.race([Promise.all(pending), new Promise(resolve => setTimeout(resolve, left).unref?.())])
-    listing = current = { devices, results, known, looked: new Set() }
+    listing = current = { devices, results, known, looked: new Set(), unreachable }
     return merge(current)
   }
 
@@ -726,7 +786,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   }))
 
   /** The catalog from the devices and the tool lists in so far; a device without its lists keeps the tools it had. */
-  function merge({ devices, results, known }) {
+  function merge({ devices, results, known, unreachable }) {
     const tools = new Map()
     const lists = []
     for (const device of devices.filter(device => !device.closed)) for (const connector of device.describe.connectors ?? []) {
@@ -800,11 +860,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         return offered.length || (isPlugin(route) && connector.resources) ? [{ ...connector, tools: offered }] : []
       }) } }))
     const settling = hasPendingPlugins || pendingDescribes.size > 0 || pendingTools > 0 || pendingBehind
-    catalog = { at: settling ? 0 : Date.now(), devices: described, tools, rejected: plugins.rejected }
+    const unreachableList = unreachable ? [...unreachable.values()] : []
+    catalog = { at: (settling || unreachableList.length > 0) ? 0 : Date.now(), devices: described, tools, rejected: plugins.rejected, unreachable: unreachableList }
     if (cacheFile) writeCatalog(cacheFile, catalog)
     // Never overwrite the daemon-wide warm cache with a degraded snapshot while online devices are still
     // describing or plugin tool lists are still in-flight (prevents stripping verified plugin tools across sessions).
-    if (sharedCache?.set && !settling && (described.length > 0 || tools.size > 0)) {
+    if (sharedCache?.set && !settling && unreachableList.length === 0 && (described.length > 0 || tools.size > 0)) {
       sharedCache.set({ at: Date.now(), devices: structuredClone(described), tools: new Map([...tools].map(([k, v]) => [k, structuredClone(v)])) })
     }
     notifyMergeListeners()
@@ -816,8 +877,11 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   function listTools() {
     // Consent and host connector discovery can race on a cold start. The local
     // declaration stays discoverable. Calls still check the selected host and grant.
+    const incomplete = discoveryMeta()
+    const devicesDesc = 'List account, team-shared, and assist devices and their connectors (computer, browser as <computer>/<browser>, plugins). Pass a device name to link_* tools.'
+      + (incomplete ? ' [WARNING: Initial discovery is still in progress or partial — call link_devices with refresh:true or re-list tools after notifications/tools/list_changed.]' : '')
     return [
-      { name: `${PREFIX}devices`, description: 'List the devices of the linxiq account and the connectors each offers: computer on a linxiq computer, and browser on each of its browsers with the linxiq extension, named <computer>/<browser> (example-pc/Edge). Pass a device name to the other link_* tools.', inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Look again now instead of using the list from the last 30 seconds.' }, email: { type: 'string', description: 'Only while this Agent is not signed in: the email of the person\'s linxiq account. The link to allow the sign-in is mailed there, and they allow it from their mailbox.' } }, additionalProperties: false } },
+      { name: `${PREFIX}devices`, description: devicesDesc, inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Re-query live devices and connectors now.' }, email: { type: 'string', description: 'Only when unsigned: account email to send browser sign-in link.' } }, additionalProperties: false } },
       ...(controller.assist ? [ASSIST_TOOL] : []),
       ...(controller.browserProfiles ? [BROWSER_PROFILES_TOOL] : []),
       ...(controller.proxies ? [PROXIES_TOOL] : []),
@@ -1139,7 +1203,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   async function callSecrets(args, signal) {
     const fail = text => ({ content: [{ type: 'text', text }], isError: true })
     const { action, device, ...rest } = args
-    if (!['list', 'propose', 'request', 'run'].includes(action)) return fail('action is list, propose, request or run')
+    if (!['status', 'list', 'propose', 'request', 'run'].includes(action)) return fail('action is status, list, propose, request or run')
     const { devices } = await discover().catch(() => catalog)
     const open = devices.filter(item => !item.browser && item.online !== false && item.describe?.product === 'linxiq' && item.describe?.vault?.open)
     let target
@@ -1284,8 +1348,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       return { content: [{ type: 'text', text: copiedText(done, action === 'send' ? `Copied to ${target.name}` : `Copied from ${target.name}`) }] }
     } catch (error) {
       if (error.code !== 'OUTSIDE_WORKSPACE') throw error
-      return fail([`Nothing was copied: ${error.message}. linxiq runs outside the sandbox you may be in, so by itself it copies only files inside the folders your app opened, and nothing hidden there.`,
-        `For any other file, run this in your own shell, where it may do just what you may (in the background for a big file):\n${copyCommand({ action, local, path, overwrite: overwrite === true, device: target.name ?? target.deviceId, command: controller.command, as: controller.agentName })}`].join('\n'))
+      return fail([`Nothing was copied: ${error.message}. linxiq runs outside the sandbox you may be in, so by itself it copies only files inside the folders your app opened (MCP roots) or explicitly configured local roots (LINXIQ_MCP_ROOTS / settings.mcpAllowedRoots), and nothing hidden there.`,
+        `For any other file, run this in your own shell, where it may do just what you may (in the background for a big file):\n${copyCommand({ action, local, path, overwrite: overwrite === true, device: target.name ?? target.deviceId, command: controller.command })}`].join('\n'))
     }
   }
 
@@ -1367,6 +1431,11 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
 
   async function callTool(name, args = {}, signal, context, progress, callId) {
     const confirming = handed.size || read.size ? confirmEvents() : undefined
+    const declaredTool = listTools().find(t => t.name === name)
+    if (declaredTool?.inputSchema) {
+      const check = validateToolArguments(name, declaredTool.inputSchema, args)
+      if (!check.ok) return oneText(`[INVALID_ARGUMENTS] ${check.error}`, true)
+    }
     if (name === PREVIEW && preview) {
       if (typeof args.device !== 'string' || !args.device) throw new Error('请指定要预览的电脑')
       const device = await controller.resolve(args.device)
@@ -1452,9 +1521,13 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       }
       // 1.0 has no independent account notebook. Cloud-drive AGENTS.md is injected by mcp-gateway.js.
       const purpose = {}
+      const unreachableList = catalog.unreachable ?? []
+      const hasPlugins = devices.some(d => !d.browser && (d.describe?.connectors ?? []).some(c => isPlugin(c.type) && c.tools?.length))
+      const onlineHereCount = masterId ? devices.filter(d => !d.browser && d.online !== false && d.describe?.machineId === masterId).length : 0
       const text = devices.length
         ? devices.map(device => {
-          const line = `${device.name} (${!device.browser && device.ownName ? `原名 ${device.ownName}, ` : ''}${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.pending && !c.tools.length ? 'discovering… retry link_devices with refresh:true' : c.tools.join(', ')}]`).join(' ')}`
+          const isThisDevice = Boolean(!device.browser && masterId && device.describe?.machineId === masterId)
+          const line = `${device.name} (${isThisDevice ? 'this device, ' : ''}${!device.browser && device.ownName ? `原名 ${device.ownName}, ` : ''}${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.pending && !c.tools.length ? 'discovering… retry link_devices with refresh:true' : c.tools.join(', ')}]`).join(' ')}`
           const system = !device.browser && systemLine(device.describe.system)
           const kind = device.browser ? 'browser' : 'computer', uses = purpose[`${kind}:${device.name}`] ?? purpose[`${kind}:${device.ownName}`] ?? []
           // Web services published from this computer (the service workbench): open only signed in to linxiq.
@@ -1464,10 +1537,20 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           return [line, ...(system ? [`  system: ${system}`] : []), ...(problems ? [problems] : []), ...uses.map(use => `  用途：${use}`),
             ...published.map(service => `  service: ${service.name} → ${service.url} (${service.status})`)].join('\n')
         }).join('\n')
-        : 'No linxiq device is online in this account.'
+        : (unreachableList.length ? 'No linxiq device has described itself yet.' : 'No linxiq device is online in this account.')
+      const unreachableText = unreachableList.length
+        ? `\nWarning: ${unreachableList.length} online device(s) did not complete describe (retrying in background; call link_devices with refresh:true in a moment):\n`
+          + unreachableList.map(d => `- ${d.name} [${d.platform}] — online, describe failed: ${d.reason}`).join('\n')
+        : ''
+      const dupText = onlineHereCount > 1
+        ? `\nNote: ${onlineHereCount} online device records match this host (machineId). You can remove stale duplicate entries in Devices settings.`
+        : ''
+      const pluginHint = hasPlugins
+        ? `\nNote: invoke plugin tools in MCP with the "${PREFIX}" prefix (e.g. plugin:wechat[wechat_send] -> ${PREFIX}wechat_send).`
+        : ''
       const library = flowsSource(devices)?.describe?.flows
       const flowsText = library?.count ? `\n做法库 (the account's flows, ${library.count}; ${FLOWS} list, then run instead of doing them step by step): ${library.flows.map(item => `${item.name} (${item.sites.join(', ')})`).join('; ')}` : ''
-      return { content: [{ type: 'text', text: `${text}${flowsText}` }] }
+      return { content: [{ type: 'text', text: `${text}${unreachableText}${dupText}${pluginHint}${flowsText}` }] }
     }
     if (name === AGENT_TOOL.name && (controller.agents || controller.agentsElsewhere)) {
       const isHere = item => !!masterId && item?.describe?.machineId === masterId
@@ -1586,8 +1669,20 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         },
       }
     }
-    if (!name.startsWith(PREFIX)) throw new Error(`Unknown tool ${name}`)
+    if (!name.startsWith(PREFIX)) {
+      const retired = retiredToolMessage(name)
+      if (retired) return oneText(`[RETIRED_TOOL] ${retired}`, true)
+      throw new Error(`Unknown tool ${name}`)
+    }
+    if (name === AGENT_TOOL.name && !(controller.agents || controller.agentsElsewhere)) {
+      const retired = retiredToolMessage(name)
+      if (retired) return oneText(`[RETIRED_TOOL] ${retired}`, true)
+    }
     let toolName = name.slice(PREFIX.length), drawn
+    if (!Object.hasOwn(CONNECTOR_OF, toolName) && toolName !== 'canvas' && !catalog.tools.has(toolName)) {
+      const retired = retiredToolMessage(name)
+      if (retired) return oneText(`[RETIRED_TOOL] ${retired}`, true)
+    }
     if (name === CANVAS) {
       drawn = await canvasPlace(args, signal)
       if (drawn.reply) return drawn.reply
@@ -1880,7 +1975,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         clientConversation = conversationInfo(params._meta?.['linxiq.com/conversation'])
         // Jev may come on now (a key the service accepts, agent-jev.js): the tools then offer intent and goals.
         if (jev) void jev.check().then(toolsChanged, () => {})
-        const instructions = 'linxiq: operate the computers and browsers of the account through this gateway. Call link_devices first and use the returned device names and current capabilities. User rules come from cloud-drive AGENTS.md and the gateway context, not a separate account notebook. The current linxiq skill has the full guide.'
+        const instructions = 'linxiq: operate the computers and browsers of the account through this gateway. Call link_devices first and use the returned device names and current capabilities. User rules come from cloud-drive AGENTS.md and the gateway context, not a separate account notebook. Retired in 1.0 (do not call): link_agent, link_vault, link_env, link_conventions, link_wechat_watch, link_ssh. The current linxiq skill has the full guide.'
           + (controller.assist ? ' To help someone else, link_assist connects once with the device code and password (or the assist code) the user gives you.' : '')
           + (preview ? ` 开始桌面操作前调用 link_preview：返回本地预览地址时，${agentId === 'codex' ? '用 Codex 桌面端的内置浏览器' : '在你自己的浏览器面板里'}打开并复用同一个标签页，否则把链接给用户。做完了或用户让你停下时，用 link_preview 的 close: true 结束它。` : '')
         return write({ jsonrpc: '2.0', id, result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: true }, ...(controller.resources ? { resources: { subscribe: true, listChanged: true } } : {}) }, serverInfo: { name: 'linxiq', version }, instructions } })
@@ -1899,19 +1994,20 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           const wait = new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline() - Date.now())) })
           try { await Promise.race([looking, wait]) } finally { clearTimeout(timer) }
           const left = deadline() - Date.now()
-          if (sent === null && left > 50 && (!catalog.tools.size || isSettling())) {
+          if (sent === null && left > 50 && (inflight || isSettling())) {
             await new Promise(resolve => {
               let done = false
               const finish = () => { if (done) return; done = true; clearTimeout(t); mergeListeners.delete(onMerge); resolve() }
-              const onMerge = () => { if (catalog.tools.size > 0 && !isSettling()) finish() }
+              const onMerge = () => { if (!inflight && !isSettling()) finish() }
               const t = setTimeout(finish, left)
               mergeListeners.add(onMerge)
             })
           }
         }
         const tools = listTools()
+        const meta = discoveryMeta()
         sent = structuredClone(signatureOf(tools))
-        return write({ jsonrpc: '2.0', id, result: { tools } })
+        return write({ jsonrpc: '2.0', id, result: { tools, ...(meta ? { _meta: { 'linxiq.com/discovery': meta } } : {}) } })
       }
       if (method === 'tools/call') {
         const cancel = new AbortController()

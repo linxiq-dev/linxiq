@@ -32,6 +32,8 @@ const WS_HIGH_WATER_BYTES = 512 * 1024
 export const WORKBENCH_LIMITS = Object.freeze({ streams: 24, service: 6, visitor: 4, publishers: 8 })
 
 const RETRY_MS = [500, 1500, 5000, 15_000, 30_000]
+const DEFAULT_PING_MS = 20_000
+const DEFAULT_IDLE_MS = 45_000
 const AUTH_CLOSE_CODES = new Set([1008, 4001, 4003])
 const MAX_WS_HEAD_BYTES = 32 * 1024
 const HOP_HTTP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host'])
@@ -119,6 +121,10 @@ export function parseWorkbenchMessage(bytes, { maxWindow = WORKBENCH_WINDOW } = 
     case 'end':
     case 'cancel':
       if (!onlyKeys(msg, ['t', 'id']) || !isUint32(msg.id)) throw new TypeError(`Invalid ${msg.t} frame`)
+      return msg
+    case 'ping':
+    case 'pong':
+      if (!onlyKeys(msg, ['t', 'ts']) || (msg.ts !== undefined && !isPosInt(msg.ts))) throw new TypeError(`Invalid ${msg.t} frame`)
       return msg
     case 'rtc.offer':
       if (!onlyKeys(msg, ['t', 'id', 'service', 'host', 'version', 'user', 'expiresAt', 'sdp', 'candidates']) ||
@@ -253,6 +259,8 @@ export function createWorkbenchChannel({
   timing = {},
 }) {
   const retries = Array.isArray(timing.retryMs) && timing.retryMs.length ? timing.retryMs : RETRY_MS
+  const pingMs = Number.isInteger(timing.pingMs) && timing.pingMs > 0 ? timing.pingMs : DEFAULT_PING_MS
+  const idleMs = Number.isInteger(timing.idleMs) && timing.idleMs > 0 ? timing.idleMs : DEFAULT_IDLE_MS
   const localAgent = new HttpAgent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 15_000 })
   let socket, stopped = true, connected = false, ready = false, timer, failures = 0, lastError = ''
   let activeUrl = typeof url === 'function' ? url() : url
@@ -265,9 +273,52 @@ export function createWorkbenchChannel({
   let activeQueueCap = WORKBENCH_QUEUE
   let queuedBytes = 0
   let flushTimer = null
+  let heartbeatTimer = null
+  let closeFallbackTimer = null
+  let lastInboundAt = 0
+  let lastPingSentAt = 0
   let rrCursor = 0
   /** Active streams by uint32 id. */
   const streams = new Map()
+
+  function stopHeartbeat() {
+    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null }
+    if (closeFallbackTimer) { clearTimeout(closeFallbackTimer); closeFallbackTimer = null }
+  }
+
+  function startHeartbeat(current) {
+    stopHeartbeat()
+    if (negotiatedVersion < WORKBENCH_VERSION_V2) return
+    const checkMs = Math.max(25, Math.min(5_000, Math.floor(Math.min(pingMs, idleMs) / 2)))
+    heartbeatTimer = setInterval(() => {
+      if (current !== socket || !ready) { stopHeartbeat(); return }
+      const now = Date.now()
+      if (lastInboundAt && now - lastInboundAt >= idleMs) {
+        log(`services: workbench channel silent for ${now - lastInboundAt}ms; reconnecting`)
+        lastError = 'heartbeat timeout'
+        stopHeartbeat()
+        try { current.close(1012, 'heartbeat timeout') } catch { /* ignore */ }
+        // Half-open TCP sockets may never deliver onclose; force local teardown and reconnect.
+        const fallbackWait = Math.max(100, Math.min(2_000, Math.floor(idleMs / 2)))
+        closeFallbackTimer = setTimeout(() => {
+          closeFallbackTimer = null
+          if (current !== socket) return
+          socket = undefined
+          ready = false
+          connected = false
+          cancelAll(false)
+          if (!stopped) scheduleReconnect()
+        }, fallbackWait)
+        closeFallbackTimer.unref?.()
+        return
+      }
+      if (now - lastPingSentAt >= pingMs) {
+        lastPingSentAt = now
+        sendJson({ t: 'ping', ts: now })
+      }
+    }, checkMs)
+    heartbeatTimer.unref?.()
+  }
 
   function sendJson(msg) {
     if (!socket || socket.readyState !== 1) return false
@@ -660,6 +711,8 @@ export function createWorkbenchChannel({
       failures = 0
       forceFreshTicket = false
       lastError = ''
+      lastInboundAt = Date.now()
+      lastPingSentAt = lastInboundAt
       if (msg.v === WORKBENCH_VERSION_V2) {
         negotiatedVersion = WORKBENCH_VERSION_V2
         activeChunk = msg.chunk ?? WORKBENCH_V2_CHUNK
@@ -667,17 +720,24 @@ export function createWorkbenchChannel({
         activeInitialWindow = Math.min(WORKBENCH_V2_INITIAL_WINDOW, activeMaxWindow)
         activeQueueCap = WORKBENCH_V2_QUEUE
         preferV1Fallback = false
+        startHeartbeat(socket)
       } else {
         negotiatedVersion = WORKBENCH_VERSION
         activeChunk = WORKBENCH_CHUNK
         activeMaxWindow = WORKBENCH_WINDOW
         activeInitialWindow = WORKBENCH_WINDOW
         activeQueueCap = WORKBENCH_QUEUE
+        stopHeartbeat()
       }
       log(`services: workbench channel ready v${negotiatedVersion} (chunk=${activeChunk}, window=${activeMaxWindow}, ${activeUrl})`)
       return
     }
     if (!ready) return
+    if (msg.t === 'ping') {
+      sendJson({ t: 'pong', ...(msg.ts !== undefined ? { ts: msg.ts } : {}) })
+      return
+    }
+    if (msg.t === 'pong') return
 
     if (msg.t === 'open') {
       const port = gatewayPort()
@@ -781,6 +841,7 @@ export function createWorkbenchChannel({
     }
     current.onmessage = event => {
       if (current !== socket) return
+      lastInboundAt = Date.now()
       const payload = event?.data ?? event
       if (payload && typeof payload.arrayBuffer === 'function') {
         void payload.arrayBuffer().then(buf => { if (current === socket) handleMessage(buf) }).catch(() => {})
@@ -794,6 +855,7 @@ export function createWorkbenchChannel({
     }
     current.onclose = event => {
       if (current !== socket) return
+      stopHeartbeat()
       const wasReady = ready
       socket = undefined
       ready = false
@@ -829,6 +891,7 @@ export function createWorkbenchChannel({
     },
     stop() {
       stopped = true
+      stopHeartbeat()
       clearTimeout(timer); timer = undefined
       cancelAll(false)
       const current = socket
@@ -847,6 +910,7 @@ export function createWorkbenchChannel({
       chunk: activeChunk,
       activeStreams: streams.size,
       queuedBytes,
+      ...(lastInboundAt ? { lastInboundAt } : {}),
       ...(lastError ? { last: lastError } : {}),
     }),
   }

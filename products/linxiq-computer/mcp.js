@@ -18,8 +18,19 @@ const rpcResult = (id, result) => ({ jsonrpc: '2.0', id, result })
 /** What one result may carry: the encrypted channel takes 4 MB per message, with room for the envelope. */
 export const MAX_RESULT_BYTES = 3_800_000
 
+function sniffBase64Mime(dataBase64, fallback) {
+  if (typeof dataBase64 !== 'string') return fallback
+  if (dataBase64.startsWith('iVBORw0KGgo')) return 'image/png'
+  if (dataBase64.startsWith('/9j/')) return 'image/jpeg'
+  if (dataBase64.startsWith('UklGR')) return 'image/webp'
+  return fallback
+}
+
 export function toolContent(value) {
-  const images = (Array.isArray(value?.images) ? value.images : []).map(compactImage)
+  const images = (Array.isArray(value?.images) ? value.images : []).map(compactImage).map(image => {
+    const mediaType = sniffBase64Mime(image?.dataBase64, image?.mediaType)
+    return mediaType && mediaType !== image?.mediaType ? { ...image, mediaType } : image
+  })
   const imageBytes = images.reduce((sum, image) => sum + (image.dataBase64?.length ?? 0), 0)
   if (imageBytes + (value?.text?.length ?? 0) > MAX_RESULT_BYTES) {
     // Sent as is it would fail on the channel with a generic error; say how to get a smaller one.

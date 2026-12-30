@@ -39,7 +39,8 @@ export const FILE_PIECE_BYTES = 1_048_576
 export async function localFileOperation(request = {}) {
   if (PART_ACTIONS.has(request.action)) return partOperation(request)
   const { action, path, data, encoding = 'utf8', overwrite = false, offset, length, append = false } = request
-  if (typeof path !== 'string' || !path || path.includes('\0') || !['list', 'read', 'write', 'stat', 'mkdir'].includes(action)) throw new Error('Supply a file operation and path')
+  if (!['list', 'read', 'write', 'stat', 'mkdir'].includes(action)) throw new Error(`Invalid file action "${action ?? ''}". Use list, stat, read, write, or mkdir (or send/fetch via link_files).`)
+  if (typeof path !== 'string' || !path || path.includes('\0')) throw new Error(`path is required for file action "${action}".`)
   const file = resolve(path)
   if (action === 'list') { const entries = await readdir(file, { withFileTypes: true }); return { path: file, entries: entries.slice(0, 1000).map(e => ({ name: e.name, directory: e.isDirectory(), symlink: e.isSymbolicLink() })), truncated: entries.length > 1000 } }
   if (action === 'stat') { const s = await stat(file); return { path: file, directory: s.isDirectory(), bytes: s.size, modifiedAt: s.mtimeMs } }
@@ -84,7 +85,7 @@ export async function localFileOperation(request = {}) {
 export async function deviceOperation(op, args = {}, { signal } = {}) {
   if (!args || Array.isArray(args) || typeof args !== 'object') throw new Error('Invalid device arguments')
   const drivers = managedDeviceDrivers()
-  if (op === 'health') return { version: 1, name: hostname(), platform: platform(), capabilities: { exec: true, files: true, desktop: !!drivers.desktop }, drivers: { desktop: drivers.desktopVersion ?? null } }
+  if (op === 'health') return { version: 1, name: process.env.LINXIQ_DEVICE_NAME || hostname(), platform: platform(), capabilities: { exec: true, files: true, desktop: !!drivers.desktop }, drivers: { desktop: drivers.desktopVersion ?? null } }
   if (op === 'exec') return executeCommand(args, { signal })
   if (op === 'files') return fileOperation(args)
   if (op === 'video') return videoOperation(args, { signal })

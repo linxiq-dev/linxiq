@@ -239,5 +239,5 @@ test('link_files send and fetch: inside the folders the app opened, progress tol
 })
 
 test('the command is one a shell takes as it is', { skip: process.platform === 'win32' && 'quoted for PowerShell there' }, () => {
-  assert.equal(copyCommand({ action: 'fetch', local: "/Users/me/it's here", path: 'C:\\a b.txt', device: 'TOWER-PC', as: 'codex', overwrite: true }), `linxiq files get 'TOWER-PC' 'C:\\a b.txt' '/Users/me/it'\\''s here' --as codex --overwrite`)
+  assert.equal(copyCommand({ action: 'fetch', local: "/Users/me/it's here", path: 'C:\\a b.txt', device: 'TOWER-PC', as: 'codex', overwrite: true }), `linxiq files fetch 'TOWER-PC:C:\\a b.txt' '/Users/me/it'\\''s here' --overwrite`)
 })

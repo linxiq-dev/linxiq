@@ -146,6 +146,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
           directMode: found.directMode ?? 'opt_in', directPaths: found.directPaths ?? [],
           active: found.status === 'active' && (found.localPort === undefined || item.localPort === undefined || found.localPort === item.localPort) }
       }
+      if (!remote.size && items.some(item => item.id === id)) void syncFromServer()
       return undefined
     },
     log,
@@ -220,12 +221,36 @@ export function createServices({ home, direct, server, account, token, deviceId:
     return publisher
   }
 
-  /** Local gateway, then the outbound publisher WSS channel authenticated by the DeviceToken. */
+  function seedRemoteFromDisk() {
+    for (const item of items) {
+      if (!item.id || !item.host || remote.has(item.key)) continue
+      remote.set(item.key, {
+        id: item.id,
+        key: item.key,
+        slug: item.slug,
+        host: item.host,
+        localPort: item.localPort,
+        url: item.url,
+        version: item.version ?? 1,
+        directMode: 'opt_in',
+        directPaths: [],
+        status: item.paused ? 'paused' : 'active',
+        paused: Boolean(item.paused),
+        disabled: false,
+      })
+    }
+  }
+
+  /** Local gateway, initial route sync, then the outbound publisher WSS channel authenticated by the DeviceToken. */
   function ensure() {
     return starting ??= (async () => {
       await gateway.listen()
       if (!publisher?.publisherUrl || !publisher?.assertionPublicKey) await refreshSite()
       else await refreshSite().catch(error => log(`services: site refresh: ${error.message}`))
+      if (items.length) {
+        await syncFromServer({ wait: 5_000 })
+        if (!remote.size) seedRemoteFromDisk()
+      }
       openChannel()
       startLoops()
     })().finally(() => { starting = undefined })
@@ -322,12 +347,12 @@ export function createServices({ home, direct, server, account, token, deviceId:
     if (JSON.stringify(items) !== beforeJson) save()
   }
 
-  async function syncFromServer() {
+  async function syncFromServer({ wait } = {}) {
     if (polling || closed) return
     polling = true
     try {
       const accountFile = loadedFrom
-      const list = await call('GET', '/api/v1/services')
+      const list = await call('GET', '/api/v1/services', undefined, wait ? { wait } : undefined)
       if (accountFile === files().list) applyRemote(list?.items ?? [])
     } catch (error) {
       if (!closed) log(`services: sync: ${error.message}`)
@@ -460,7 +485,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
       if (!dto || typeof dto.id !== 'string' || typeof dto.host !== 'string') throw fail('服务器返回的服务信息不完整', 'SERVICE_UNSUPPORTED')
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
       const prevTarget = item.target, prevPort = item.localPort
-      Object.assign(item, { name: dto.name ?? label, target, localPort: dto.localPort ?? localPort, id: dto.id, host: dto.host, url: dtoUrl(dto) ?? item.url, at: Date.now() })
+      Object.assign(item, { name: dto.name ?? label, target, localPort: dto.localPort ?? localPort, id: dto.id, host: dto.host, url: dtoUrl(dto) ?? item.url, version: dto.version ?? item.version ?? 1, at: Date.now() })
       if (prevTarget !== item.target && item.id) { gateway.revoke(item.id, Infinity); browserDirect.revoke(item.id, Infinity) }
       else if (prevPort && prevPort !== item.localPort) { gateway.revoke(item.id, Infinity); browserDirect.revoke(item.id, Infinity) }
       if (dto.slug) item.slug = dto.slug

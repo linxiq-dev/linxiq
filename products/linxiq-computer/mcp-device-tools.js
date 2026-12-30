@@ -1,6 +1,7 @@
 import { PassThrough } from 'node:stream'
 import { linesOf } from './lines.js'
 import { serveLocalMcp } from './local-mcp.js'
+import { retiredToolMessage } from './mcp-validate.js'
 
 const DEFAULT_ALLOWED_TOOLS = Object.freeze([
   'link_devices', 'link_computer', 'link_command', 'link_files', 'link_browser', 'link_browser_profiles',
@@ -111,11 +112,15 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     })
     const session = {
       request,
-      async list() {
+      async listWithMeta() {
         const listed = await request('tools/list', {})
         const tools = permittedTools(listed)
         lastToolNames = namesOf(tools)
         scheduleInitialRefresh()
+        return { tools, _meta: listed?._meta }
+      },
+      async list() {
+        const { tools } = await this.listWithMeta()
         return tools
       },
       requestFor(method, params, requestId) {
@@ -172,6 +177,9 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     return sessions.get(sessionId)
   }
   let daemonWarming = null
+  let daemonWarmRetryTimer = null
+  let closedAll = false
+  const WARM_RETRY_DELAYS_MS = [2_000, 5_000, 15_000]
   return {
     onNotification(listener) { listeners.add(listener); return () => listeners.delete(listener) },
     configure(sessionId, { clientName, capabilities } = {}) {
@@ -183,22 +191,47 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     warm(sessionId, agentLabel) {
       void get(sessionId, agentLabel).catch(() => {})
     },
-    /** Proactively populate warmCatalog in the background right after daemon startup so the first MCP session is instant. */
-    warmDaemon() {
-      if (daemonWarming || (warmCatalog && Date.now() - warmCatalog.at < 60_000)) return daemonWarming ?? Promise.resolve()
-      const sid = `__daemon_warm_${Date.now()}`
+    /** Proactively populate warmCatalog in the background right after daemon startup or reconnect, retrying with backoff until discovery settles. */
+    warmDaemon(attempt = 0) {
+      if (closedAll) return Promise.resolve()
+      if (daemonWarming || (attempt === 0 && warmCatalog && Date.now() - warmCatalog.at < 60_000)) return daemonWarming ?? Promise.resolve()
+      clearTimeout(daemonWarmRetryTimer); daemonWarmRetryTimer = null
+      const sid = `__daemon_warm_${Date.now()}_${attempt}`
+      let incomplete = false
       daemonWarming = (async () => {
         try {
           const session = await get(sid, 'daemon-warmup')
-          await session.list()
+          const res = await session.listWithMeta()
+          incomplete = res?._meta?.['linxiq.com/discovery']?.complete === false || (res?.tools?.length ?? 0) === 0
         } catch {
-          // Best-effort warmup; failures never affect daemon startup.
+          incomplete = true
         } finally {
           await this.closeSession(sid).catch(() => {})
           daemonWarming = null
+          if (!closedAll && incomplete && attempt < WARM_RETRY_DELAYS_MS.length) {
+            daemonWarmRetryTimer = setTimeout(() => {
+              daemonWarmRetryTimer = null
+              void this.warmDaemon(attempt + 1)
+            }, WARM_RETRY_DELAYS_MS[attempt])
+            daemonWarmRetryTimer.unref?.()
+          }
         }
       })()
       return daemonWarming
+    },
+    /** Called when the host control socket recovers from a silence/network disconnect: purge stale peer links & warm cache and re-discover. */
+    onControlReconnect() {
+      warmCatalog = null
+      clearTimeout(daemonWarmRetryTimer); daemonWarmRetryTimer = null
+      try { controller?.dropAll?.() } catch { /* ignore */ }
+      if (!closedAll) {
+        void this.warmDaemon(0)
+        for (const sid of sessions.keys()) {
+          for (const listener of listeners) {
+            try { listener(sid, { jsonrpc: '2.0', method: 'notifications/tools/list_changed', params: {} }) } catch {}
+          }
+        }
+      }
     },
     respond(sessionId, message) {
       const opening = sessions.get(sessionId)
@@ -208,12 +241,20 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       const opening = sessions.get(sessionId)
       if (opening) void opening.then(s => s.notify(method, params)).catch(() => {})
     },
+    async listWithMeta(sessionId, agentLabel) {
+      const session = await get(sessionId, agentLabel)
+      return session.listWithMeta()
+    },
     async list(sessionId, agentLabel) {
       const session = await get(sessionId, agentLabel)
       return session.list()
     },
+    isPermitted: permitted,
     async call(sessionId, agentLabel, name, args, { requestId } = {}) {
-      if (!permitted(name)) throw Object.assign(new Error(`Tool is not available in the 1.0 gateway: ${name}`), { code: 'METHOD_NOT_FOUND' })
+      if (!permitted(name)) {
+        const retired = retiredToolMessage(name)
+        throw Object.assign(new Error(retired ? `Tool ${name} is not available in the 1.0 gateway: ${retired}` : `Tool is not available in the 1.0 gateway: ${name}`), { code: 'METHOD_NOT_FOUND' })
+      }
       const session = await get(sessionId, agentLabel)
       return session.call(name, args, requestId)
     },
@@ -231,6 +272,12 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       sessions.delete(sessionId)
       if (opening) await (await opening.catch(() => null))?.close()
     },
-    async close() { warmCatalog = null; const ids = [...sessions.keys()]; await Promise.all(ids.map(id => this.closeSession(id))) },
+    async close() {
+      closedAll = true
+      clearTimeout(daemonWarmRetryTimer); daemonWarmRetryTimer = null
+      warmCatalog = null
+      const ids = [...sessions.keys()]
+      await Promise.all(ids.map(id => this.closeSession(id)))
+    },
   }
 }

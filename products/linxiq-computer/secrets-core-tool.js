@@ -186,7 +186,7 @@ export function createLinkSecretsCoreTool({ getStatus, listEntries, secretsOpera
         return textResult(await secretsOperation({ ...input, action: 'request' }, meta))
       }
 
-      throw fail('link_secrets 仅支持 status、list、request（op 或 action 指定）；Agent 不能新建、修改或删除密钥值，也不能修改环境变量')
+      throw fail('link_secrets 仅支持 status、list、request、run（及旧版 propose），用 op 或 action 指定；Agent 不能新建、修改或删除密钥值，也不能修改环境变量')
     },
   }
 }

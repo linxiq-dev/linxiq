@@ -18,6 +18,8 @@ export const STORAGE_TOOL_SCHEMA = {
     path: { type: 'string' },
     prefix: { type: 'string' },
     includeDeleted: { type: 'boolean' },
+    limit: { type: 'integer', minimum: 1, maximum: 500 },
+    offset: { type: 'integer', minimum: 0 },
     baseRev: { type: 'integer', minimum: 0 },
     content: { type: 'string' },
     text: { type: 'string' },
@@ -93,6 +95,13 @@ export function createLinkStorageCoreTool({ v1Drive }) {
       try {
         if (op === 'list') {
           out = await v1Drive({ op: 'list', prefix: args.prefix, ...(args.path ? { path: args.path } : {}), includeDeleted: args.includeDeleted === true })
+          if ((args.limit !== undefined || args.offset !== undefined) && Array.isArray(out?.items)) {
+            const total = out.items.length
+            const offset = Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0
+            const limit = Number.isInteger(args.limit) ? Math.max(1, Math.min(500, args.limit)) : total
+            const items = out.items.slice(offset, offset + limit)
+            out = { ...out, items, total, offset, limit, hasMore: offset + items.length < total }
+          }
         } else if (op === 'read') {
           out = await v1Drive({ op: 'read', path: args.path, ...(args.rev !== undefined ? { rev: args.rev } : {}) })
         } else if (op === 'write') {
@@ -160,14 +169,26 @@ export function createLinkStorageCoreTool({ v1Drive }) {
  *  - selfLabel()                      human label for `by`
  */
 export function createLinkServicesCoreTool(deps) {
-  const normalizeDto = s => ({
-    id: s.id, slug: s.slug, name: s.name, deviceId: s.deviceId,
-    ...(s.host ? { host: s.host } : {}),
-    url: s.url || (s.host ? `https://${s.host}` : undefined),
-    ...(s.localPort !== undefined ? { localPort: s.localPort } : {}),
-    entry: s.entry ?? '/',
-    status: s.status,
-  })
+  const normalizeDto = (s, localItem) => {
+    const publisherConnected = typeof s.publisherConnected === 'boolean' ? s.publisherConnected : null
+    let runtimeStatus
+    if (s.status === 'paused' || s.status === 'paused_by_plan') runtimeStatus = s.status
+    else if (localItem?.status === 'app-down') runtimeStatus = 'app-down'
+    else if (publisherConnected === false) runtimeStatus = 'channel-disconnected'
+    else if (localItem?.status === 'connecting') runtimeStatus = 'connecting'
+    else if (publisherConnected === true || localItem?.status === 'online') runtimeStatus = 'online'
+    return {
+      id: s.id, slug: s.slug, name: s.name, deviceId: s.deviceId,
+      ...(s.host ? { host: s.host } : {}),
+      url: s.url || (s.host ? `https://${s.host}` : undefined),
+      ...(s.localPort !== undefined ? { localPort: s.localPort } : {}),
+      entry: s.entry ?? '/',
+      status: s.status,
+      ...(publisherConnected !== null ? { publisherConnected } : {}),
+      ...(runtimeStatus ? { runtimeStatus } : {}),
+      ...(localItem?.error ? { healthError: localItem.error } : {}),
+    }
+  }
 
   async function registryItems() {
     const res = await deps.servicesV1({ op: 'list' })
@@ -207,7 +228,8 @@ export function createLinkServicesCoreTool(deps) {
         if (args.op === 'list' && !args.action) return textResult(await deps.servicesV1({ op: 'list' }))
         if (args.device && !deps.isLocalDevice(args.device)) return callDevice({ action: 'list', device: args.device })
         const items = await registryItems()
-        return textResult({ items: items.map(normalizeDto) })
+        const localById = new Map((deps.services()?.list?.().items ?? []).filter(i => i?.id).map(i => [i.id, i]))
+        return textResult({ items: items.map(s => normalizeDto(s, localById.get(s.id))) })
       }
 
       if (action === 'publish') {
