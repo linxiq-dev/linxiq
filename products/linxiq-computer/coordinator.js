@@ -354,16 +354,28 @@ export class Coordinator {
    * A browser session (a name, one tab) is the operator's that uses it first, as long as that operator is here
    * (FORGET_MS after its last call) or until it closes the session. Another operator naming it is refused at once
    * with a name of its own to use: waiting would not help, the first one keeps the tab.
+   * If the previous holder already disconnected or is idle and the tab is no longer open (`isSessionOpen() === false`),
+   * the stale lease is cleared so the session name can be cleanly reused.
    */
-  async browserSession(browser, session, run, { closing = false } = {}) {
+  async browserSession(browser, session, run, { closing = false, isSessionOpen } = {}) {
     const op = this.current()
     if (!op || typeof session !== 'string' || !session) return run()
     const id = `${browser}:${session}`
     const lease = this.sessions.get(id)
     if (lease && lease.key !== op.key && this.operators.has(lease.key)) {
       const by = this.operators.get(lease.key)
-      const own = `${session.slice(0, 58)}-${op.id.slice(0, 4)}`
-      throw new CoordinationError(`浏览器会话「${session}」是 ${this.label(by)} 的（它的标签页），没有执行。换一个你自己的会话名，例如「${own}」，用 open 打开你的标签页。`, { holder: this.label(by), suggestion: own })
+      let stale = by.connectionId === null
+      if (!stale && by.status === 'idle' && typeof isSessionOpen === 'function') {
+        try {
+          if (await isSessionOpen() === false) stale = true
+        } catch { /* keep lease on probe failure */ }
+      }
+      if (stale) {
+        this.sessions.delete(id)
+      } else {
+        const own = `${session.slice(0, 58)}-${op.id.slice(0, 4)}`
+        throw new CoordinationError(`浏览器会话「${session}」是 ${this.label(by)} 的（它的标签页），没有执行。换一个你自己的会话名，例如「${own}」，用 open 打开你的标签页。`, { holder: this.label(by), suggestion: own })
+      }
     }
     this.sessions.set(id, { key: op.key, at: this.clock() })
     try { return await run() }

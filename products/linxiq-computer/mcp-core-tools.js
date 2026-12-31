@@ -8,6 +8,7 @@
  */
 
 const STORAGE_OPS = ['list', 'read', 'write', 'delete', 'restore', 'history', 'pin', 'unpin', 'conflicts', 'status', 'sync', 'resolve', 'quota']
+const DIRECT_UPLOAD_MAX_BYTES = 4 * 1024 * 1024
 
 export const STORAGE_TOOL_SCHEMA = {
   type: 'object',
@@ -18,6 +19,7 @@ export const STORAGE_TOOL_SCHEMA = {
     path: { type: 'string' },
     prefix: { type: 'string' },
     includeDeleted: { type: 'boolean' },
+    includeItems: { type: 'boolean' },
     limit: { type: 'integer', minimum: 1, maximum: 500 },
     offset: { type: 'integer', minimum: 0 },
     baseRev: { type: 'integer', minimum: 0 },
@@ -88,7 +90,7 @@ export function createLinkStorageCoreTool({ v1Drive }) {
 
   return {
     name: 'link_storage',
-    description: 'Operate on the 1.0 R2 Cloud Drive: list (active files by default; pass includeDeleted: true to include trash), read (returns text + current rev), write, delete, restore (path + optional rev), history, pin, unpin, conflicts, resolve, status, sync, quota. Uses action (or legacy op). Writes/overwrites and resolve require explicit baseRev (0 for new files) and stop on conflict with current baseRev in the error; delete auto-reads current baseRev when omitted.',
+    description: 'Operate on the 1.0 R2 Cloud Drive: list (active files by default; prefix matches standard path prefix; pass includeDeleted: true for trash), read (returns text + current rev, or encoding:"base64" for binary contentBase64), write (<= 4 MiB direct upload per call; for > 4 MiB use CLI `linxiq storage put`; encoding:"utf8"|"base64"), delete, restore (path + optional rev), history, pin, unpin, conflicts, resolve, status (compact summary by default; pass includeItems:true or limit/offset to include file entries), sync, quota. Uses action (or legacy op). New-file writes accept baseRev: 0 or omitted; overwriting an existing path or resolve requires explicit baseRev and stops on conflict with current baseRev in the error; delete auto-reads current baseRev when omitted.',
     inputSchema: STORAGE_TOOL_SCHEMA,
     async call(args = {}) {
       const op = args.action ?? args.op
@@ -104,17 +106,55 @@ export function createLinkStorageCoreTool({ v1Drive }) {
             const items = out.items.slice(offset, offset + limit)
             out = { ...out, items, total, offset, limit, hasMore: offset + items.length < total }
           }
+        } else if (op === 'status') {
+          const raw = await v1Drive({ op: 'status' })
+          const allItems = Array.isArray(raw?.items) ? raw.items : []
+          const activeCount = allItems.filter(i => !i?.deletedAt).length
+          const trashCount = allItems.length - activeCount
+          const { items: _dropped, ...rest } = raw ?? {}
+          const summary = {
+            ...rest,
+            counts: {
+              active: activeCount,
+              trash: trashCount,
+              total: allItems.length,
+              pins: Array.isArray(raw?.pins) ? raw.pins.length : 0,
+              conflicts: Array.isArray(raw?.conflicts) ? raw.conflicts.length : 0,
+            },
+            maxDirectUploadBytes: DIRECT_UPLOAD_MAX_BYTES,
+          }
+          if (args.includeItems === true || args.limit !== undefined || args.offset !== undefined) {
+            const filtered = args.includeDeleted === false ? allItems.filter(i => !i?.deletedAt) : allItems
+            const total = filtered.length
+            const offset = Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0
+            const limit = Number.isInteger(args.limit) ? Math.max(1, Math.min(500, args.limit)) : total
+            const page = filtered.slice(offset, offset + limit)
+            out = { ...summary, items: page, total, offset, limit, hasMore: offset + page.length < total }
+          } else {
+            out = summary
+          }
         } else if (op === 'read') {
-          out = await v1Drive({ op: 'read', path: args.path, ...(args.rev !== undefined ? { rev: args.rev } : {}) })
+          out = await v1Drive({
+            op: 'read',
+            path: args.path,
+            ...(args.rev !== undefined ? { rev: args.rev } : {}),
+            ...(args.encoding !== undefined ? { encoding: args.encoding } : {}),
+          })
         } else if (op === 'write') {
           const bytes = args.encoding === 'base64'
             ? Buffer.from(String(args.content ?? args.text ?? ''), 'base64')
             : Buffer.from(String(args.content ?? args.text ?? ''), 'utf8')
+          if (bytes.byteLength > DIRECT_UPLOAD_MAX_BYTES) {
+            throw Object.assign(
+              new Error(`单次直传写入大小 ${bytes.byteLength} 字节，超出 4 MiB（${DIRECT_UPLOAD_MAX_BYTES} 字节）上限；更大文件请使用 CLI \`linxiq storage put <本机文件> <云盘路径>\` 走两段流式上传。`),
+              { code: 'PAYLOAD_TOO_LARGE', details: { maxBytes: DIRECT_UPLOAD_MAX_BYTES, actualBytes: bytes.byteLength } },
+            )
+          }
           let baseRev = args.baseRev
           if (baseRev === undefined) {
             const existing = await findObject(args.path)
             if (existing) {
-              throw Object.assign(new Error(`覆盖已有云盘文件必须显式传 baseRev（当前版本 baseRev 为 ${existing.rev}，请带上该值重试）；新建文件请传 baseRev: 0`), { code: 'BASE_REV_REQUIRED' })
+              throw Object.assign(new Error(`覆盖已有云盘文件必须显式传 baseRev（当前版本 baseRev 为 ${existing.rev}，请带上该值重试）；新建文件可省略或传 baseRev: 0`), { code: 'BASE_REV_REQUIRED' })
             }
             baseRev = 0
           }
@@ -176,9 +216,10 @@ export function createLinkServicesCoreTool(deps) {
     let runtimeStatus
     if (s.status === 'paused' || s.status === 'paused_by_plan') runtimeStatus = s.status
     else if (localItem?.status === 'app-down') runtimeStatus = 'app-down'
-    else if (publisherConnected === false) runtimeStatus = 'channel-disconnected'
+    else if (localItem?.status === 'online') runtimeStatus = 'online'
     else if (localItem?.status === 'connecting') runtimeStatus = 'connecting'
-    else if (publisherConnected === true || localItem?.status === 'online') runtimeStatus = 'online'
+    else if (publisherConnected === true) runtimeStatus = 'online'
+    else if (publisherConnected === false) runtimeStatus = 'channel-disconnected'
     return {
       id: s.id, slug: s.slug, name: s.name, deviceId: s.deviceId,
       ...(s.host ? { host: s.host } : {}),
@@ -255,7 +296,8 @@ export function createLinkServicesCoreTool(deps) {
           ...(args.slug !== undefined ? { slug: args.slug } : {}),
           ...(args.entry !== undefined ? { entry: args.entry } : {}),
         }, { localOnly: true, by: { kind: 'agent', name: agentLabel || deps.selfLabel?.() || 'Agent' } })
-        return textResult(normalizeDto({ ...published, status: published.status ?? 'active', deviceId: published.deviceId }))
+        deps.serviceAccess?.()?.invalidate?.()
+        return textResult(normalizeDto({ ...published, status: published.status ?? 'active', deviceId: published.deviceId }, published))
       }
 
       if (action === 'pause' || action === 'resume' || action === 'delete' || action === 'remove') {
@@ -273,16 +315,20 @@ export function createLinkServicesCoreTool(deps) {
           const which = localItem.key ?? localItem.id
           if (action === 'pause' || action === 'resume') {
             const view = await workbench.setPaused(which, action === 'pause')
-            return textResult(normalizeDto({ ...item, ...view, deviceId: item.deviceId }))
+            deps.serviceAccess?.()?.invalidate?.()
+            return textResult(normalizeDto({ ...item, ...view, deviceId: item.deviceId }, view))
           }
           await workbench.remove(which)
+          deps.serviceAccess?.()?.invalidate?.()
           return textResult({ removed: id })
         }
         if (action === 'pause' || action === 'resume') {
           const out = await deps.servicesV1({ op: 'patch', id, patch: { status: action === 'pause' ? 'paused' : 'active' } })
+          deps.serviceAccess?.()?.invalidate?.()
           return textResult(normalizeDto(out?.service ?? out))
         }
         await deps.servicesV1({ op: 'delete', id })
+        deps.serviceAccess?.()?.invalidate?.()
         return textResult({ removed: id })
       }
 

@@ -594,7 +594,7 @@ export async function createDriveSyncEngine({
         }
         continue
       }
-      if (prev && prev.rev === remote.rev && prev.sha256 === remote.sha256 && localFiles.has(relPath)) continue
+      if (prev && prev.base_rev === remote.rev && prev.sha256 === remote.sha256 && localFiles.has(relPath)) continue
       // Pull new or updated file (always materialize pinned files and all files in baseline local sync dir)
       const bytes = await cloud.download(relPath, { rev: remote.rev })
       const dlSha = createHash('sha256').update(bytes).digest('hex')

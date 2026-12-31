@@ -342,20 +342,31 @@ function announcedPipe(at) {
   return controlPath(at)
 }
 
-/** One request to the running runtime over its local control pipe; null when it is not running. */
+/** One request to the running runtime over its local control pipe; null when it is not running. Rejects with CONTROL_TIMEOUT on timeout. */
 function requestControl(method, params, at = home, timeoutMs) {
   return new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (err, value) => {
+      if (settled) return
+      settled = true
+      err ? reject(err) : resolve(value)
+    }
     const socket = connectSocket(announcedPipe(at))
-    if (timeoutMs) socket.setTimeout(timeoutMs, () => { socket.destroy(); resolve(null) })
-    socket.once('error', error => ['ENOENT', 'ECONNREFUSED'].includes(error.code) ? resolve(null) : reject(error))
-    socket.once('close', () => resolve(null))
+    if (timeoutMs) {
+      socket.setTimeout(timeoutMs, () => {
+        socket.destroy()
+        finish(Object.assign(new Error(`控制通道请求超时（${method}，${Math.round(timeoutMs / 1000)}s）`), { code: 'CONTROL_TIMEOUT' }))
+      })
+    }
+    socket.once('error', error => ['ENOENT', 'ECONNREFUSED'].includes(error.code) ? finish(null, null) : finish(error))
+    socket.once('close', () => finish(null, null))
     socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
     eachLine(socket, line => {
       socket.destroy()
       try {
         const reply = JSON.parse(line)
-        if (reply.error) reject(controlError(reply)); else resolve(reply.result)
-      } catch (error) { reject(error) }
+        if (reply.error) finish(controlError(reply)); else finish(null, reply.result)
+      } catch (error) { finish(error) }
     })
   })
 }
@@ -1978,7 +1989,9 @@ async function start() {
     }
   }
   // The service workbench (services.js): 1.0 HTTP/WS shared services via Go data plane publisher tunnel.
-  services = createServices({ direct: url => storage.direct(url), deviceId: () => hostId,
+  services = createServices({
+    direct: async url => (await serviceAccess?.agentLoopback?.(url).catch(() => undefined)) ?? storage.direct(url),
+    deviceId: () => hostId,
     onCall: (name, claims) => serviceCalls.count(name, claims), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line),
     // Three states the person (or an Agent) tells apart: not signed in, signed out there, still connecting.
@@ -2567,7 +2580,7 @@ async function start() {
                 if (calling) {
                   const opens = [...(args.action === 'open' ? [args.url] : []), ...(Array.isArray(args.steps) ? args.steps.filter(step => step?.action === 'open').map(step => step.url) : [])]
                   if (opens.some(url => url !== serviceLink && protectedPage(url, ownPages))) return ownPage(message)
-                  if (pageKey && args.action !== 'open' && !BROWSER_OFF_TAB.has(args.action) && protectedPage(sessionPages.get(pageKey), ownPages)) {
+                  if (pageKey && args.action !== 'open' && args.action !== 'back' && !BROWSER_OFF_TAB.has(args.action) && protectedPage(sessionPages.get(pageKey), ownPages)) {
                     // Where the tab is now (a service's link goes on to the service by itself): asked once before refusing.
                     const now = await browsers.call(id, 'link.mcp', { connector: 'browser', message: { jsonrpc: '2.0', id: `${message.id}-where`, method: 'tools/call',
                       params: { name: 'browser', arguments: { session: args.session, action: 'tabs' }, _meta: { 'linxiq.com/protected': ownPages } } } }, peerOf(peer)).catch(() => undefined)
@@ -2738,10 +2751,28 @@ async function start() {
                       target: `${String(args.flow?.name ?? '做法').slice(0, 80)}${suffix}`, version, step: reached, ok: result?.success === true })
                   }
                 }
+                const isSessionOpen = async () => {
+                  const res = await browsers.call(id, 'link.mcp', {
+                    connector: 'browser',
+                    message: {
+                      jsonrpc: '2.0',
+                      id: `${message.id}-probe-tabs`,
+                      method: 'tools/call',
+                      params: { name: 'browser', arguments: { session, action: 'tabs' }, _meta: { 'linxiq.com/protected': ownPages } },
+                    },
+                  }, peerOf(peer), { timeoutMs: 5_000 }).catch(() => undefined)
+                  let parsed
+                  try { parsed = JSON.parse(res?.message?.result?.content?.find(item => item.type === 'text')?.text ?? 'null') } catch { return true }
+                  if (!Array.isArray(parsed?.tabs)) return true
+                  return parsed.tabs.some(tab => tab?.session === session)
+                }
                 const reply = await control.guard(peer, connector, sent, () => coordinator.browserSession(id, session,
-                  () => calling ? coordinator.usingApp(app, 'browser', invoke) : invoke(), { closing }))
+                  () => calling ? coordinator.usingApp(app, 'browser', invoke) : invoke(), { closing, isSessionOpen }))
                 // What only the desktop reaches goes with the browser window for link_computer.
-                if (calling) rememberPages(id, reply, pageKey)
+                if (calling) {
+                  if (closing && pageKey) sessionPages.delete(pageKey)
+                  else rememberPages(id, reply, pageKey)
+                }
                 return calling ? withDesktop(reply, { brand: browsers.list().find(item => item.id === id)?.brand, computer: settings.name, listWindows }) : reply
               })
             } catch (error) { throw toRpcError(fromBrowser(error)) }
@@ -3478,12 +3509,17 @@ async function start() {
     }
     if (op === 'read') {
       const opts = p.rev !== undefined ? { rev: Number(p.rev) } : {}
+      const asBase64 = p.encoding === 'base64'
       if (typeof cloud.downloadWithMeta === 'function') {
         const { bytes, rev, sizeBytes, sha256 } = await cloud.downloadWithMeta(p.path, opts)
-        return { path: p.path, text: bytes.toString('utf8'), ...(rev !== undefined ? { rev } : {}), sizeBytes, sha256 }
+        return asBase64
+          ? { path: p.path, encoding: 'base64', contentBase64: bytes.toString('base64'), ...(rev !== undefined ? { rev } : {}), sizeBytes, sha256 }
+          : { path: p.path, text: bytes.toString('utf8'), ...(rev !== undefined ? { rev } : {}), sizeBytes, sha256 }
       }
       const bytes = await cloud.download(p.path, opts)
-      return { path: p.path, text: bytes.toString('utf8'), ...(p.rev !== undefined ? { rev: Number(p.rev) } : {}) }
+      return asBase64
+        ? { path: p.path, encoding: 'base64', contentBase64: bytes.toString('base64'), ...(p.rev !== undefined ? { rev: Number(p.rev) } : {}) }
+        : { path: p.path, text: bytes.toString('utf8'), ...(p.rev !== undefined ? { rev: Number(p.rev) } : {}) }
     }
     if (op === 'write') return cloud.putDirect({ path: p.path, baseRev: Number(p.baseRev ?? 0), bytes: Buffer.isBuffer(p.bytes) ? p.bytes : Buffer.from(String(p.text ?? ''), 'utf8') })
     if (op === 'delete') return cloud.delete({ path: p.path, baseRev: Number(p.baseRev ?? 0) })
@@ -3746,7 +3782,7 @@ async function start() {
           ? process.env.LINXIQ_MCP_ROOTS.split(delimiter)
           : []),
       ].map(p => String(p ?? '').trim()).filter(Boolean),
-      resolve: withAccountLink((link, name) => link.resolve(name)),
+      resolve: withAccountLink((link, name) => link.resolve(name, { selfDeviceId: hostId })),
       resolveBrowser: withAccountLink((link, name) => link.resolveBrowser(name)),
       tools: withAccountLink((link, deviceId, connector, options) => link.tools(deviceId, connector, options)),
       describe: withAccountLink((link, deviceId) => link.describe(deviceId, { quiet: true })),
@@ -3838,7 +3874,7 @@ async function start() {
     // Proactively warm controller + warmCatalog in background once signed in so the first MCP session
     // after a daemon restart does not pay cold signaling + peer-describe startup latency.
     if (runtime && settings.server) {
-      setTimeout(() => { if (runtime && settings.server && !stopping) void mcpDeviceTools.warmDaemon?.() }, 1_200).unref?.()
+      setTimeout(() => { if (runtime && settings.server && !stopping) void mcpDeviceTools.warmDaemon?.() }, 250).unref?.()
     }
   } catch (error) {
     console.warn(`local mcp gateway: ${error.message}`)
@@ -5201,9 +5237,9 @@ else if (false) {
   const preview = createAgentPreview({
     controller: ownLink, name: agentName ?? 'Agent',
     canUseDesktop: async device => {
-      const local = await requestControl('status', {}, baseHome, 1000)
+      const local = await requestControl('status', {}, baseHome, 1000).catch(() => null)
       if (!local?.online || local.server !== (await signedIn()).status().serverUrl) return false
-      const peers = await requestControl('peers', {}, baseHome, 2000)
+      const peers = await requestControl('peers', {}, baseHome, 2000).catch(() => null)
       return Array.isArray(peers) && peers.some(peer => peer.deviceId === device.deviceId && peer.online === true)
     },
     openDesktop: device => requestControl('view', { deviceId: device.deviceId, control: false }, baseHome, 35_000),
@@ -5413,7 +5449,12 @@ else if (command === 'update' && positional.length === 0) {
   const look = process.argv.includes('--check')
   try {
     const result = await requestControl('askUpdate', { ...(look ? { look: true } : {}) }, home, 15 * 60_000)
-    console.log(JSON.stringify(result, null, 2))
+    if (result === null) {
+      console.error('灵栖没有在这台电脑上运行：请先启动灵栖（linxiq daemon 或桌面端）')
+      process.exitCode = 1
+    } else {
+      console.log(JSON.stringify(result, null, 2))
+    }
   } catch (error) { console.error(error.message); process.exitCode = 1 }
   process.exit(process.exitCode ?? 0)
 }

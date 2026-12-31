@@ -74,7 +74,15 @@ export async function runStorageCli(argv, { call, stdout = line => console.log(l
   if (flags.get('help') === true || sub === 'help') { stdout(STORAGE_USAGE); return }
 
   const ask = async (op, params = {}, timeoutMs = 60_000) => {
-    const reply = await call('v1Drive', { op, ...params }, timeoutMs)
+    let reply
+    try {
+      reply = await call('v1Drive', { op, ...params }, timeoutMs)
+    } catch (error) {
+      if (error?.code === 'CONTROL_TIMEOUT') {
+        throw new Error(`云盘 ${op} 请求超时（${Math.round(timeoutMs / 1000)}s），后台灵栖仍在运行；请稍后用 linxiq storage status 查看进度`)
+      }
+      throw error
+    }
     if (reply === null) throw new Error('灵栖没有在这台电脑上运行：请先启动灵栖（linxiq daemon 或桌面端）')
     return reply
   }
@@ -94,7 +102,7 @@ export async function runStorageCli(argv, { call, stdout = line => console.log(l
     const prefix = cleanPath(rest[0] ?? ''), trash = flags.get('trash') === true
     const current = await tree()
     const items = (current.items ?? []).filter(item => Boolean(item.deletedAt) === trash &&
-      (!prefix || item.path === prefix || item.path.startsWith(prefix.endsWith('/') ? prefix : prefix + '/')))
+      (!prefix || item.path.startsWith(prefix)))
       .sort((a, b) => a.path.localeCompare(b.path))
     if (asJson) { stdout(JSON.stringify({ items, offline: current.offline === true, lastSyncedAt: current.lastSyncedAt ?? null }, null, 2)); return }
     printOffline(current, stdout)

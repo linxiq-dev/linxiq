@@ -286,10 +286,14 @@ export function pluginBridge({ session, identity, allowed, freshAllows, discover
       const pluginKey = connector.slice('plugin:'.length)
       const permitted = () => active(pluginKey) && !peer.signal?.aborted && key === scope() && allowed(peer.deviceId)
       const subscribing = message?.method === 'resources/subscribe', subscription = subscriptionKey(peer, connector, message?.params?.uri)
-      const refused = verdict => subscribing && !peer.signal?.aborted && (!active(pluginKey) || key !== scope() || verdict === undefined) ? away() : forbidden()
-      if (!permitted()) throw refused(false)
       const isDiscoveryRpc = ['initialize', 'ping', 'tools/list'].includes(message?.method)
-      const verdict = await (isDiscoveryRpc ? discoveryAllows : freshAllows)(peer.deviceId)
+      const isEventReadRpc = connector === 'plugin:events' && ['events/next', 'events/wait'].includes(message?.method)
+      const refused = verdict => (subscribing || isEventReadRpc) && !peer.signal?.aborted && (!active(pluginKey) || key !== scope() || verdict === undefined) ? away() : forbidden()
+      if (!permitted()) throw refused(false)
+      let verdict = await (isDiscoveryRpc ? discoveryAllows : freshAllows)(peer.deviceId)
+      if (verdict === undefined && isEventReadRpc && discoveryAllows !== freshAllows) {
+        verdict = await discoveryAllows(peer.deviceId)
+      }
       if (!verdict || !permitted()) throw refused(verdict)
       const request = { kind:'rpc', peer:peer.deviceId, connectionId: peer.connectionId ?? '', connector, message }
       // The person's session ended under the call (Windows signed out): the plugin may have carried it out.

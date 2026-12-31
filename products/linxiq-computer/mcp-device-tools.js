@@ -41,14 +41,16 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     const input = new PassThrough(), output = new PassThrough()
     const pending = new Map(), calls = new Map()
     let nextId = 0, closed = false
+    const REFRESH_BACKOFF_MS = [2_000, 5_000, 10_000]
     let refreshTimer = null, lastToolNames = null, refreshScheduled = false
     const permittedTools = listed => (listed?.tools ?? []).filter(tool => permitted(tool?.name))
     const namesOf = tools => new Set(tools.map(tool => tool?.name).filter(name => typeof name === 'string'))
     const sameNames = (a, b) => !!a && a.size === b.size && [...b].every(name => a.has(name))
-    const scheduleInitialRefresh = () => {
-      if (refreshScheduled || closed) return
+    const scheduleInitialRefresh = (incomplete = false, attempt = 0) => {
+      if (closed) return
+      if (attempt === 0 && refreshScheduled) return
       refreshScheduled = true
-      // Cold-start discovery can return a partial first list; re-list once shortly after in case list_changed was missed.
+      const delayMs = incomplete ? REFRESH_BACKOFF_MS[Math.min(attempt, REFRESH_BACKOFF_MS.length - 1)] : 4_000
       refreshTimer = setTimeout(() => {
         refreshTimer = null
         if (closed) return
@@ -61,8 +63,12 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
             const message = { jsonrpc: '2.0', method: 'notifications/tools/list_changed', params: {} }
             for (const listener of listeners) listener(sessionId, message)
           }
+          const stillIncomplete = listed?._meta?.['linxiq.com/discovery']?.complete === false
+          if (stillIncomplete && attempt + 1 < REFRESH_BACKOFF_MS.length) {
+            scheduleInitialRefresh(true, attempt + 1)
+          }
         }).catch(() => {})
-      }, 4_000)
+      }, delayMs)
       refreshTimer.unref?.()
     }
     const sessionController = { ...controller, agentName: agentLabel }
@@ -116,7 +122,7 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
         const listed = await request('tools/list', {})
         const tools = permittedTools(listed)
         lastToolNames = namesOf(tools)
-        scheduleInitialRefresh()
+        scheduleInitialRefresh(listed?._meta?.['linxiq.com/discovery']?.complete === false, 0)
         return { tools, _meta: listed?._meta }
       },
       async list() {

@@ -210,3 +210,17 @@ test('rc.23: daemon supervise auto-rolls back a crashing updated version after 3
   assert.equal(checkRes.version, '1.0.0-rc.22')
   assert.equal(installCalled, false, 'background auto-update must never re-install a rolled-back bad version')
 })
+
+test('rc.25: `linxiq update --check` without running daemon exits non-zero with readable error instead of printing null', async t => {
+  const bundle = ensureBundle()
+  const home = await mkdtemp(join(tmpdir(), 'linxiq-upd-dead-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const res = spawnSync(process.execPath, [bundle, 'update', '--check'], {
+    env: { ...process.env, LINXIQ_HOME: home },
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.notEqual(res.status, 0, 'update --check should exit non-zero when daemon is not running')
+  assert.notEqual(res.stdout.trim(), 'null', 'must not print literal null')
+  assert.match(res.stderr, /没有在这台电脑上运行/)
+})

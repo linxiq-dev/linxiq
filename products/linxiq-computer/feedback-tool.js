@@ -29,7 +29,7 @@ export const FEEDBACK_TOOL = {
       area: { type: 'string', maxLength: 64, description: 'For send: the tool or part of linxiq (link_computer, link_services, sign-in…)' },
       limit: { type: 'integer', minimum: 1, maximum: 100, description: 'For list: max items to return (default 20, max 100)' },
       offset: { type: 'integer', minimum: 0, description: 'For list: items to skip (default 0)' },
-      includeDetails: { type: 'boolean', description: 'For list: include truncated feedback details body (default false)' },
+      includeDetails: { type: 'boolean', description: 'For list: include full feedback details body (default false)' },
     },
     required: ['action'],
     additionalProperties: false,
@@ -46,7 +46,7 @@ const day = at => {
 export function feedbackLine(item, { includeDetails = false } = {}) {
   const who = item.by?.name ? `, ${item.by.name}` : ''
   const detailText = includeDetails && typeof item.details === 'string' && item.details.trim()
-    ? `\n  详情：${item.details.trim().slice(0, 300)}${item.details.trim().length > 300 ? '…' : ''}`
+    ? `\n  详情：${item.details.trim().slice(0, 4000)}${item.details.trim().length > 4000 ? '…' : ''}`
     : ''
   return `- [${FEEDBACK_STATUS[item.status] ?? item.status}] ${item.kind}: ${item.title} (${day(item.at ?? item.createdAt ?? Date.now())}${who}${item.area ? `, ${item.area}` : ''})`
     + detailText

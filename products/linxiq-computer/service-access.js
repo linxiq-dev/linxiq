@@ -23,6 +23,8 @@ import { join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 
 const LIST_TTL_MS = 60_000
+const MAX_CALL_BODY_BYTES = 65_536
+const AGENT_LOOPBACK_IDLE_MS = 15 * 60_000
 /** Local entries: a port per service, stable (derived from its hostname) unless the person picks one. */
 const PORT_FIRST = 18100, PORT_SPAN = 800
 const MAX_ENTRIES = 20
@@ -31,6 +33,32 @@ const MESSAGES = {
   SERVICE_TARGET_UNKNOWN: '账号里没有这个服务：用服务的 https 地址，或者「服务」里列出的名称',
   AUTH_INVALID: '这台电脑不能打开这个服务（没有权限、服务已暂停或已移除）',
   INVALID_REQUEST: '服务地址不对',
+}
+
+function truncateUtf8Buffer(buf, maxBytes = MAX_CALL_BODY_BYTES) {
+  if (buf.length <= maxBytes) return buf.toString('utf8')
+  let end = maxBytes
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1
+  return buf.subarray(0, end).toString('utf8')
+}
+
+function diagnosticFor(status, bodyText, found) {
+  const lower = String(bodyText ?? '').toLowerCase()
+  let code = ''
+  try { code = String(JSON.parse(bodyText)?.error?.code ?? '').toUpperCase() } catch { /* plain text */ }
+  if (code === 'SERVICE_PAUSED_BY_PLAN' || lower.includes('service_paused_by_plan') || lower.includes('paused_by_plan') || (status === 503 && found?.status === 'paused_by_plan')) {
+    return 'Service is paused by plan limits (status=paused_by_plan).'
+  }
+  if (code === 'SERVICE_PAUSED' || lower.includes('service_paused') || lower.includes('service paused') || (status === 503 && found?.status === 'paused')) {
+    return 'Service is currently paused (status=paused); resume it with link_services action="resume" before calling.'
+  }
+  if (status === 503) {
+    return 'Edge returned 503: the host publisher channel is currently disconnected (publisherConnected=false) or reconnecting.'
+  }
+  if (status === 502) {
+    return 'Edge returned 502: the host local upstream application did not respond.'
+  }
+  return undefined
 }
 
 export const stablePort = host => PORT_FIRST + (createHash('sha256').update(host).digest().readUInt32BE(0) % PORT_SPAN)
@@ -43,6 +71,7 @@ const fail = (message, code) => Object.assign(new Error(message), { code })
 export function createServiceAccess({ home, direct, server, account, token, fetch: request = globalThis.fetch, log = () => {},
   upstream = { request: httpsRequest, connect: tlsConnect } }) {
   const listening = new Map()
+  const ephemeral = new Map() // host -> { proxy, port, timer }
   let catalog, entries = [], loadedFrom
 
   async function tryDirectStream(serviceInfo) {
@@ -241,6 +270,38 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
 
   return {
     resolve,
+    invalidate() { catalog = undefined },
+    /**
+     * Ephemeral loopback HTTP entry for `link_browser` opening an account service URL without
+     * hitting `/app/service-enter` (which is blocked by LINXIQ_OWN_UI). Not persisted to disk.
+     */
+    async agentLoopback(targetUrl) {
+      let parsed
+      try { parsed = new URL(String(targetUrl)) } catch { return undefined }
+      if (parsed.protocol !== 'https:' || !parsed.host) return undefined
+      const host = parsed.host.toLowerCase()
+      const suffix = `${parsed.pathname || '/'}${parsed.search || ''}${parsed.hash || ''}`
+      load()
+      const saved = entries.find(item => item.host === host)
+      if (saved && listening.has(host)) return `http://127.0.0.1:${saved.port}${suffix}`
+      let item = ephemeral.get(host)
+      if (!item) {
+        const proxy = await listen({ host, port: 0, name: host })
+        const addr = proxy.address()
+        const port = typeof addr === 'object' && addr ? addr.port : 0
+        if (!port) { proxy.close(); return undefined }
+        item = { proxy, port, timer: null }
+        ephemeral.set(host, item)
+      }
+      if (item.timer) clearTimeout(item.timer)
+      item.timer = setTimeout(() => {
+        if (ephemeral.get(host) !== item) return
+        ephemeral.delete(host)
+        try { item.proxy.close(); item.proxy.closeAllConnections?.() } catch { /* ignore */ }
+      }, AGENT_LOOPBACK_IDLE_MS)
+      item.timer.unref?.()
+      return `http://127.0.0.1:${item.port}${suffix}`
+    },
     /** A token to one service for a script; send it as `Authorization: Bearer <token>` (`linxiq token`). */
     async accessToken(target) {
       const found = await resolve(target)
@@ -309,17 +370,33 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
           signal?.addEventListener('abort', onAbort, { once: true })
           const reqOut = localRequest({ method: String(method).toUpperCase(), path: at, headers: reqHeaders, createConnection: () => stream }, answer => {
             const chunks = []
-            let total = 0
+            let collected = 0
+            let totalBytes = 0
             answer.on('data', c => {
-              total += c.length
-              if (total <= 128 * 1024) chunks.push(c)
+              const buf = Buffer.isBuffer(c) ? c : Buffer.from(c)
+              totalBytes += buf.length
+              if (collected < MAX_CALL_BODY_BYTES) {
+                const take = Math.min(buf.length, MAX_CALL_BODY_BYTES - collected)
+                chunks.push(take === buf.length ? buf : buf.subarray(0, take))
+                collected += take
+              }
             })
             answer.on('end', () => {
               clearTimeout(timer)
               signal?.removeEventListener('abort', onAbort)
-              const text = Buffer.concat(chunks).toString('utf8')
+              const raw = Buffer.concat(chunks, collected)
+              const truncated = totalBytes > MAX_CALL_BODY_BYTES
+              const bodyText = truncated ? truncateUtf8Buffer(raw, MAX_CALL_BODY_BYTES) : raw.toString('utf8')
+              const statusCode = answer.statusCode ?? 502
               const kept = Object.fromEntries(Object.entries(answer.headers).filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
-              resolveCall({ status: answer.statusCode ?? 502, headers: kept, body: text.slice(0, 65_536), ...(text.length > 65_536 ? { truncated: text.length } : {}) })
+              const diagnostic = diagnosticFor(statusCode, bodyText, found)
+              resolveCall({
+                status: statusCode,
+                headers: kept,
+                body: bodyText,
+                ...(truncated ? { truncated: true, totalBytes, returnedBytes: Buffer.byteLength(bodyText, 'utf8') } : {}),
+                ...(diagnostic ? { diagnostic } : {}),
+              })
             })
             answer.on('error', err => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); rejectCall(err) })
           })
@@ -348,18 +425,17 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
           : `调用服务 ${found.name}（${found.host}${at}）网络失败：${causeCode ? `${causeCode} ` : ''}${causeMsg}${found.publisherConnected === false ? '（该服务发布通道当前处于断开状态）' : ''}`
         throw fail(detail, isTimeout ? 'SERVICE_CALL_TIMEOUT' : 'SERVICE_UNREACHABLE')
       }
-      const text = await response.text()
+      const rawBuf = Buffer.from(await response.arrayBuffer())
+      const totalBytes = rawBuf.byteLength
+      const truncated = totalBytes > MAX_CALL_BODY_BYTES
+      const bodyText = truncated ? truncateUtf8Buffer(rawBuf, MAX_CALL_BODY_BYTES) : rawBuf.toString('utf8')
       const kept = Object.fromEntries([...response.headers].filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
-      const diagnostic = response.status === 503
-        ? 'Edge returned 503: the host publisher channel is currently disconnected (publisherConnected=false) or reconnecting.'
-        : response.status === 502
-          ? 'Edge returned 502: the host local upstream application did not respond.'
-          : undefined
+      const diagnostic = diagnosticFor(response.status, bodyText, found)
       return {
         status: response.status,
         headers: kept,
-        body: text.slice(0, 65_536),
-        ...(text.length > 65_536 ? { truncated: text.length } : {}),
+        body: bodyText,
+        ...(truncated ? { truncated: true, totalBytes, returnedBytes: Buffer.byteLength(bodyText, 'utf8') } : {}),
         ...(diagnostic ? { diagnostic } : {}),
       }
     },
@@ -368,6 +444,14 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
       load()
       for (const entry of entries) await open(entry).catch(error => log(`service entry ${entry.host}: ${error.message}`))
     },
-    close() { for (const proxy of listening.values()) { proxy.close(); proxy.closeAllConnections?.() } listening.clear() },
+    close() {
+      for (const proxy of listening.values()) { proxy.close(); proxy.closeAllConnections?.() }
+      listening.clear()
+      for (const item of ephemeral.values()) {
+        if (item.timer) clearTimeout(item.timer)
+        try { item.proxy.close(); item.proxy.closeAllConnections?.() } catch { /* ignore */ }
+      }
+      ephemeral.clear()
+    },
   }
 }

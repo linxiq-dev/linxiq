@@ -459,6 +459,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     ? { at: 0, devices: structuredClone(warm.devices), tools: new Map([...warm.tools].map(([k, v]) => [k, structuredClone(v)])), unreachable: [] }
     : (cacheFile ? { ...readCatalog(cacheFile), unreachable: [] } : { at: 0, devices: [], tools: new Map(), unreachable: [] })
   let sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0, listing = null
+  let lastCatalogAt = warm?.at ?? 0
   const mergeListeners = new Set()
   let pendingDescribes = new Set()
   let pendingTools = 0
@@ -472,10 +473,13 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       .filter(d => !d.browser && (d.describe?.connectors ?? []).some(c => c.pending))
       .map(d => d.name)
     const unreachableDevices = (catalog.unreachable ?? []).map(({ name, deviceId, platform, reason }) => ({ name, deviceId, platform, reason }))
-    const complete = !inflight && !isSettling() && unreachableDevices.length === 0 && !lastError
+    const coldEmpty = catalog.tools.size === 0 && catalog.devices.length === 0 && lastCatalogAt === 0
+    const complete = !inflight && !isSettling() && unreachableDevices.length === 0 && !lastError && !coldEmpty
     if (complete) return null
     return {
       complete: false,
+      incomplete: true,
+      ...(coldEmpty ? { coldStart: true } : {}),
       ...(pendingDeviceCount ? { pendingDeviceCount } : {}),
       ...(pendingPluginDevices.length ? { pendingPluginDevices } : {}),
       ...(unreachableDevices.length ? { unreachableDevices } : {}),
@@ -585,9 +589,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   }
 
   /** Online linxiq runtimes, their connectors and each connector tool's schema; one lookup at a time. */
-  function discover(force = false) {
+  function discover(force = false, opts = {}) {
     if (!force && Date.now() - catalog.at < DISCOVERY_TTL_MS && !(catalog.unreachable?.length)) return Promise.resolve(catalog)
-    const minGap = force ? FORCE_LOOKUP_GAP_MS : LOOKUP_GAP_MS
+    const minGap = opts.coldStart ? 250 : force ? FORCE_LOOKUP_GAP_MS : LOOKUP_GAP_MS
     if (Date.now() - lastLookup < minGap) {
       if (inflight) return inflight
       const pendingIds = [...new Set(catalog.devices
@@ -600,7 +604,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     lastLookup = Date.now()
     // The last failure (not signed in, the Server unreachable) is told when there is nothing else to show.
-    inflight ??= lookup(force).then(found => { lastError = null; return found }, error => {
+    inflight ??= lookup(force, opts).then(found => { lastError = null; return found }, error => {
       lastError = error
       // Preserve verified plugin tools only on a local DEVICE_LIST_TIMEOUT (slow lookup still
       // settling in background) so transient timeouts do not flash `discovering…`; fail-closed and
@@ -634,7 +638,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
    * and one still connecting (a relay-only network, a link falling back) keeps what it said and offered last time.
    * Its answers, when they come, are merged in behind and the Agent is told the tools changed.
    */
-  async function lookup(force = false) {
+  async function lookup(force = false, { coldStart = false, timeoutMs } = {}) {
+    const effectiveTimeout = timeoutMs ?? (coldStart ? Math.min(COLD_EMPTY_WAIT_MS, 8_000) : DEVICE_LIST_TIMEOUT_MS)
+    const listDeadline = Date.now() + effectiveTimeout
     const deadline = Date.now() + LOOKUP_BUDGET_MS, mine = ++lookups
     pendingDescribes = new Set()
     pendingTools = 0
@@ -683,9 +689,13 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     let timer
     const deadlineFailure = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(Object.assign(new Error('设备列表刷新超时，正在等待重新连接'), { code: 'DEVICE_LIST_TIMEOUT' })), DEVICE_LIST_TIMEOUT_MS)
+      timer = setTimeout(() => reject(Object.assign(new Error('设备列表刷新超时，正在等待重新连接'), { code: 'DEVICE_LIST_TIMEOUT' })), effectiveTimeout)
     })
-    const rawListed = await Promise.race([controller.devices({ describe: true, describeTimeoutMs: Math.max(250, deadline - Date.now()), forceRefresh: force,
+    const rawListed = await Promise.race([controller.devices({
+      describe: true,
+      describeTimeoutMs: Math.min(LOOKUP_BUDGET_MS, Math.max(250, deadline - Date.now())),
+      deadlineMs: listDeadline - 350,
+      forceRefresh: force,
       onDescribed: described => {
         if (mine !== lookups || outdated(described.deviceId)) return
         describedIds.add(described.deviceId)
@@ -868,7 +878,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       }) } }))
     const settling = hasPendingPlugins || pendingDescribes.size > 0 || pendingTools > 0 || pendingBehind
     const unreachableList = unreachable ? [...unreachable.values()] : []
-    catalog = { at: (settling || unreachableList.length > 0) ? 0 : Date.now(), devices: described, tools, rejected: plugins.rejected, unreachable: unreachableList }
+    const now = Date.now()
+    if (described.length > 0 || tools.size > 0) lastCatalogAt = now
+    catalog = { at: (settling || unreachableList.length > 0) ? 0 : now, devices: described, tools, rejected: plugins.rejected, unreachable: unreachableList }
     if (cacheFile) writeCatalog(cacheFile, catalog)
     // Never overwrite the daemon-wide warm cache with a degraded snapshot while online devices are still
     // describing or plugin tool lists are still in-flight (prevents stripping verified plugin tools across sessions).
@@ -1533,7 +1545,10 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         const seen = devices
           .filter(device => device.online !== false)
           .map(device => `${device.name} (${device.platform}): ${(device.describe?.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`)
-        return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\n离线缓存，设备在线状态未核实：\n${seen.join('\n')}` : ''}` }], isError: true }
+        const cacheStamp = lastCatalogAt > 0
+          ? `离线缓存，设备在线状态未核实（缓存时间 ${new Date(lastCatalogAt).toISOString()}，距今 ${Math.max(0, Math.round((Date.now() - lastCatalogAt) / 1000))} 秒）：`
+          : '离线缓存，设备在线状态未核实（无已核实时间戳）：'
+        return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\n${cacheStamp}\n${seen.join('\n')}` : ''}` }], isError: true }
       }
       // 1.0 has no independent account notebook. Cloud-drive AGENTS.md is injected by mcp-gateway.js.
       const purpose = {}
@@ -1541,10 +1556,16 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const hasPlugins = devices.some(d => !d.browser && (d.describe?.connectors ?? []).some(c => isPlugin(c.type) && c.tools?.length))
       const myDeviceId = ownDeviceId()
       const onlineHereCount = masterId ? devices.filter(d => !d.browser && d.online !== false && d.describe?.machineId === masterId).length : 0
+      const computerNameCounts = new Map()
+      for (const d of devices) {
+        if (!d.browser) computerNameCounts.set(d.name, (computerNameCounts.get(d.name) ?? 0) + 1)
+      }
+      const duplicateNames = [...computerNameCounts.entries()].filter(([, count]) => count > 1).map(([n]) => n)
       const text = devices.length
         ? devices.map(device => {
           const isThisDevice = Boolean(!device.browser && (myDeviceId ? device.deviceId === myDeviceId : (masterId && device.describe?.machineId === masterId)))
-          const line = `${device.name} (${isThisDevice ? 'this device, ' : ''}${!device.browser && device.ownName ? `原名 ${device.ownName}, ` : ''}${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.pending && !c.tools.length ? 'discovering… retry link_devices with refresh:true' : c.tools.join(', ')}]`).join(' ')}`
+          const isDupName = !device.browser && (computerNameCounts.get(device.name) ?? 0) > 1
+          const line = `${device.name} (${isThisDevice ? 'this device, ' : ''}${isDupName ? `id: ${device.deviceId}, ` : ''}${!device.browser && device.ownName ? `原名 ${device.ownName}, ` : ''}${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.pending && !c.tools.length ? 'discovering… retry link_devices with refresh:true' : c.tools.join(', ')}]`).join(' ')}`
           const system = !device.browser && systemLine(device.describe.system)
           const kind = device.browser ? 'browser' : 'computer', uses = purpose[`${kind}:${device.name}`] ?? purpose[`${kind}:${device.ownName}`] ?? []
           // Web services published from this computer (the service workbench): open only signed in to linxiq.
@@ -1561,7 +1582,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         : ''
       const dupText = onlineHereCount > 1
         ? `\nNote: ${onlineHereCount} online device records match this host (machineId). You can remove stale duplicate entries in Devices settings.`
-        : ''
+        : duplicateNames.length
+          ? `\nNote: duplicate device name(s) detected (${duplicateNames.join(', ')}). Calling by name prefers this device when online; pass the device ID shown above to target another record, or remove stale entries in Devices settings.`
+          : ''
       const pluginHint = hasPlugins
         ? `\nNote: invoke plugin tools in MCP with the "${PREFIX}" prefix (e.g. plugin:wechat[wechat_send] -> ${PREFIX}wechat_send).`
         : ''
@@ -2002,14 +2025,30 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         // On the session's first tools/list (cold start), wait up to FIRST_LIST_WAIT_MS for the initial
         // lookup, any online devices still describing in-flight, and any pending plugin tool lists to
         // settle. Right after daemon restart, if zero remote tools are known yet (cold controller boot),
-        // allow up to COLD_EMPTY_WAIT_MS before giving up with an empty remote list.
+        // allow up to COLD_EMPTY_WAIT_MS and retry once if the first lookup failed or returned empty
+        // before devices finished coming online.
         const started = Date.now()
+        const isColdEmpty = sent === null && catalog.tools.size === 0
         const deadline = () => started + (sent === null && catalog.tools.size === 0 ? COLD_EMPTY_WAIT_MS : FIRST_LIST_WAIT_MS)
-        const looking = discover().catch(() => {})
-        if (!catalog.tools.size || (sent === null && (inflight || isSettling()))) {
+        const waitFor = promise => {
+          const left = Math.max(0, deadline() - Date.now())
+          if (left <= 0) return Promise.resolve()
           let timer
-          const wait = new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline() - Date.now())) })
-          try { await Promise.race([looking, wait]) } finally { clearTimeout(timer) }
+          const wait = new Promise(resolve => { timer = setTimeout(resolve, left) })
+          return Promise.race([promise, wait]).finally(() => clearTimeout(timer))
+        }
+        const looking = discover(false, { coldStart: isColdEmpty }).catch(() => {})
+        if (!catalog.tools.size || (sent === null && (inflight || isSettling()))) {
+          await waitFor(looking)
+          // Cold boot retry: only when the initial lookup errored (e.g. control socket or signaling still connecting)
+          // or returned zero devices at all (neither described nor unreachable) while budget remains.
+          const emptyColdBoot = Boolean(lastError) || (catalog.devices.length === 0 && (catalog.unreachable?.length ?? 0) === 0)
+          if (isColdEmpty && catalog.tools.size === 0 && emptyColdBoot && !inflight && deadline() - Date.now() > 1_200) {
+            await new Promise(resolve => setTimeout(resolve, 450))
+            if (catalog.tools.size === 0 && deadline() - Date.now() > 800) {
+              await waitFor(discover(true, { coldStart: true }).catch(() => {}))
+            }
+          }
           const left = deadline() - Date.now()
           if (sent === null && left > 50 && (inflight || isSettling())) {
             await new Promise(resolve => {

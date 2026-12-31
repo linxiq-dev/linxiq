@@ -28,6 +28,9 @@ async function protectedTarget(args, given) {
   // The one address linxiq put in this call (a service's one-use link) opens; nothing else of linxiq's pages.
   if (urls.some(url => url !== rule.allow && protectedPage(url, rule))) return true
   if (rule.allow && urls.includes(rule.allow)) return false
+  // Allow escaping a tab that was redirected onto a protected page by opening a non-protected URL or navigating back.
+  if (args.action === 'open' && typeof args.url === 'string' && args.url) return false
+  if (args.action === 'back') return false
   if (args.action === 'text' && Number.isInteger(args.tabId)) {
     const tab = await chrome.tabs.get(args.tabId).catch(() => undefined)
     if (tab && protectedPage(tab.url, rule)) return true
@@ -81,6 +84,14 @@ async function callTool(params, by, context) {
   try {
     if (await protectedTarget(args, params._meta?.['linxiq.com/protected'])) return { content: [{ type: 'text', text: JSON.stringify({ success: false, errorCode: 'LINXIQ_OWN_UI', error: PROTECTED_TEXT }) }], isError: true }
     const { text, images = [] } = await runTool(args, label, { ...context, protectedPages: params._meta?.['linxiq.com/protected'] })
+    // Never leak page contents if `back` or a redirect landed on a protected Linxiq page.
+    if (session && ['open', 'back', 'forward', 'reload'].includes(args.action)) {
+      const rule = ruleOf(params._meta?.['linxiq.com/protected'])
+      const afterTab = await sessionTab(session).catch(() => undefined)
+      if (afterTab && afterTab.url !== rule.allow && protectedPage(afterTab.url, rule)) {
+        return { content: [{ type: 'text', text: JSON.stringify({ success: false, errorCode: 'LINXIQ_OWN_UI', error: PROTECTED_TEXT }) }], isError: true }
+      }
+    }
     try { ok = JSON.parse(text)?.success !== false } catch { ok = true }
     if (!images.length) return { content: [{ type: 'text', text }] }
     // Images go with an ID the text names; a controller stores each and puts its own attachment ID there

@@ -211,14 +211,29 @@ function rollbackPendingUpdate(home, writer) {
   }
 }
 
-export async function supervise({ home, args, script = process.argv[1], healthyMs = HEALTHY_UPDATE_UPTIME_MS, rapidCrashMs = RAPID_CRASH_UPTIME_MS, rollbackThreshold = ROLLBACK_AFTER_CRASHES }) {
+export async function supervise({
+  home,
+  args,
+  script = process.argv[1],
+  healthyMs = HEALTHY_UPDATE_UPTIME_MS,
+  rapidCrashMs = RAPID_CRASH_UPTIME_MS,
+  rollbackThreshold = ROLLBACK_AFTER_CRASHES,
+  selfRestartSupervisor = process.platform === 'linux' && !process.env.INVOCATION_ID,
+}) {
   const dir = join(home, 'logs')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const log = join(dir, 'runtime.log')
   const writer = createRotatingLogWriter({ file: log })
   const lifetime = new AbortController()
-  const stop = () => lifetime.abort()
-  process.once('SIGINT', stop); process.once('SIGTERM', stop)
+  const onSignal = sig => {
+    writer.writeLine('sup', `supervisor received ${sig}; stopping runtime`)
+    lifetime.abort()
+  }
+  const onSigint = () => onSignal('SIGINT')
+  const onSigterm = () => onSignal('SIGTERM')
+  const onSighup = () => onSignal('SIGHUP')
+  process.once('SIGINT', onSigint); process.once('SIGTERM', onSigterm)
+  if (process.platform !== 'win32') process.once('SIGHUP', onSighup)
   let retry = 1000, proxy, rapidPendingCrashes = 0
   const useEnvProxy = process.platform === 'linux' && process.env.NODE_USE_ENV_PROXY === undefined && proxyVariables(process.env)
   try {
@@ -258,7 +273,30 @@ export async function supervise({ home, args, script = process.argv[1], healthyM
       const uptimeMs = Date.now() - started
       writer.writeLine('sup', `runtime exited code=${code ?? 'null'}${signal ? ` signal=${signal}` : ''} uptimeMs=${uptimeMs}`)
       if (code === RESTART_WITH_PROXY && proxy) continue
-      if (code === RESTART_FOR_UPDATE) { retry = 1000; rapidPendingCrashes = 0; continue }
+      if (code === RESTART_FOR_UPDATE) {
+        if (selfRestartSupervisor) {
+          writer.writeLine('sup', `re-execing supervisor from upgraded runtime (${script})`)
+          try {
+            const upgraded = spawn(process.execPath, [script, 'daemon', ...args], {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: true,
+              env: {
+                ...process.env,
+                ...(useEnvProxy ? { NODE_USE_ENV_PROXY: '1' } : {}),
+                ...(proxy ? { ...proxy, NODE_USE_ENV_PROXY: '1', LINXIQ_PROXY_HANDED: '1' } : {}),
+              },
+            })
+            upgraded.unref()
+            writer.close()
+            break
+          } catch (error) {
+            // Fall back to restarting the child under the current supervisor if re-exec failed.
+            writer.writeLine('err', `supervisor re-exec failed: ${error?.message ?? error}; falling back to child restart`)
+          }
+        }
+        retry = 1000; rapidPendingCrashes = 0; continue
+      }
       if (uptimeMs >= healthyMs && hasPendingUpdate) { rapidPendingCrashes = 0; confirmPendingUpdate(home, writer) }
       if (hasPendingUpdate && code !== 0 && code !== 73 && uptimeMs < rapidCrashMs) {
         rapidPendingCrashes++
@@ -278,6 +316,7 @@ export async function supervise({ home, args, script = process.argv[1], healthyM
     }
   } finally {
     writer.close()
-    process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop)
+    process.removeListener('SIGINT', onSigint); process.removeListener('SIGTERM', onSigterm)
+    if (process.platform !== 'win32') process.removeListener('SIGHUP', onSighup)
   }
 }

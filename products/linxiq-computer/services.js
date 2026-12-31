@@ -442,7 +442,12 @@ export function createServices({ home, direct, server, account, token, deviceId:
       sourceUrl = `http://127.0.0.1:${portNum}${suffix.startsWith('/') ? suffix : '/' + suffix}`
     }
     if (!sourceUrl) throw fail('请给服务地址（如 http://127.0.0.1:3000）或本机端口 localPort', 'INVALID_ARGUMENT')
-    const { target, entry } = serviceAddress(sourceUrl, { localOnly: localOnly || localPortArg !== undefined })
+    let { target, entry } = serviceAddress(sourceUrl, { localOnly: localOnly || localPortArg !== undefined })
+    if (entryArg !== undefined && entryArg !== null && String(entryArg).trim() !== '') {
+      const rawEntry = String(entryArg).trim()
+      const normalizedEntry = rawEntry.startsWith('/') ? rawEntry : `/${rawEntry}`
+      entry = serviceAddress(`${target}${normalizedEntry}`, { localOnly: localOnly || localPortArg !== undefined }).entry
+    }
     const localPort = portOf(target)
     let item = items.find(other => (key && (other.key === key || other.id === key)) || other.name === label)
     if (!item) {
@@ -507,6 +512,14 @@ export function createServices({ home, direct, server, account, token, deviceId:
       save()
       startLoops()
       void heartbeat()
+      // Give the newly opened publisher channel a brief window to finish its WSS handshake so an
+      // immediate `link_services list` right after `publish` reflects `online` instead of `connecting`.
+      if (channel && reach() === 'none') {
+        const waitUntil = Date.now() + 3_000
+        while (!closed && reach() === 'none' && Date.now() < waitUntil) {
+          await new Promise(resolve => setTimeout(resolve, 100))
+        }
+      }
       return view(item)
     } catch (error) {
       if (scope === files().list && !items.length) stopAll()
