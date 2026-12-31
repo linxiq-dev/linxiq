@@ -4,12 +4,13 @@
  * Each call names the controller (peer: device ID, connection ID, name). A retried call (same request ID) gets its
  * first result.
  */
-import { DESCRIPTION, SCHEMA, runTool } from './tool.js'
+import { DESCRIPTION, SCHEMA, markSessionRevoked, runTool } from './tool.js'
 import { isAgentBrowser, RpcError } from './link.js'
 import { cookies } from './cookies.js'
 import { screens, screenMethods, peerClosed, TARGET } from './screen.js'
 import * as hud from './hud.js'
-import { claim, loaded, openTab, operatorOf, sessionTab, ungroupAllOurGroups } from './tabs.js'
+import { claim, holderOf, loaded, openTab, operatorOf, revokeAdoptedTab, sessionTab, ungroupAllOurGroups } from './tabs.js'
+import { containsSensitiveInput } from './page.js'
 import { runKeepalive } from './keepalive.js'
 import { protectedPage, ruleOf } from './protected.js'
 import { answerPerson, handoffFor, hasPendingHandoff } from './handoff.js'
@@ -20,7 +21,7 @@ import { flowPageScript } from './flow-page-script.js'
 
 const PROTECTED_TEXT = '这是灵栖自己的页面（账号、设备、授权），只能由本人操作；没有执行。This is a page of linxiq itself: only the person operates it; nothing was done.'
 /** Actions that do not act on the session's page. */
-const OFF_TAB = new Set(['tabs', 'close', 'downloads', 'handoff', 'control', 'tools'])
+const OFF_TAB = new Set(['tabs', 'close', 'downloads', 'handoff', 'control', 'tools', 'attach', 'detach'])
 
 async function protectedTarget(args, given) {
   const rule = ruleOf(given)
@@ -31,7 +32,7 @@ async function protectedTarget(args, given) {
   // Allow escaping a tab that was redirected onto a protected page by opening a non-protected URL or navigating back.
   if (args.action === 'open' && typeof args.url === 'string' && args.url) return false
   if (args.action === 'back') return false
-  if (args.action === 'text' && Number.isInteger(args.tabId)) {
+  if (['text', 'snapshot', 'screenshot', 'attach'].includes(args.action) && Number.isInteger(args.tabId)) {
     const tab = await chrome.tabs.get(args.tabId).catch(() => undefined)
     if (tab && protectedPage(tab.url, rule)) return true
   }
@@ -61,7 +62,27 @@ function terminate(by, name) {
 }
 
 /** A button of the popup for an operated tab (background.js): the person at this browser. */
-export const pressHud = (tabId, action) => hud.press(tabId, action, () => terminate('The person at this browser (终止远控 in the extension)', hud.LOCAL_PERSON))
+export const pressHud = (tabId, action) => hud.press(
+  tabId,
+  action,
+  () => terminate('The person at this browser (终止远控 in the extension)', hud.LOCAL_PERSON),
+  {
+    revoke: async id => {
+      const res = await revokeAdoptedTab(id)
+      if (res.session) {
+        markSessionRevoked(res.session)
+        screens.release(TARGET, `browser:${res.session}`, { reason: 'revoked' })
+        screens.emit({
+          kind: 'state',
+          key: `attach-revoked:${id}`,
+          title: '本机用户撤销了标签页授权',
+          data: { state: 'attach-revoked', tabId: id, session: res.session },
+        })
+      }
+      return res
+    },
+  },
+)
 
 const recent = new Map() // request ID → result promise (the last 64)
 function once(id, run) {
@@ -83,7 +104,12 @@ async function callTool(params, by, context) {
   let ok = false
   try {
     if (await protectedTarget(args, params._meta?.['linxiq.com/protected'])) return { content: [{ type: 'text', text: JSON.stringify({ success: false, errorCode: 'LINXIQ_OWN_UI', error: PROTECTED_TEXT }) }], isError: true }
-    const { text, images = [] } = await runTool(args, label, { ...context, protectedPages: params._meta?.['linxiq.com/protected'] })
+    const { text, images = [] } = await runTool(args, label, {
+      ...context,
+      protectedPages: params._meta?.['linxiq.com/protected'],
+      attachApproved: params._meta?.['linxiq.com/attachApproved'] === true,
+      operator,
+    })
     // Never leak page contents if `back` or a redirect landed on a protected Linxiq page.
     if (session && ['open', 'back', 'forward', 'reload'].includes(args.action)) {
       const rule = ruleOf(params._meta?.['linxiq.com/protected'])
@@ -242,6 +268,50 @@ export function device(identity, peerName = deviceId => String(deviceId ?? '').s
       },
       /** Sign-ins of sites here, for linxiq's 登录同步 (cookies.js); only linxiq on this computer calls it. */
       'link.cookies': params => cookies(params),
+      /** Host-only pre-flight inspection for existing user tab attach (P3-2). */
+      'link.inspect-tab': async params => {
+        const tabId = Number(params?.tabId)
+        if (!Number.isInteger(tabId) || tabId < 0) return { exists: false }
+        const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+        if (!tab) return { exists: false }
+        const rule = ruleOf(params?.protectedPages)
+        const isHttp = /^https?:/.test(tab.url ?? '')
+        const isProtected = protectedPage(tab.url, rule)
+        let sensitive = await sensitiveTab(tab.id).catch(() => false)
+        if (!sensitive && isHttp && !tab.discarded && !isProtected) {
+          sensitive = await containsSensitiveInput(tab.id).catch(() => false)
+        }
+        const recording = await isRecordingTab(tab.id).catch(() => false)
+        const holder = await holderOf(tab.id).catch(() => undefined)
+        return {
+          exists: true,
+          tabId: tab.id,
+          windowId: tab.windowId,
+          url: tab.url ?? '',
+          title: tab.title ?? '',
+          discarded: tab.discarded === true,
+          frozen: tab.frozen === true,
+          isHttp,
+          protected: isProtected,
+          sensitive,
+          recording,
+          ...(holder ? { holder } : {}),
+        }
+      },
+      /** Host-only in-browser approval prompt (toolbar `!` badge + Popup Allow/Reject) for P3-2 attach. */
+      'link.attach-prompt': async params => {
+        if (params?.op === 'cancel') return hud.cancelAttachPrompt(params.id)
+        return await hud.requestAttachPrompt({
+          id: params?.id,
+          tabId: params?.tabId,
+          session: params?.session,
+          agent: params?.agent,
+          reason: params?.reason,
+          url: params?.url,
+          title: params?.title,
+          timeoutMs: params?.timeoutMs,
+        })
+      },
       /** Reload the extension from its files (an unpacked development install takes a new version this way). */
       'link.reload': () => { setTimeout(() => chrome.runtime.reload(), 300); return { reloading: true, version: VERSION } },
       'link.mcp': async (params, peer, context) => {

@@ -59,6 +59,28 @@ function renderOps(ops) {
       answer('做完了', 'done')
       answer('不做了', 'cancel')
     }
+    if (op.attachPrompt) {
+      const decideBtn = (label, approve, color) => {
+        const button = document.createElement('button')
+        button.textContent = label
+        if (color) button.style.background = color
+        button.addEventListener('click', async () => {
+          button.disabled = true
+          button.textContent = '处理中…'
+          try {
+            await ask({ type: 'attach-decide', id: op.attachPrompt.id, approve })
+            $('error').textContent = ''
+          } catch (error) {
+            $('error').textContent = error.message
+            button.disabled = false
+          }
+          await refresh()
+        })
+        buttons.append(button)
+      }
+      decideBtn('允许复用此标签', true, '#1e8e3e')
+      decideBtn('拒绝', false, '#782222')
+    }
     for (const action of op.buttons ?? []) {
       const button = document.createElement('button')
       button.textContent = action.label; button.disabled = !action.enabled; button.style.background = action.color

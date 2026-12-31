@@ -225,6 +225,19 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       })()
       return daemonWarming
     },
+    /** Refreshes warm catalog & notifies active MCP sessions (e.g. after a device rename) without dropping active peer links. */
+    refreshCatalog() {
+      warmCatalog = null
+      clearTimeout(daemonWarmRetryTimer); daemonWarmRetryTimer = null
+      if (!closedAll) {
+        void this.warmDaemon(0)
+        for (const sid of sessions.keys()) {
+          for (const listener of listeners) {
+            try { listener(sid, { jsonrpc: '2.0', method: 'notifications/tools/list_changed', params: {} }) } catch {}
+          }
+        }
+      }
+    },
     /** Called when the host control socket recovers from a silence/network disconnect: purge stale peer links & warm cache and re-discover. */
     onControlReconnect() {
       warmCatalog = null

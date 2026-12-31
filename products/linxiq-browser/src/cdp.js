@@ -166,12 +166,15 @@ export async function withDebugger(tabId, work) {
     return await work(send)
   } finally {
     entry.busy -= 1
-    if (entry.busy === 0) entry.timer = setTimeout(function idle() {
-      if (tabs.get(tabId) !== entry || entry.busy !== 0) return
-      // A dialog of the page is open: stay attached so it can be answered.
-      if (dialogs.has(tabId)) { entry.timer = setTimeout(idle, IDLE_MS); return }
-      tabs.delete(tabId)
-      if (entry.attached) chrome.debugger.detach({ tabId }).catch(() => {})
-    }, IDLE_MS)
+    if (entry.busy === 0) {
+      entry.timer = setTimeout(function idle() {
+        if (tabs.get(tabId) !== entry || entry.busy !== 0) return
+        // A dialog of the page is open: stay attached so it can be answered.
+        if (dialogs.has(tabId)) { entry.timer = setTimeout(idle, IDLE_MS); entry.timer?.unref?.(); return }
+        tabs.delete(tabId)
+        if (entry.attached) chrome.debugger.detach({ tabId }).catch(() => {})
+      }, IDLE_MS)
+      entry.timer?.unref?.()
+    }
   }
 }

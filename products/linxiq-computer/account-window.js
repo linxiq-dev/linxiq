@@ -137,7 +137,8 @@ export async function pairHostInBrowser({ endpoint, device, renewDevice, announc
       if (oauth) {
         const { status, data } = await form(oauth.token, { grant_type: 'urn:ietf:params:oauth:grant-type:device_code', client_id: 'linxiq', device_code: pollToken, wait: '25' })
         if (data.error === 'slow_down') waitMs += 5000
-        reply = status === 200 && !data.error ? { status: 'approved', tokens: data.tokens, account: data.account }
+        reply = status === 200 && !data.error
+          ? { status: 'approved', tokens: data.tokens, account: data.account, ...(typeof data.deviceName === 'string' ? { deviceName: data.deviceName } : {}) }
           : data.error === 'authorization_pending' || data.error === 'slow_down' || status >= 500 ? { status: 'pending' }
             : { status: data.error === 'access_denied' ? 'rejected' : data.error === 'expired_token' ? 'expired' : data.error_description === 'DEVICE_LOGIN_CONSUMED' ? 'consumed' : 'failed' }
       } else {
@@ -147,7 +148,8 @@ export async function pairHostInBrowser({ endpoint, device, renewDevice, announc
       signal?.throwIfAborted()
       if (reply?.status === 'approved') {
         if (typeof reply.account !== 'string' || !reply.account.trim() || !reply.tokens) throw pairingError('DEVICE_LOGIN_FAILED', 'Remote 未返回批准的账号凭据')
-        return { account: reply.account, tokens: reply.tokens }
+        const deviceName = typeof reply.deviceName === 'string' && reply.deviceName.trim() ? reply.deviceName.trim() : undefined
+        return { account: reply.account, tokens: reply.tokens, ...(deviceName ? { deviceName } : {}) }
       }
       if (reply?.status === 'rejected') throw pairingError('DEVICE_LOGIN_REJECTED', '配对未获批准，请重新发起')
       if (reply?.status === 'expired') break

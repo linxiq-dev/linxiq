@@ -1,8 +1,9 @@
-﻿# 灵栖（linxiq）1.0 统一安装脚本（支持自定义安装目录、数据目录、云盘目录与开机自启开关）：
+﻿# 灵栖（linxiq）1.0 统一安装脚本（支持自定义安装目录、数据目录、云盘目录、设备名与开机自启开关）：
 #
-#   irm __LINXIQ_SERVER__/install/agent.ps1 | iex
+#   irm __LINXIQ_SERVER__/install.ps1 | iex
 #
 # 可选环境变量/参数：LINXIQ_INSTALL_DIR、LINXIQ_DATA_DIR、LINXIQ_DRIVE_DIR、LINXIQ_AUTOSTART (on|off)
+# 登录建议：linxiq login --name "<设备短名>"（最多 7 个汉字或 16 个英文/数字字符；登录后随时可 linxiq rename <新名称> 改名）
 param(
   [string]$InstallDir = $env:LINXIQ_INSTALL_DIR,
   [string]$DataDir = $env:LINXIQ_DATA_DIR,
@@ -71,4 +72,4 @@ if ($Autostart -in @('on','true','1')) { & $linxiq autostart on }
 elseif ($Autostart -in @('off','false','0')) { & $linxiq autostart off }
 & $linxiq agent setup
 Write-Host '完成。请在各个 Agent 里重新加载 MCP 服务（或重启它们），然后让它调用 link_devices。'
-Write-Host '还没登录灵栖时，Agent 会提示你在灵栖里登录。新开的终端里可以直接运行 linxiq。'
+Write-Host '还没登录灵栖时，请运行 linxiq login --name "<设备短名>"（≤7 汉字 / 16 英文，Agent 可按身份或用途命名）。新开的终端里可以直接运行 linxiq。'

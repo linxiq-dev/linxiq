@@ -17,7 +17,7 @@ The gateway is the only Agent entry point. There are no per-Agent `--as` flags, 
    The first `link_devices` answer also carries it when needed. These files are user-maintained ordinary Markdown;
    there is no separate account notebook or `link_conventions` tool.
 3. If no Linxiq tools are available, ask the user to run `linxiq agent setup` and reload the Agent's MCP servers.
-   If the runtime is not signed in, ask the user to open Linxiq or run `linxiq login` and approve the device in the browser.
+   If the runtime is not signed in, ask the user to open Linxiq or run `linxiq login --name "<short-name>"` (max 7 CJK or 16 ASCII chars, no `/`; when installing for an Agent or cloud node, choose a clear short name matching the Agent role or machine purpose) and approve the device in the browser (the name can also be edited on `/a/<id>` or changed anytime with `linxiq rename <new-name>`).
    Never ask for or type a password, mailbox verification code, payment code or other credential.
 
 ## Choose the least invasive surface
@@ -28,7 +28,7 @@ The gateway is the only Agent entry point. There are no per-Agent `--as` flags, 
 | Desktop windows, keyboard and mouse | `link_computer` | Read window state, act on current element tokens, then verify. |
 | A command or script | `link_command` | Available only when the owner enables terminal access on that device. |
 | Remote files | `link_files` | Separate owner permission; large transfers use the existing chunked/copy operations. |
-| A signed-in website | `link_browser` | Prefer this over desktop automation. One named `session` is one tab. |
+| A signed-in website | `link_browser` | Prefer this over desktop automation. Supports read-only `tabs`/`text`/`snapshot`/`screenshot` by `tabId` (no tab switch) and owner-approved `attach`/`detach` on an existing user tab in place. |
 | Agent browsers | `link_browser_profiles` | Agent browsers are separate from the person's browser profiles; only the person removes one. |
 | Read-only live screen | `link_preview` | Open before desktop work when useful; close it when done. |
 | Cloud drive | `link_storage` | Conditional writes use `baseRev`; conflicts stop instead of overwriting either side. |
@@ -99,8 +99,8 @@ entries keep credentials inside Linxiq. Publishing MCP servers over stdio, `serv
 
 ## Operational CLI
 
-The remaining human operational commands include `login`, `logout`, `status`, `autostart`, `mcp`, `storage` and `update`.
-`linxiq mcp` is only a stdio bridge to the already-running local gateway. Do not use removed `connect`, `call`,
+The remaining human operational commands include `login` (with `--name`), `rename`, `logout`, `status`, `ensure-running`, `autostart`, `mcp`, `storage` and `update`.
+`linxiq mcp` is a stdio bridge to the local gateway (and auto-bootstraps `linxiq daemon` on demand when signed in and not cleanly quit). Do not use removed `connect`, `call`,
 `mcp-hub`, `--as` or `LINXIQ_AS` entry points.
 
 See [reference/tools.md](reference/tools.md) for common argument shapes.

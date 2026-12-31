@@ -1,8 +1,9 @@
 #!/bin/sh
-# 灵栖（linxiq）1.0 统一安装脚本（兼容有界面与无界面服务器，支持自定义目录与开机自启开关）：
+# 灵栖（linxiq）1.0 统一安装脚本（兼容有界面与无界面服务器，支持自定义设备名、目录与开机自启开关）：
 #
-#   curl -fsSL __LINXIQ_SERVER__/install/agent.sh | sh -s -- [--install-dir <DIR>] [--data-dir <DIR>] [--drive-dir <DIR>] [--autostart on|off]
+#   curl -fsSL __LINXIQ_SERVER__/install.sh | sh -s -- [--name <设备短名>] [--install-dir <DIR>] [--data-dir <DIR>] [--drive-dir <DIR>] [--autostart on|off]
 #
+# 提示：建议通过 --name 指定易分辨的短名（最多 7 个汉字或 16 个英文/数字字符，不含 /）；Agent 安装时请按自身身份定位或本机用途命名。
 # 装了灵栖桌面客户端时，用它自带的 linxiq 命令；否则下载 Agent CLI 包（要 Node.js 24 LTS 或 22+），
 # 核对 SHA-256 后放到自定义或默认安装目录，写入 ~/.config/linxiq/install.json，并建 ~/.local/bin/linxiq。
 set -eu
@@ -204,3 +205,4 @@ fi
 "$linxiq" agent setup
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) say "提示：把 ~/.local/bin 加进 PATH，就能直接运行 linxiq。" ;; esac
 say "完成。请在各个 Agent 里重新加载 MCP 服务（或重启它们），然后让它调用 link_devices。"
+say "提示：随时可用 linxiq rename <新名称> 修改设备名（≤7 汉字 / 16 英文）；无 systemd 云环境可用 linxiq ensure-running 保活。"

@@ -40,7 +40,26 @@ Core actions are `list`, `stat`, `read`, `write`, `mkdir`, `send` and `fetch`. `
 ## link_browser
 
 Use `{ "device": "MacBook/Edge", "action": "status" }` for a read-only connection and active-session check without launching a closed browser or creating a tab.
-For interactive actions, name a `session`:
+Read-only inspection of any existing normal tab works without switching tabs or stealing focus:
+
+```json
+{ "device": "MacBook/Edge", "action": "tabs", "all": true }
+{ "device": "MacBook/Edge", "action": "snapshot", "tabId": 123 }
+{ "device": "MacBook/Edge", "action": "screenshot", "tabId": 123 }
+```
+
+(`screenshot` with `tabId` captures in the background via CDP and forbids `forInput: true`; protected/sensitive tabs are refused.)
+
+To operate an existing user tab in place (without reloading, navigating, or moving it), request explicit owner authorization first, then release it when done:
+
+```json
+{ "device": "MacBook/Edge", "session": "watch-doc", "action": "attach", "tabId": 123, "reason": "Inspect and adjust playback controls on the open video tab" }
+{ "device": "MacBook/Edge", "session": "watch-doc", "action": "detach" }
+```
+
+Both `detach` and `close` only unbind an attached user tab and never close the user's original tab; the owner can revoke authorization anytime from the extension popup.
+
+For new isolated Agent tabs, name a `session`:
 
 ```json
 { "device": "MacBook/Edge", "session": "research", "action": "open", "url": "https://example.test" }

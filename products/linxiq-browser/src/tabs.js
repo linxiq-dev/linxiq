@@ -18,6 +18,7 @@ const KEY = 'sessions'
 const LEFT = 'left' // session → tabs it left behind in the group when a page opened a new tab (closed with it)
 const OWNERS = 'owners' // session → operator id
 const OPERATORS = 'operators' // operator id → { title, label, color, groupId? }
+const ADOPTED = 'adopted' // String(tabId) → { session, operator, label, url, title, attachedAt }
 /** The operators' colours (linxiq's coordinator.js COLORS) as tab group colours. */
 /** Each kind of Agent its own (products/linxiq-computer/look.js), and the colours a linxiq before 0.10.23 sends. */
 const GROUP_COLORS = { '#3d6bff': 'blue', '#8b5cf6': 'purple', '#16a34a': 'green', '#0891b2': 'cyan', '#475569': 'grey', '#db2777': 'pink', '#65a30d': 'green', '#18181b': 'grey', '#64748b': 'grey',
@@ -35,7 +36,7 @@ const separateWindow = async () => {
 // every Agent its session's tab and the groups it made recognized. The operators' groups are checked against their
 // titles too, since a group id can come back after the browser restarts. Sessions, their owners and the tabs they
 // left end with the browser: tab ids do not carry over, so they are cleared when the browser starts, before any call.
-const SESSION_KEYS = [KEY, LEFT, OWNERS]
+const SESSION_KEYS = [KEY, LEFT, OWNERS, ADOPTED]
 let started = Promise.resolve()
 chrome.runtime.onStartup.addListener(() => { started = chrome.storage.local.remove(SESSION_KEYS).catch(() => {}) })
 const stored = async key => { await started; return (await chrome.storage.local.get(key))[key] ?? {} }
@@ -75,12 +76,110 @@ async function ourGroups() {
 }
 
 /** Who works in a tab: { session, operator (id), label } of the session bound to it, if any. */
-async function holderOf(tabId) {
-  const map = await sessions(), owners = await stored(OWNERS), operators = await stored(OPERATORS)
-  const session = Object.keys(map).find(name => map[name] === tabId)
+export async function holderOf(tabId) {
+  const map = await sessions(), owners = await stored(OWNERS), operators = await stored(OPERATORS), adopted = await stored(ADOPTED)
+  const adoptedInfo = adopted[String(tabId)]
+  const session = Object.keys(map).find(name => map[name] === tabId) ?? adoptedInfo?.session
   if (!session) return undefined
-  const operator = owners[session]
-  return { session, operator, label: operator ? operators[operator]?.label : undefined }
+  const operator = owners[session] ?? adoptedInfo?.operator ?? undefined
+  return { session, operator, label: (operator ? operators[operator]?.label : undefined) ?? adoptedInfo?.label ?? undefined, adopted: Boolean(adoptedInfo) }
+}
+
+export async function isAdoptedTab(tabId) {
+  if (!Number.isInteger(tabId)) return false
+  const adopted = await stored(ADOPTED)
+  return Boolean(adopted[String(tabId)])
+}
+
+export async function adoptedEntry(tabId) {
+  if (!Number.isInteger(tabId)) return undefined
+  const adopted = await stored(ADOPTED)
+  return adopted[String(tabId)]
+}
+
+export async function adoptedSessions() {
+  const adopted = await stored(ADOPTED)
+  return Object.entries(adopted).map(([id, info]) => ({ tabId: Number(id), ...info })).filter(item => Number.isInteger(item.tabId))
+}
+
+/**
+ * Binds an existing user tab to `session` IN PLACE after explicit owner authorization.
+ * Never moves the tab to another window/group, never reloads, never navigates, never switches active tab.
+ */
+export async function adoptTab(session, tabId, { operator, label } = {}) {
+  const id = Number(tabId)
+  if (!Number.isInteger(id) || id < 0) throw new Error('attach takes a valid integer tabId (from tabs with all: true)')
+  const tab = await chrome.tabs.get(id).catch(() => undefined)
+  if (!tab) throw new Error('No tab with that tabId; list them with tabs (all: true)')
+  const holder = await holderOf(tab.id), owners = await stored(OWNERS), mine = operator ?? owners[session]
+  if (holder && holder.session !== session && (!mine || !holder.operator || holder.operator !== mine)) {
+    throw new Error(`该标签页已被其他会话或助手占用（${holder.label ?? holder.session}），无法绑定。`)
+  }
+  const map = await sessions()
+  // If this session previously adopted a different tab, unbind the previous adopted record cleanly (never closing it).
+  const adopted = await stored(ADOPTED)
+  const prevTabId = map[session]
+  if (prevTabId !== undefined && prevTabId !== tab.id && adopted[String(prevTabId)]?.session === session) {
+    delete adopted[String(prevTabId)]
+  }
+  map[session] = tab.id
+  adopted[String(tab.id)] = {
+    session,
+    operator: mine ?? null,
+    label: label ?? null,
+    url: tab.url ?? '',
+    title: tab.title ?? '',
+    attachedAt: Date.now(),
+  }
+  await save(map)
+  await store(ADOPTED, adopted)
+  return tab
+}
+
+/**
+ * Releases `session` from its bound tab WITHOUT closing the tab.
+ * Works for adopted user tabs (and also cleans up session mapping if called explicitly).
+ */
+export async function detachSession(session) {
+  const map = await sessions(), adopted = await stored(ADOPTED), owners = await stored(OWNERS)
+  const tabId = map[session]
+  let detached = false
+  let resolvedTabId = tabId
+  if (tabId !== undefined) {
+    delete map[session]
+    detached = true
+  }
+  for (const [key, entry] of Object.entries(adopted)) {
+    if (entry?.session === session || (tabId !== undefined && Number(key) === tabId)) {
+      if (resolvedTabId === undefined) resolvedTabId = Number(key)
+      delete adopted[key]
+      detached = true
+    }
+  }
+  if (owners[session] !== undefined) delete owners[session]
+  await save(map)
+  await store(ADOPTED, adopted)
+  await store(OWNERS, owners)
+  return { detached, ...(resolvedTabId !== undefined ? { tabId: resolvedTabId } : {}) }
+}
+
+/** Immediately revokes owner authorization for an adopted user tab (triggered from popup「撤销授权」). */
+export async function revokeAdoptedTab(tabId) {
+  const id = Number(tabId)
+  if (!Number.isInteger(id)) return { revoked: false }
+  const map = await sessions(), adopted = await stored(ADOPTED), owners = await stored(OWNERS)
+  const entry = adopted[String(id)]
+  const session = entry?.session ?? Object.keys(map).find(name => map[name] === id)
+  if (!entry && !session) return { revoked: false }
+  delete adopted[String(id)]
+  if (session) {
+    if (map[session] === id) delete map[session]
+    delete owners[session]
+  }
+  await save(map)
+  await store(ADOPTED, adopted)
+  await store(OWNERS, owners)
+  return { revoked: true, tabId: id, session }
 }
 
 const sessions = () => stored(KEY)
@@ -99,6 +198,8 @@ chrome.tabs.onCreated.addListener(tab => {
     const session = Object.keys(map).find(name => map[name] === tab.openerTabId)
     if (!session) return undefined
     const opener = await chrome.tabs.get(tab.openerTabId).catch(() => undefined)
+    const adopted = await stored(ADOPTED)
+    if (adopted[String(tab.openerTabId)]) return undefined
     if (opener && (await ourGroups()).has(opener.groupId)) await chrome.tabs.group({ groupId: opener.groupId, tabIds: [tab.id] }).catch(() => {})
     map[session] = tab.id; await save(map)
     const left = await stored(LEFT)
@@ -132,15 +233,17 @@ export async function sessionOfTab(tabId) {
   return Object.keys(map).find(name => map[name] === tabId)
 }
 
-/** The tab of a session, or undefined when it has none (or its tab was closed or left the group). */
+/** The tab of a session, or undefined when it has none (or its tab was closed, left the group, or had adoption revoked). */
 export async function sessionTab(session) {
   const map = await sessions(), tabId = map[session]
   if (tabId === undefined) return undefined
+  const adopted = await stored(ADOPTED)
   try {
     const tab = await chrome.tabs.get(tabId)
-    if ((await ourGroups()).has(tab.groupId)) return tab
+    if ((await ourGroups()).has(tab.groupId) || adopted[String(tab.id)]?.session === session) return tab
   } catch { /* closed */ }
   delete map[session]; await save(map)
+  if (adopted[String(tabId)]?.session === session) { delete adopted[String(tabId)]; await store(ADOPTED, adopted) }
   return undefined
 }
 
@@ -267,6 +370,12 @@ export async function ungroupAllOurGroups() {
 export async function closeSession(session, closeTab = async tabId => { await chrome.tabs.remove(tabId).catch(() => {}); return { closed: true } }) {
   const groups = await ourGroups()
   const tab = await sessionTab(session)
+  // Safety invariant (P3-2): an adopted user tab is NEVER closed by close or detach — unbind only.
+  if (tab && await isAdoptedTab(tab.id)) {
+    const detached = await detachSession(session)
+    const left = await stored(LEFT); if (left[session]) { delete left[session]; await store(LEFT, left) }
+    return { closed: true, detached: true, tabId: detached.tabId ?? tab.id }
+  }
   if (tab) {
     const ungrouped = await ungroupIfLastInOurGroup(tab.id, groups)
     const outcome = await closeTab(tab.id)
@@ -279,7 +388,7 @@ export async function closeSession(session, closeTab = async tabId => { await ch
   const map = await sessions()
   const used = new Set(Object.entries(map).filter(([name]) => name !== session).map(([, id]) => id))
   for (const id of behind) {
-    if (used.has(id)) continue
+    if (used.has(id) || await isAdoptedTab(id)) continue
     const old = await chrome.tabs.get(id).catch(() => undefined)
     if (!old || !groups.has(old.groupId)) continue
     const ungrouped = await ungroupIfLastInOurGroup(id, groups)
@@ -312,18 +421,40 @@ async function marker(asking) {
   }
 }
 
-/** Every tab of the browser (all windows), for reading: the linxiq groups' are marked, with their session. */
+/** Every tab of the browser (all windows), for reading: linxiq groups' and adopted user tabs are marked with their session. */
 export async function allTabs(asking) {
-  const groups = await ourGroups(), mark = await marker(asking)
-  return (await chrome.tabs.query({})).filter(tab => tab.id !== undefined).map(tab => ({ tabId: tab.id, windowId: tab.windowId, url: tab.url, title: tab.title, active: tab.active,
-    ...(tab.discarded ? { asleep: true } : {}), ...(groups.has(tab.groupId) ? { group: true, ...mark(tab.id) } : {}) }))
+  const groups = await ourGroups(), mark = await marker(asking), adopted = await stored(ADOPTED)
+  return (await chrome.tabs.query({})).filter(tab => tab.id !== undefined).map(tab => {
+    const isGroup = groups.has(tab.groupId)
+    const isAdopted = Boolean(adopted[String(tab.id)])
+    return {
+      tabId: tab.id, windowId: tab.windowId, url: tab.url, title: tab.title, active: tab.active,
+      ...(tab.discarded ? { asleep: true } : {}),
+      ...(isGroup ? { group: true, ...mark(tab.id) } : {}),
+      ...(isAdopted ? { adopted: true, ...mark(tab.id) } : {}),
+    }
+  })
 }
 
-/** Tabs of the linxiq groups, with the session each belongs to (another operator's: by that operator). */
+/** Tabs of the linxiq groups plus adopted user tabs, with the session each belongs to (another operator's: by that operator). */
 export async function listTabs(asking) {
-  const groups = await ourGroups(), mark = await marker(asking)
-  const tabs = (await Promise.all([...groups].map(groupId => chrome.tabs.query({ groupId })))).flat()
-  return tabs.map(tab => ({ tabId: tab.id, ...mark(tab.id), url: tab.url, title: tab.title, active: tab.active }))
+  const groups = await ourGroups(), mark = await marker(asking), adopted = await stored(ADOPTED)
+  const seen = new Set()
+  const tabs = []
+  for (const tab of (await Promise.all([...groups].map(groupId => chrome.tabs.query({ groupId })))).flat()) {
+    if (tab.id === undefined || seen.has(tab.id)) continue
+    seen.add(tab.id)
+    tabs.push({ tabId: tab.id, ...mark(tab.id), url: tab.url, title: tab.title, active: tab.active, ...(adopted[String(tab.id)] ? { adopted: true } : {}) })
+  }
+  for (const key of Object.keys(adopted)) {
+    const id = Number(key)
+    if (!Number.isInteger(id) || seen.has(id)) continue
+    const tab = await chrome.tabs.get(id).catch(() => undefined)
+    if (!tab) continue
+    seen.add(id)
+    tabs.push({ tabId: tab.id, ...mark(tab.id), adopted: true, url: tab.url, title: tab.title, active: tab.active })
+  }
+  return tabs
 }
 
 /** Make the tab the visible one of its window (input goes to a page that is shown). */
@@ -339,7 +470,23 @@ chrome.webNavigation.onDOMContentLoaded.addListener(({ tabId, frameId }) => {
   const entry = documents.get(tabId)
   if (entry) entry.ready = Date.now(); else documents.set(tabId, { committed: 0, ready: Date.now() })
 })
-chrome.tabs.onRemoved.addListener(tabId => { documents.delete(tabId); navigations.delete(tabId); adoptedStartupTabs.delete(tabId) })
+chrome.tabs.onRemoved.addListener(tabId => {
+  documents.delete(tabId)
+  navigations.delete(tabId)
+  adoptedStartupTabs.delete(tabId)
+  void (async () => {
+    const adopted = await stored(ADOPTED)
+    if (!adopted[String(tabId)]) return
+    const entry = adopted[String(tabId)]
+    delete adopted[String(tabId)]
+    await store(ADOPTED, adopted)
+    const map = await sessions()
+    if (entry?.session && map[entry.session] === tabId) {
+      delete map[entry.session]
+      await save(map)
+    }
+  })().catch(() => {})
+})
 // When each tab's top frame last started to go to another page (a tab whose pictures still load is "loading" too).
 const navigations = new Map() // tabId → time
 chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId }) => { if (frameId === 0) navigations.set(tabId, Date.now()) })

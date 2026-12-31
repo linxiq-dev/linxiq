@@ -9,7 +9,7 @@
  * Nothing of the extension goes into a page: who operates a tab shows on the toolbar button and in the popup (hud.js).
  */
 import { device, pressHud } from './device.js'
-import { list as operatedTabs } from './hud.js'
+import { decideAttachPrompt, list as operatedTabs } from './hud.js'
 import { startLink, connect, hostTrustedSites, isAgentBrowser, linkStatus, peerName, proxyCredentials, send } from './link.js'
 import { discardIdleTabs } from './tabs.js'
 import { noteUserActivity } from './keepalive.js'
@@ -105,6 +105,9 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         if (sender.url !== chrome.runtime.getURL('popup.html')) throw new Error('请在灵栖扩展弹窗中答复')
         await answerPerson(message.session, message.id, message.action, message.value)
         return { accepted: true }
+      case 'attach-decide':
+        if (sender.url !== chrome.runtime.getURL('popup.html')) throw new Error('请在灵栖扩展弹窗中确认授权')
+        return decideAttachPrompt(message.id, message.approve === true)
       default: throw new Error('Unknown request')
     }
   }

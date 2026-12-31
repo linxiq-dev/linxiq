@@ -93,7 +93,8 @@ import { compactPicture, laidOver } from './images.js'
 import { createPages } from './pages.js'
 import { defaultDataDir, resolvePaths, migrateDirectory, gatewayFile, cleanQuitFlag, trayQuitFlag } from './paths.js'
 import { getAutostart, setAutostart, requestCleanQuit } from './autostart.js'
-import { createLocalMcpGateway, runStdioBridge } from './mcp-gateway.js'
+import { createLocalMcpGateway, probeLocalGatewayHealth, runStdioBridge } from './mcp-gateway.js'
+import { MAX_DEVICE_NAME_WIDE, MAX_DEVICE_NAME_WIDTH, truncateDeviceName, validateDeviceName } from './device-name.js'
 import { createWebViewHost, createWebViewIpcDispatcher } from './webview-bridge.js'
 import { bindPluginHostToMcpGateway } from './plugins/mcp-provider.js'
 import { folderOperation, personalWorkspace } from './folders.js'
@@ -179,7 +180,7 @@ import { systemInfo, startSystemReports } from './system-info.js'
 /** linxiq's own sites: their /app pages are the person's in every browser here (the extension refuses them to Agents). */
 const LINXIQ_HOSTS = ['linxiq.cn', 'www.linxiq.cn', 'linxiq.com', 'www.linxiq.com']
 /** Browser actions that do not act on the session's page (as the extension's device.js OFF_TAB). */
-const BROWSER_OFF_TAB = new Set(['tabs', 'close', 'downloads', 'handoff', 'control', 'tools'])
+const BROWSER_OFF_TAB = new Set(['tabs', 'close', 'downloads', 'handoff', 'control', 'tools', 'attach', 'detach'])
 /** Extensions before 0.8.8 know no `allow` in linxiq.com/protected: a service's one-use link goes to them with no rule. */
 const knowsAllow = version => { const [a = 0, b = 0, c = 0] = String(version ?? '').split('.').map(part => Number.parseInt(part, 10) || 0); return a > 0 || b > 8 || (b === 8 && c >= 8) }
 import { closeDesktopWorkers, desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
@@ -323,7 +324,7 @@ async function password() {
 
 const identities = settings => new IdentityStore({ directory: serverStorageDirectory(join(home, 'remote'), settings.server, 'host') })
 const defaultServer = settings => labServer || settings.server || settings.lastServer || process.env.LINXIQ_SERVER || DEFAULT_SERVER
-const defaultName = () => hostname()
+const defaultName = () => truncateDeviceName(hostname())
 
 /** Unified single data directory discovery via paths.js (no hardcoded %ProgramData%\linxiq split). */
 function serviceHome() {
@@ -432,8 +433,30 @@ function pipeWatch(method, params, onEvent, onGone = () => {}, at = baseHome) {
 async function login() {
   const previous = readSettings() ?? {}
   const server = option('--server') || defaultServer(previous)
-  // Not the bare computer name: a DSH Host on the same computer is usually listed under it already.
-  const name = option('--name') || previous.name || defaultName()
+  const explicitName = option('--name')
+  let name
+  if (explicitName !== undefined) {
+    const checked = validateDeviceName(explicitName)
+    if (!checked.ok) fail(`设备名称不合法：${checked.message}`)
+    name = checked.value
+  } else {
+    const fallback = previous.name
+      ? (validateDeviceName(previous.name).ok ? previous.name.trim() : truncateDeviceName(previous.name))
+      : defaultName()
+    if (!option('--code') && process.stdin.isTTY && process.stdout.isTTY) {
+      const entered = await ask(`设备名称（最多 ${MAX_DEVICE_NAME_WIDE} 个汉字或 ${MAX_DEVICE_NAME_WIDTH} 个英文/数字字符，不支持 /，回车使用「${fallback}」）：`)
+      if (entered) {
+        const checked = validateDeviceName(entered)
+        if (!checked.ok) fail(`设备名称不合法：${checked.message}`)
+        name = checked.value
+      } else {
+        name = fallback
+      }
+    } else {
+      name = fallback
+      console.log(`提示：未传 --name，暂用默认名称「${name}」（最多 ${MAX_DEVICE_NAME_WIDE} 汉字 / ${MAX_DEVICE_NAME_WIDTH} 英文）。可在授权页 /a/<id> 现场修改，或登录后运行 linxiq rename <新名称> 修改；Agent 安装时建议用 --name 按自身定位或用途起短名。`)
+    }
+  }
   const mode = option('--auth') ?? (option('--email') ? 'url' : undefined)
   if (option('--code')) {
     try {
@@ -493,13 +516,14 @@ async function loginHostInBrowser(server, name, announce = ({ code, verification
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/'
     || (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && LOOPBACK.includes(endpoint.hostname)))
     || (LAB && endpoint.origin !== labServer)) throw new Error('请输入有效的 Remote HTTPS 地址')
-  const deviceName = name.trim()
-  if (!deviceName || deviceName.length > 80) throw new Error('设备名称应为 1–80 个字符')
+  const checkedName = validateDeviceName(name)
+  const deviceName = checkedName.ok ? checkedName.value : truncateDeviceName(name)
+  if (!deviceName) throw new Error('设备名称不能为空')
   signal?.throwIfAborted()
   const identitiesForHost = identities({ server: endpoint.origin })
   let host = await identitiesForHost.loadOrCreate(deviceName)
-  const descriptor = () => ({ deviceId: host.deviceId, identityKey: host.publicKey, name: host.name, role: 'host', platform: process.platform, clientVersion: VERSION })
-  const { account, tokens: { accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt } } = await pairHostInBrowser({
+  const descriptor = () => ({ deviceId: host.deviceId, identityKey: host.publicKey, name: deviceName, role: 'host', platform: process.platform, clientVersion: VERSION })
+  const { account, deviceName: approvedName, tokens: { accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt } } = await pairHostInBrowser({
     endpoint, device: descriptor(), announce, signal, email,
     renewDevice: async () => {
       // The server already revoked the old host. Its companion must not supply authorization for the new identity,
@@ -511,9 +535,10 @@ async function loginHostInBrowser(server, name, announce = ({ code, verification
     },
   })
   signal?.throwIfAborted()
+  const finalName = typeof approvedName === 'string' && approvedName.trim() ? approvedName.trim() : deviceName
   await new ServerCredentialStore(identitiesForHost.directory).save({ serverUrl: endpoint.origin, deviceId: host.deviceId,
     authorizationMethod: 'account', account, accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt })
-  return { server: endpoint.origin, name: deviceName, account }
+  return { server: endpoint.origin, name: finalName, account }
 }
 
 function saveBrowserLogin(settings, { server, name, account }) {
@@ -640,6 +665,7 @@ function browserCallMs(message) {
   if (args.action === 'fill' && typeof args.text === 'object') return 660_000
   if (args.action === 'handoff') return 630_000
   if (args.action === 'signin') return 660_000
+  if (args.action === 'attach') return 180_000
   const own = Math.max(Number(args.timeoutMs) || 0, Number(args.waitMs) || 0)
   return Math.min(10 * 60_000, Math.max(120_000, own + 30_000))
 }
@@ -2059,6 +2085,16 @@ async function start() {
     }, delayMs)
     servicesStartTimer.unref?.()
   }
+  const applyLocalDeviceName = nextName => {
+    const clean = typeof nextName === 'string' ? nextName.trim() : ''
+    if (!clean || clean === settings.name) return false
+    settings.name = clean
+    process.env.LINXIQ_DEVICE_NAME = clean
+    writeSettings(settings)
+    mcpDeviceTools?.refreshCatalog?.()
+    mcpGateway?.notifyToolsChanged?.()
+    return true
+  }
   const syncDeviceNameFromServer = (current = runtime) => {
     if (!current || !settings.server || !hostId) return
     void serviceSharing.change('/api/v1/devices', 'GET').then(data => {
@@ -2066,11 +2102,7 @@ async function start() {
       const rows = Array.isArray(data?.items) ? data.items : Array.isArray(data?.devices) ? data.devices : []
       const mine = rows.find(row => (row?.id ?? row?.deviceId) === hostId)
       const serverName = typeof mine?.name === 'string' ? mine.name.trim() : ''
-      if (serverName && serverName !== settings.name) {
-        settings.name = serverName
-        process.env.LINXIQ_DEVICE_NAME = serverName
-        writeSettings(settings)
-      }
+      if (serverName) applyLocalDeviceName(serverName)
     }, () => {})
   }
   // Fallback timer in case control connection comes online late; connectRemote triggers startServicesSoon(500) immediately once connected.
@@ -2267,6 +2299,30 @@ async function start() {
   })
   control.openWebView = params => webviewHost.open(params)
   control.webviewIpc = ({ command, payload } = {}) => webviewDispatch(command, payload)
+  control.renameDevice = async ({ name } = {}) => {
+    const checked = validateDeviceName(name)
+    if (!checked.ok) throw Object.assign(new Error(checked.message), { code: 'INVALID_REQUEST' })
+    if (!settings.server || !hostId || !runtime) throw new Error('本机尚未在线登录到灵栖服务器')
+    const token = await runtime.hostAccessToken()
+    const url = new URL(`/api/v1/devices/${encodeURIComponent(hostId)}`, settings.server)
+    const response = await fetch(url, {
+      method: 'PATCH',
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-linxiq-ui': '1' },
+      body: JSON.stringify({ name: checked.value }),
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      throw Object.assign(new Error(data?.error?.message ?? `修改设备名称失败（HTTP ${response.status}）`), {
+        code: data?.error?.code ?? 'RENAME_FAILED',
+        ...(data?.error?.details ? { details: data.error.details } : {}),
+      })
+    }
+    const updatedName = typeof data?.device?.name === 'string' && data.device.name.trim() ? data.device.name.trim() : checked.value
+    applyLocalDeviceName(updatedName)
+    return { ok: true, deviceId: hostId, name: updatedName }
+  }
   const prevPluginsChanged = control.pluginsChanged
   control.pluginsChanged = async () => {
     await prevPluginsChanged?.()
@@ -2550,7 +2606,7 @@ async function start() {
               return await mixedSteps({ connector, message, relay: (name, sent) => deviceHost.methods['link.mcp']({ connector: name, message: sent }, peer) })
             }
             const directVault = asked?.action === 'fill' && typeof asked.text === 'object'
-            const flowKey = message?.method === 'tools/call' && (['flow', 'handoff', 'signin'].includes(asked?.action) || directVault) ?
+            const flowKey = message?.method === 'tools/call' && (['flow', 'handoff', 'signin', 'attach'].includes(asked?.action) || directVault) ?
               `${peer.connectionId}:${message.id}` : undefined
             const flowCancel = flowKey && new AbortController()
             if (flowCancel) flowRuns.set(flowKey, flowCancel)
@@ -2588,7 +2644,10 @@ async function start() {
                     if (protectedPage(sessionPages.get(pageKey), ownPages)) return ownPage(message)
                   }
                 }
-                const withRules = { ...message, params: { ...message.params, _meta: { ...message.params?._meta, 'linxiq.com/protected': protectedPages } } }
+                const incomingMeta = { ...(message.params?._meta ?? {}) }
+                // Never trust an incoming attachApproved flag from a caller; only this host sets it after user approval.
+                delete incomingMeta['linxiq.com/attachApproved']
+                const withRules = { ...message, params: { ...message.params, _meta: { ...incomingMeta, 'linxiq.com/protected': protectedPages } } }
                 const sent = op ? { ...withRules, params: { ...withRules.params, _meta: { ...withRules.params._meta, 'linxiq.com/operator': coordinator.browserMeta(op, message.params?._meta?.['linxiq.com/operator']) } } } : withRules
                 const closing = args.action === 'close'
                 const app = { edge: 'Edge 浏览器', chrome: 'Chrome 浏览器', brave: 'Brave 浏览器', firefox: 'Firefox 浏览器' }[browser?.brand] ?? '浏览器'
@@ -2644,6 +2703,117 @@ async function start() {
                       const value = await borrow(args.site)
                       return { message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: value.borrowed, ...value }) }] } } }
                     } catch (error) { return refused(message, error.message) }
+                  }
+                  if (calling && args.action === 'attach') {
+                    ownerAllows(peer)
+                    const attachTabId = Number(args.tabId)
+                    const attachReason = typeof args.reason === 'string' ? args.reason.trim() : ''
+                    if (!Number.isInteger(attachTabId) || attachTabId < 0) return refused(message, 'attach 需要有效的整数 tabId（请先调用 tabs { all: true } 获取）。')
+                    if (!attachReason || attachReason.length > 300) return refused(message, 'attach 需要填写 reason（1–300 字），向用户说明为何要操作该现有标签页。')
+                    if (typeof args.session !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(args.session)) return refused(message, 'attach 需要有效的 session 名称（1–64 位字母数字 _ . -）。')
+                    const inspected = await browsers.call(id, 'link.inspect-tab', { tabId: attachTabId, protectedPages: ownPages }, peerOf(peer), { timeoutMs: 10_000 }).catch(error => ({ error: error.message }))
+                    if (inspected?.error) return refused(message, `无法检查目标标签页：${inspected.error}`)
+                    if (!inspected?.exists) return refused(message, '找不到该 tabId 对应的标签页（可能已被关闭）。')
+                    if (inspected.protected) return ownPage(message)
+                    if (!inspected.isHttp) return refused(message, '只能申请绑定普通 http(s) 网页标签，不支持浏览器内置页面。')
+                    if (inspected.sensitive) return refused(message, '该标签页包含密码、验证码或支付等敏感输入，禁止绑定。')
+                    if (inspected.recording) return refused(message, '用户正在录制该标签页，暂时不能绑定。')
+                    const myOpId = sent.params?._meta?.['linxiq.com/operator']?.id
+                    if (inspected.holder && inspected.holder.session !== args.session && (!myOpId || !inspected.holder.operator || inspected.holder.operator !== myOpId)) {
+                      return refused(message, `该标签页已被其他会话或助手占用（${inspected.holder.label ?? inspected.holder.session}）。`)
+                    }
+                    const promptId = randomUUID()
+                    const who = await whoAsks(peer.deviceId)
+                    const raceAc = new AbortController()
+                    const raceSignal = signal ? AbortSignal.any([signal, raceAc.signal]) : raceAc.signal
+                    const cancelPopup = () => browsers.call(id, 'link.attach-prompt', { op: 'cancel', id: promptId }, peerOf(peer), { timeoutMs: 3_000 }).catch(() => {})
+                    const popupWait = browsers.call(
+                      id,
+                      'link.attach-prompt',
+                      { op: 'ask', id: promptId, tabId: attachTabId, session: args.session, agent: who, reason: attachReason, url: inspected.url, title: inspected.title, timeoutMs: 120_000 },
+                      peerOf(peer),
+                      { timeoutMs: 125_000, signal: raceSignal },
+                    ).then(res => {
+                      if (res?.source === 'popup') return { decided: true, approved: res.approved === true, via: 'popup' }
+                      return { decided: false, expired: res?.source === 'expired' }
+                    }).catch(() => ({ decided: false }))
+                    const webWait = settings.server && runtime
+                      ? confirmStep({
+                        kind: 'browser.attach',
+                        title: `${who} 请求操作你已打开的标签页「${(inspected.title || inspected.url || '').slice(0, 60)}」`,
+                        details: [
+                          `目标浏览器：${browser?.name ?? id}`,
+                          `标签标题：${inspected.title || '（无标题）'}`,
+                          `页面地址：${inspected.url}`,
+                          `申请原因：${attachReason}`,
+                          '允许后仅原地绑定该标签页（不刷新、不切换），可随时在扩展弹窗一键撤销授权；结束时绝不关闭你的原标签页。',
+                        ],
+                        signal: raceSignal,
+                        waitMs: 120_000,
+                      }).then(() => ({ decided: true, approved: true, via: 'web' }))
+                        .catch(err => (err?.refused ? { decided: true, approved: false, via: 'web' } : { decided: false, expired: err?.expired === true }))
+                      : null
+                    let decision
+                    try {
+                      if (webWait) {
+                        decision = await new Promise(resolveDecision => {
+                          let pending = 2, finished = false, sawExpired = false
+                          const settle = res => {
+                            if (finished) return
+                            if (res?.decided) {
+                              finished = true
+                              raceAc.abort()
+                              resolveDecision(res)
+                              return
+                            }
+                            if (res?.expired) sawExpired = true
+                            pending -= 1
+                            if (pending <= 0) {
+                              finished = true
+                              resolveDecision({ decided: false, approved: false, expired: sawExpired })
+                            }
+                          }
+                          void popupWait.then(settle)
+                          void webWait.then(settle)
+                        })
+                      } else {
+                        decision = await popupWait
+                      }
+                    } finally {
+                      raceAc.abort()
+                      void cancelPopup()
+                    }
+                    if (!decision?.approved) {
+                      control.audit({ at: new Date().toISOString(), event: 'browser-attach-refused', peer: peer.deviceId, peerName: agent, target: `${browser?.name ?? id}#${attachTabId} ${inspected.url}`.slice(0, 200), ok: false })
+                      return {
+                        message: {
+                          jsonrpc: '2.0',
+                          id: message.id,
+                          result: {
+                            content: [{
+                              type: 'text',
+                              text: JSON.stringify({
+                                success: false,
+                                errorCode: decision?.decided ? 'ATTACH_REJECTED' : 'NOT_CONFIRMED',
+                                error: decision?.decided
+                                  ? '用户拒绝了该标签页的绑定授权，未做任何操作。'
+                                  : '等待用户授权超时（未在浏览器扩展弹窗或授权页确认），未绑定该标签页。',
+                              }),
+                            }],
+                            isError: true,
+                          },
+                        },
+                      }
+                    }
+                    control.audit({ at: new Date().toISOString(), event: 'browser-attach-approved', peer: peer.deviceId, peerName: agent, target: `${browser?.name ?? id}#${attachTabId} ${inspected.url}`.slice(0, 200), ok: true })
+                    const approvedBody = {
+                      ...sent,
+                      params: {
+                        ...sent.params,
+                        _meta: { ...sent.params._meta, 'linxiq.com/attachApproved': true },
+                      },
+                    }
+                    return await call({ timeoutMs: 30_000, ...(flowCancel ? { signal } : {}) }, approvedBody)
                   }
                   if (!calling || args.action !== 'flow') {
                     const options = { timeoutMs: browserCallMs(message), ...(flowCancel ? { signal } : {}),
@@ -3195,6 +3365,10 @@ async function start() {
       onControlEvent: frame => {
         if (frame.type === 'vault.handoff.notify') onVaultHandoff(frame.payload)
         if (frame.type === 'cloud.event' && frame.payload.kind === 'storage') scheduleV1DriveSync({ immediate: true })
+        if (frame.type === 'cloud.event' && frame.payload.kind === 'device') {
+          syncDeviceNameFromServer(current)
+          mcpDeviceTools?.refreshCatalog?.()
+        }
       },
       onOnline: info => {
         void syncVault({ requestHandoff: true })
@@ -4580,18 +4754,122 @@ async function jevOperation() {
 }
 
 /**
- * `linxiq mcp` (1.0 §4.1): pure stdio <-> local Streamable HTTP MCP gateway bridge (zero --as flags).
+ * Ensures the local Linxiq daemon + MCP gateway is running on demand (P3-3).
+ * Respects `clean-quit.flag` and `LINXIQ_NO_AUTO_DAEMON=1` unless `force: true`.
+ */
+async function ensureLocalDaemon({ dataDir = baseHome, force = false, waitMs = 10_000 } = {}) {
+  if (!force && process.env.LINXIQ_NO_AUTO_DAEMON === '1') {
+    return { ok: false, reason: 'disabled_by_env' }
+  }
+  const flagPath = cleanQuitFlag(dataDir)
+  if (!force && existsSync(flagPath)) {
+    return { ok: false, reason: 'clean_quit' }
+  }
+  const health = await probeLocalGatewayHealth(dataDir, { timeoutMs: 1200 })
+  if (health.ok) {
+    return { ok: true, alreadyRunning: true, gatewayUrl: health.url, version: health.version }
+  }
+  const savedSettings = readSettings(join(dataDir, 'settings.json'))
+  if (!force && !savedSettings?.server) {
+    return { ok: false, reason: 'not_signed_in' }
+  }
+  if (force && existsSync(flagPath)) {
+    try { rmSync(flagPath, { force: true }) } catch { /* ignore */ }
+  }
+  // Try systemd user unit on Linux first if present and responsive; otherwise spawn detached daemon directly.
+  let launchedViaSystemd = false
+  if (process.platform === 'linux' && !process.env.INVOCATION_ID) {
+    const unitFile = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user', 'linxiq.service')
+    if (existsSync(unitFile)) {
+      launchedViaSystemd = await new Promise(resolveStart => {
+        const proc = spawn('systemctl', ['--user', 'start', 'linxiq.service'], { stdio: 'ignore' })
+        proc.once('error', () => resolveStart(false))
+        proc.once('exit', code => resolveStart(code === 0))
+      })
+    }
+  }
+  if (!launchedViaSystemd) {
+    const child = spawn(process.execPath, [process.argv[1], 'daemon'], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, LINXIQ_HOME: dataDir },
+    })
+    child.unref()
+  }
+  const deadline = Date.now() + Math.max(1000, waitMs)
+  while (Date.now() < deadline) {
+    const ready = await probeLocalGatewayHealth(dataDir, { timeoutMs: 1000 })
+    if (ready.ok) {
+      return { ok: true, started: true, via: launchedViaSystemd ? 'systemd' : 'daemon', gatewayUrl: ready.url, version: ready.version }
+    }
+    await new Promise(r => setTimeout(r, 250))
+  }
+  return { ok: false, reason: 'timeout' }
+}
+
+/**
+ * `linxiq rename <新名称>` (P3-1): live rename without changing deviceId, permissions, plugins, or services.
+ * Uses the running daemon control pipe when online, or falls back to direct PATCH with the stored DeviceToken when offline.
+ */
+async function renameLocalDeviceCli(newName) {
+  const checked = validateDeviceName(newName)
+  if (!checked.ok) fail(`设备名称不合法：${checked.message}`)
+  const viaDaemon = await requestControl('renameDevice', { name: checked.value }, home, 15_000)
+  if (viaDaemon) {
+    console.log(`已将本机设备名称修改为「${viaDaemon.name}」（deviceId: ${viaDaemon.deviceId}），所有在线端将实时同步。`)
+    return
+  }
+  const saved = readSettings()
+  if (!saved?.server) fail('本机尚未登录灵栖；请先运行 linxiq login --name "<设备名>"。')
+  const store = identities(saved)
+  const host = await store.loadOrCreate(saved.name || defaultName())
+  const api = new HostServerApi(saved.server, new ServerCredentialStore(store.directory))
+  api.connectionSource = 'linxiq'
+  try {
+    const creds = await api.authenticate(host)
+    const url = new URL(`/api/v1/devices/${encodeURIComponent(host.deviceId)}`, saved.server)
+    const response = await fetch(url, {
+      method: 'PATCH',
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+      headers: { authorization: `Bearer ${creds.accessToken}`, 'content-type': 'application/json', 'x-linxiq-ui': '1' },
+      body: JSON.stringify({ name: checked.value }),
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      fail(data?.error?.message ?? `修改设备名称失败（HTTP ${response.status}）`)
+    }
+    const updatedName = typeof data?.device?.name === 'string' && data.device.name.trim() ? data.device.name.trim() : checked.value
+    writeSettings({ ...saved, name: updatedName })
+    console.log(`已将本机设备名称修改为「${updatedName}」（deviceId: ${host.deviceId}）。守护进程下次启动后将使用新名称上线。`)
+  } finally {
+    api.close()
+  }
+}
+
+/**
+ * `linxiq mcp` (1.0 §4.1 + P3-3): pure stdio <-> local Streamable HTTP MCP gateway bridge (zero --as flags),
+ * with on-demand daemon auto-bootstrap when signed in and not cleanly quit.
  */
 async function launchAgentMcp() {
-  await runStdioBridge({ dataDir: baseHome })
+  await runStdioBridge({
+    dataDir: baseHome,
+    ensureDaemon: async ({ dataDir }) => {
+      const res = await ensureLocalDaemon({ dataDir: dataDir || baseHome, force: false, waitMs: 10_000 })
+      return res.ok ? (res.gatewayUrl || true) : false
+    },
+  })
   return 0
 }
 
 const USAGE = `linxiq — 灵栖 1.0（Agent 统一通过本机唯一 MCP 网关使用灵栖）
 
-  login | logout | status                登录、退出、查看本机在线与账号状态
+  login [--name <短名>] | logout | status 登录、退出、查看本机在线与账号状态（名称 ≤7 汉字 / 16 英文）
+  rename <新名称>                        随时修改本机设备名称（不改变 deviceId 与已有权限）
+  ensure-running [--force]               幂等检查并后台拉起本机守护进程（尊重 clean-quit 标记）
   autostart [status | on | off]          查看或开关开机自启
-  mcp                                    纯 stdio 桥接本机唯一 MCP 网关（http://127.0.0.1:<port>/mcp）
+  mcp                                    纯 stdio 桥接本机唯一 MCP 网关（断线/换机时自动按需拉起守护）
   storage [status | ls | get | put | rm | restore | pin | unpin | sync | conflicts]
                                          共享云盘本地同步与 409 冲突处理
   update [--check]                       检查并更新本机灵栖客户端
@@ -4703,7 +4981,9 @@ async function jevCommand() {
 }
 
 const SUBCOMMAND_HELP = {
-  login: '用法：linxiq login [--server <url>] [--name <设备名>]\n登录当前电脑到灵栖账号。',
+  login: '用法：linxiq login [--server <url>] [--name <设备短名>]\n登录当前电脑到灵栖账号。\n建议通过 --name 指定易区分的短名（最多 7 个汉字或 16 个英文/数字字符，不支持 /）；Agent 安装时请按自身身份定位或本机用途命名，也可在 /a/<id> 授权页现场修改。',
+  rename: '用法：linxiq rename <新名称>\n随时修改本机设备名称（最多 7 个汉字或 16 个英文/数字字符，不支持 /）。不改变 deviceId、权限、插件与共享服务；守护进程在线或离线均可修改。',
+  'ensure-running': '用法：linxiq ensure-running [--force] [--json]\n幂等检查本机灵栖守护进程与 MCP 网关：已运行则直接返回 0，未运行且已登录则后台拉起并等待就绪。\n默认尊重用户主动退出的 clean-quit.flag；传 --force 可忽略该标记强制启动。',
   logout: '用法：linxiq logout\n退出当前电脑的灵栖登录。',
   status: '用法：linxiq status\n显示客户端版本、守护进程状态、在线开关与驱动信息。',
   devices: '用法：linxiq devices [--describe]\n列出同账号在线与离线设备及其能力。',
@@ -4815,6 +5095,37 @@ if (command === 'login' || command === 'logout') {
   if (process.argv.includes('--wait-key')) { await ask('按回车键关闭此窗口…'); process.exit() }
 }
 else if (command === 'join') await joinAccount()
+else if (command === 'rename') {
+  const newName = positional.join(' ').trim()
+  if (!newName) fail('用法：linxiq rename <新名称>（最多 7 个汉字或 16 个英文/数字字符，不支持 /）')
+  try {
+    await renameLocalDeviceCli(newName)
+  } catch (error) { console.error(`修改设备名称失败：${error.message}`); process.exitCode = 1 }
+}
+else if (command === 'ensure-running') {
+  const force = process.argv.includes('--force')
+  const json = process.argv.includes('--json')
+  try {
+    const res = await ensureLocalDaemon({ dataDir: baseHome, force, waitMs: 10_000 })
+    if (json) {
+      console.log(JSON.stringify(res, null, 2))
+    } else if (res.ok) {
+      console.log(res.alreadyRunning
+        ? `灵栖守护进程运行正常（${res.gatewayUrl}）。`
+        : `已后台拉起灵栖守护进程（${res.gatewayUrl}）。`)
+    } else if (res.reason === 'clean_quit') {
+      console.log('跳过拉起：检测到用户主动退出标记（clean-quit.flag）；如需强制启动请加 --force。')
+    } else if (res.reason === 'disabled_by_env') {
+      console.log('跳过拉起：已设置 LINXIQ_NO_AUTO_DAEMON=1。')
+    } else if (res.reason === 'not_signed_in') {
+      console.error('本机尚未登录灵栖，请先运行 linxiq login --name "<设备短名>"。')
+      process.exitCode = 1
+    } else {
+      console.error('等待灵栖守护进程与 MCP 网关就绪超时，请检查日志 runtime.log。')
+      process.exitCode = 1
+    }
+  } catch (error) { console.error(error.message); process.exitCode = 1 }
+}
 else if (command === 'replace-device') {
   const [deviceId] = positional
   if (!deviceId) fail('请提供要替换的离线注册 ID')

@@ -9,7 +9,7 @@
  * several actions and answers once at the end, stopping at the first failure. An element is named by ref, or by its role
  * and label (target), as a person would point at it.
  */
-import { allTabs, bindSession, closeSession, listTabs, loaded, navigatedSince, openTab, ready, sessionTab, show, takeFollowNote } from './tabs.js'
+import { adoptTab, allTabs, bindSession, closeSession, detachSession, isAdoptedTab, listTabs, loaded, navigatedSince, openTab, ready, sessionTab, show, takeFollowNote } from './tabs.js'
 import * as page from './page.js'
 import { payGate } from './pay.js'
 import { paceFor } from './human.js'
@@ -26,7 +26,7 @@ import { flowPageScript } from './flow-page-script.js'
 import { FLOW_CONTROLS, collectRows, runControl } from './flow-controls.js'
 import { paymentOrSensitiveDocument } from './flow-script.js'
 
-export const ACTIONS = ['open', 'snapshot', 'find', 'click', 'drag', 'fill', 'form', 'evaluate', 'text', 'value', 'press', 'scroll', 'wait', 'steps', 'flow', 'upload', 'dialog', 'downloads', 'window', 'back', 'forward', 'reload', 'tabs', 'switch', 'screenshot', 'close', 'control', 'handoff', 'signin', 'recording', 'tools']
+export const ACTIONS = ['open', 'snapshot', 'find', 'click', 'drag', 'fill', 'form', 'evaluate', 'text', 'value', 'press', 'scroll', 'wait', 'steps', 'flow', 'upload', 'dialog', 'downloads', 'window', 'back', 'forward', 'reload', 'tabs', 'switch', 'attach', 'detach', 'screenshot', 'close', 'control', 'handoff', 'signin', 'recording', 'tools']
 export const STEP_ACTIONS = ['open', 'click', 'drag', 'fill', 'form', 'desktop', 'type', 'press', 'focus', 'selectText', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'back', 'forward', 'reload', 'snapshot', 'text', 'value', 'find']
 const OBSERVES = new Set(['open', 'click', 'press', 'back', 'forward', 'reload'])
 const MAX_STEPS = 20
@@ -45,7 +45,7 @@ const TARGET_INPUT = { type: 'object', additionalProperties: false,
   properties: { role: { type: 'string' }, name: { type: 'string' }, text: { type: 'string' }, nth: { type: 'integer', minimum: 1, maximum: 20 }, exact: { type: 'boolean' } } }
 
 export const DESCRIPTION = [
-  'Operate this browser (the user\'s own, with their sign-ins) through the linxiq extension. Every call names a session (a short label such as work); a session is one tab in your own linxiq tab group (titled with your name; other Agents on this computer have theirs, and a session name another Agent uses is refused: pick a name of your task). open starts it with a URL. Only your group\'s tabs are operated; the person\'s other tabs can be read, never acted on: tabs with all true lists every tab of the browser, and text with a tabId reads that tab\'s page without switching to it (an asleep tab has no page loaded: report its title and address).',
+  'Operate this browser (the user\'s own, with their sign-ins) through the linxiq extension. Every interactive call names a session (a short label such as work); a session is one tab in your own linxiq tab group (titled with your name; other Agents on this computer have theirs, and a session name another Agent uses is refused: pick a name of your task). open starts it with a URL. Existing user tabs outside your group can be inspected read-only without switching tabs or stealing focus: tabs with all true lists every tab of the browser; text, snapshot, and screenshot with tabId read or capture that tab in the background (screenshot with tabId forbids forInput; asleep/discarded tabs return asleep: true; protected or sensitive-input pages are refused). To operate an existing user tab in place (without reloading, navigating, or moving it), call attach with session, tabId, and reason — the owner must explicitly approve in the extension popup or /a/<id>, and can revoke authorization anytime. Call detach when done; both detach and close only unbind an attached user tab and NEVER close the user\'s original tab.',
   'open, click, press, back, forward and reload answer with what the page shows afterwards. A new page comes as a compact snapshot with refs (@e1) valid until the page changes. On the same page only what changed since the last snapshot you were shown comes, as changes (added, changed and removed lines of the snapshot; every ref not listed is as it was and still works), or "nothing on the page changed": a click that did nothing shows at once. fullSnapshot true lists the whole page anyway, observe false answers without looking. The snapshot lists controls and, separately, clickable elements without a control role (list items of an autocomplete, days of a calendar). find (query: words of a label or text) returns refs for matching elements when the snapshot does not show what you need.',
   'A step { action: "desktop", desktop: [{ tool, args }] } acts on this browser\'s own window through the desktop tool of its computer, in the same call: for what the page cannot reach (a dialog the page opened while unwatched, the browser\'s own prompt or download panel), for example desktop [{ tool: "click", args: { role: "button", name: "确定" } }]. It needs the desktop of that computer.',
   'Instead of a ref, any action on an element takes target: the element by its role and its label (name) or text, as the snapshot shows them, for example { "role": "button", "name": "提交" } or { "name": "搜索" }; nth picks among several alike. You need no snapshot for an element you can name: open and act in one steps call. When several elements match equally, nothing is done and the candidates are listed: add role or nth, or use a ref. form fills several fields at once by their labels: fields { "邮箱": "a@example.com", "城市": "杭州", "同意条款": true } (text for a field, an option for a list, true or false for a checkbox, true for a radio button). A ref that ended because the page redrew its controls is found again by its role and label when only one element matches.',
@@ -58,8 +58,8 @@ export const DESCRIPTION = [
 ].join(' ')
 
 export const SCHEMA = {
-  type: 'object', additionalProperties: false, required: ['session', 'action'], properties: {
-    session: { type: 'string', description: 'Named session (one tab); reuse it for related operations. Optional only for action="status".' },
+  type: 'object', additionalProperties: false, required: ['action'], properties: {
+    session: { type: 'string', description: 'Named session (one tab); reuse it for related operations. Optional for read-only action="status", "tabs", or "text"/"snapshot"/"screenshot" with tabId.' },
     action: { type: 'string', enum: ACTIONS },
     url: { type: 'string', description: 'HTTP(S) address for open.' },
     ref: { type: 'string', description: 'Reference from the latest snapshot or find, for example @e1. For snapshot: list only this region; for screenshot: only this element.' },
@@ -95,13 +95,13 @@ export const SCHEMA = {
     marks: { type: 'boolean', description: 'For screenshot: each visible control of the page boxed and labeled with its ref (e12 is @e12); the result lists them too.' },
     forInput: { type: 'boolean', description: '为可见视口截图附上坐标输入凭据。' },
     ...INPUT_PROPERTIES,
-    tabId: { type: 'integer', description: 'For switch: a tab of the group (from tabs) for this session to work in. For text: any tab of the browser (from tabs with all) to read, without switching to it.' },
+    tabId: { type: 'integer', description: 'For switch: a tab of the group (from tabs) for this session to work in. For text, snapshot, and screenshot: any normal tab of the browser (from tabs with all: true) for background read-only inspection without switching tabs. For attach: existing user tab to request owner authorization to bind in place.' },
     all: { type: 'boolean', description: 'For tabs: every tab of the browser, not only the group\'s.' },
     files: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20, description: 'For upload: absolute paths of files on this computer.' },
     accept: { type: 'boolean', description: 'For dialog: true answers OK (default), false Cancel.' },
     observe: { type: 'boolean', description: 'false: do not look at the page after the action.' },
     fullSnapshot: { type: 'boolean', description: 'true: after the action, list the whole page even when only part of it changed.' },
-    reason: { type: 'string', description: 'For handoff: what the person should do. For a click (or press) that pays or places an order: why, in one plain sentence in the person\'s language; they read it when they decide.' },
+    reason: { type: 'string', description: 'For handoff: what the person should do. For attach: concise explanation of why you need to operate this existing user tab (shown to the owner during approval). For a click (or press) that pays or places an order: why, in one plain sentence in the person\'s language; they read it when they decide.' },
     site: { type: 'string', description: 'For signin: website origin of an Agent browser sign-in to borrow.' },
     from: { type: 'string', description: 'For signin: optional personal browser on this computer.' },
     flow: { type: 'object', description: 'For flow: { name, sites, guide?, params?, steps? }. Run an approved flow with link_flows for steps requiring confirmation.' },
@@ -351,7 +351,19 @@ async function look(session, tabId, args = {}) {
 
 const READS = new Set(['snapshot', 'find', 'text', 'value', 'wait', 'screenshot', 'tools', 'tabs', 'downloads'])
 /** Actions that do not touch the page (a dialog of the page does not stop them). */
-const OFF_PAGE = new Set(['dialog', 'downloads', 'tabs', 'tools', 'close', 'window', 'switch'])
+const OFF_PAGE = new Set(['dialog', 'downloads', 'tabs', 'tools', 'close', 'window', 'switch', 'attach', 'detach'])
+/** Sessions whose adopted user tab authorization was explicitly revoked by the owner (told once on next call). */
+const revokedSessions = new Map() // session → revokedAt
+export function markSessionRevoked(session) {
+  if (typeof session === 'string' && session) revokedSessions.set(session, Date.now())
+}
+export function clearSessionRevoked(session) {
+  if (typeof session === 'string' && session) revokedSessions.delete(session)
+}
+const SESSION_OPTIONAL_ACTIONS = new Set(['tabs', 'tools', 'recording'])
+const isSessionOptional = args =>
+  SESSION_OPTIONAL_ACTIONS.has(args?.action) ||
+  (['text', 'snapshot', 'screenshot'].includes(args?.action) && Number.isInteger(args?.tabId))
 const dialogNote = 'The page shows a dialog of its own and waits: answer it with dialog (accept true or false; text for a prompt).'
 const leaveNote = 'The page asks before leaving ("Leave site?": it may have changes that are not saved). Answer with dialog: accept true leaves (those changes are lost), false stays on the page.'
 const noteFor = dialog => dialog?.type === 'beforeunload' ? leaveNote : dialogNote
@@ -404,21 +416,28 @@ const withNotes = (result, session) => {
  * session's tab from a view; reads always run. control and handoff are the arbitration's own.
  */
 export async function runTool(args = {}, label = args.action, context = {}) {
-  const session = String(args.session ?? '')
-  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(session)) throw new Error('session must be 1–64 letters, digits, _ . or -')
+  const optional = isSessionOptional(args)
+  const rawSession = args.session === undefined || args.session === null ? '' : String(args.session)
+  if (!optional && !/^[A-Za-z0-9_.-]{1,64}$/.test(rawSession)) throw new Error('session must be 1–64 letters, digits, _ . or -')
+  if (rawSession && !/^[A-Za-z0-9_.-]{1,64}$/.test(rawSession)) throw new Error('session must be 1–64 letters, digits, _ . or -')
+  const session = rawSession
+  if (session && args.action !== 'attach' && revokedSessions.has(session)) {
+    revokedSessions.delete(session)
+    return json({ success: false, errorCode: 'REVOKED_BY_OWNER', error: '用户已在浏览器中撤销此标签页的授权，绑定已立即解除；请勿继续操作该标签页，如需再次操作请重新说明原因并申请授权。' })
+  }
   if (args.action === 'flow' && args.flow?.guide && !args.flow.steps?.length) return runFlow(session, args, context)
-  const screen = screenOf(session)
+  const screen = session ? screenOf(session) : ''
   if (args.action === 'control') return json({ success: true, screen, ...await screens.tool(TARGET, screen, args), handoff: handoffFor(session) })
   if (args.action === 'recording') {
     const draft = await recordedDraft()
     return json(draft ? { success: true, draft } : { success: false, error: '这个浏览器还没有录制草稿' })
   }
-  if (await isRecordingTab(args.tabId ?? (await sessionTab(session).catch(() => undefined))?.id)) {
+  if (await isRecordingTab(args.tabId ?? (session ? (await sessionTab(session).catch(() => undefined))?.id : undefined))) {
     return json({ success: false, error: '本人正在录制这个标签页' })
   }
-  if (handoffFor(session, args.tabId)) return json({ success: false, error: '等本人做完', handoff: handoffFor(session, args.tabId) })
-  if (['snapshot', 'text', 'value', 'find', 'screenshot', 'evaluate', 'window', 'downloads', 'switch', 'steps', 'dialog'].includes(args.action)) {
-    const tabId = args.tabId ?? (await sessionTab(session).catch(() => undefined))?.id
+  if (session && handoffFor(session, args.tabId)) return json({ success: false, error: '等本人做完', handoff: handoffFor(session, args.tabId) })
+  if (['snapshot', 'text', 'value', 'find', 'screenshot', 'evaluate', 'window', 'downloads', 'switch', 'steps', 'dialog', 'attach'].includes(args.action)) {
+    const tabId = args.tabId ?? (session ? (await sessionTab(session).catch(() => undefined))?.id : undefined)
     if (await sensitiveTab(tabId)) return json({ success: false, redacted: true, snapshot: MASKED, error: '已遮挡保险箱代填页面' })
   }
   if (args.action === 'handoff') {
@@ -430,9 +449,12 @@ export async function runTool(args = {}, label = args.action, context = {}) {
     } catch (error) { return json({ success: false, screen, error: error.message }) }
   }
   try {
-    if (reads(args)) return withNotes(await runAction(args), session)
+    if (reads(args)) {
+      const res = await runAction(args, context)
+      return session ? withNotes(res, session) : res
+    }
     // Answering the page's dialog does not wait behind the session's other steps (one of them may be what it holds).
-    if (args.action === 'dialog') return withNotes(await screens.agent(TARGET, screen, () => runAction(args), label), session)
+    if (args.action === 'dialog') return withNotes(await screens.agent(TARGET, screen, () => runAction(args, context), label), session)
     const start = Date.now()
     const result = await serial(`agent:${session}`, () => screens.agent(TARGET, screen, async () => {
       // The page's own script errors from now on (page.errorsSince reads them for aftermath).
@@ -447,7 +469,7 @@ export async function runTool(args = {}, label = args.action, context = {}) {
     return withNotes(OFF_PAGE.has(args.action) ? result : await aftermath(result, session, start), session)
   } catch (error) {
     // The page did not answer: a dialog that opened while the extension was not watching may hold it.
-    if (error instanceof DialogUnseen || /did not answer within/.test(String(error?.message))) {
+    if (session && (error instanceof DialogUnseen || /did not answer within/.test(String(error?.message)))) {
       const tab = await sessionTab(session).catch(() => undefined)
       if (tab && (error instanceof DialogUnseen || await page.heldByDialog(tab.id))) return withNotes(json(unseenBody({ url: tab.url, title: tab.title })), session)
     }
@@ -456,14 +478,15 @@ export async function runTool(args = {}, label = args.action, context = {}) {
 }
 
 async function runAction(args, context = {}) {
-  const session = String(args.session ?? '')
-  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(session)) throw new Error('session must be 1–64 letters, digits, _ . or -')
+  const optional = isSessionOptional(args)
+  const session = args.session === undefined || args.session === null ? '' : String(args.session)
+  if (!optional && !/^[A-Za-z0-9_.-]{1,64}$/.test(session)) throw new Error('session must be 1–64 letters, digits, _ . or -')
   const action = args.action
   if (!ACTIONS.includes(action)) throw new Error(`action must be one of ${ACTIONS.join(', ')}`)
   if (action === 'tools') return json({ success: true, actions: ACTIONS, stepActions: STEP_ACTIONS })
   // A dialog of the page blocks it: everything that touches the page waits for the answer.
-  if (!OFF_PAGE.has(action)) {
-    const open = await sessionTab(session).catch(() => undefined)
+  if (!OFF_PAGE.has(action) && !(args.tabId !== undefined && ['text', 'snapshot', 'screenshot'].includes(action))) {
+    const open = session ? await sessionTab(session).catch(() => undefined) : undefined
     const dialog = open && pendingDialog(open.id)
     if (dialog?.unseen) return json(unseenBody({ url: open.url, title: open.title }))
     if (dialog) return json({ success: false, dialog: { type: dialog.type, message: dialog.message }, error: `Nothing was done: ${noteFor(dialog)}` })
@@ -514,19 +537,86 @@ async function runAction(args, context = {}) {
       ...(args.observe !== false ? await look(session, tab.id, args) : {}) })
   }
   if (action === 'tabs') {
-    const tabs = args.all === true ? await allTabs(session) : await listTabs(session)
+    const tabs = args.all === true ? await allTabs(session || undefined) : await listTabs(session || undefined)
     return json({ success: true, tabs: await Promise.all(tabs.map(async tab =>
       await sensitiveTab(tab.tabId) ? { ...tab, url: undefined, title: MASKED } : tab)) })
   }
-  // Reading another tab (the person's own, in any window): its text only, without switching to it.
-  if (action === 'text' && args.tabId !== undefined) {
-    const tab = await chrome.tabs.get(Number(args.tabId)).catch(() => undefined)
+  // Background read-only inspection of any existing tab (text / snapshot / screenshot with tabId):
+  // NEVER switches tabs, NEVER steals window focus, NEVER issues forInput coordinate credentials.
+  if (['text', 'snapshot', 'screenshot'].includes(action) && args.tabId !== undefined) {
+    const tabId = Number(args.tabId)
+    if (!Number.isInteger(tabId) || tabId < 0) throw new Error('tabId must be a valid integer tab ID (from tabs with all: true)')
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined)
     if (!tab) throw new Error('No tab with that tabId; list them with tabs (all true)')
-    if (tab.discarded) return json({ success: true, page: { url: tab.url, title: tab.title }, asleep: true, note: 'The browser put this tab to sleep: its page is not loaded, so only its title and address are known.' })
-    if (!/^https?:/.test(tab.url ?? '')) return json({ success: true, page: { url: tab.url, title: tab.title }, note: 'Not a web page (a browser page): only its title and address are known.' })
-    // A frozen background tab answers no script: wake its page (it stays where it is, not reloaded) to read it.
-    if (tab.frozen) await withDebugger(tab.id, send => send('Page.setWebLifecycleState', { state: 'active' }))
-    return json({ success: true, page: { url: tab.url, title: tab.title }, action: 'text', ...textRead(await page.readText(tab.id, undefined, { offset: args.offset, maxChars: args.maxChars })) })
+    if (protectedPage(tab.url, ruleOf(context.protectedPages))) {
+      return json({ success: false, errorCode: 'LINXIQ_OWN_UI', error: '这是灵栖自己的页面，只能由本人操作；已拒绝读取。' })
+    }
+    if (action === 'screenshot' && (args.forInput === true || args.marks === true || args.ref !== undefined)) {
+      throw new Error('对现有标签页进行后台只读 screenshot({ tabId }) 时不支持 forInput / marks / ref（不签发坐标点击凭据）；如需交互操作请先用 action: "attach" 申请用户授权。')
+    }
+    if (tab.discarded) {
+      return json({ success: true, tabId: tab.id, readOnly: true, page: { url: tab.url, title: tab.title }, asleep: true, note: 'The browser put this tab to sleep: its page is not loaded, so only its title and address are known.' })
+    }
+    if (!/^https?:/.test(tab.url ?? '')) {
+      return json({ success: true, tabId: tab.id, readOnly: true, page: { url: tab.url, title: tab.title }, note: 'Not a web page (a browser page): only its title and address are known.' })
+    }
+    // A frozen background tab answers no script: wake its lifecycle only (stays in place, not switched, not reloaded).
+    if (tab.frozen) await withDebugger(tab.id, send => send('Page.setWebLifecycleState', { state: 'active' })).catch(() => {})
+    if (await page.containsSensitiveInput(tab.id).catch(() => false)) {
+      return json({ success: false, redacted: true, error: '该标签页包含密码、验证码或支付等敏感输入，已禁止只读读取或截图。' })
+    }
+    if (action === 'text') {
+      return json({ success: true, tabId: tab.id, readOnly: true, page: { url: tab.url, title: tab.title }, action: 'text', ...textRead(await page.readText(tab.id, undefined, { offset: args.offset, maxChars: args.maxChars })) })
+    }
+    if (action === 'snapshot') {
+      const snap = await page.snapshot(tab.id, { offset: args.offset, ref: args.ref })
+      return json({ success: true, tabId: tab.id, readOnly: true, page: { url: tab.url, title: tab.title }, action: 'snapshot', snapshot: snap })
+    }
+    const { data, note } = await page.backgroundScreenshot(tab, { fullPage: args.fullPage === true })
+    return {
+      text: JSON.stringify({ success: true, tabId: tab.id, readOnly: true, page: { url: tab.url, title: tab.title }, ...(note ? { note } : {}) }),
+      images: [{ data, mimeType: 'image/jpeg' }],
+    }
+  }
+  if (action === 'attach') {
+    const tabId = Number(args.tabId)
+    if (!Number.isInteger(tabId) || tabId < 0) throw new Error('attach takes tabId: the integer ID of an existing tab (from tabs with all: true)')
+    const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
+    if (!reason || reason.length > 300) throw new Error('attach requires reason (1–300 chars) explaining why you need to operate this user tab')
+    if (context.attachApproved !== true) {
+      throw new Error('attach 必须经过本机宿主与用户显式确认授权，不能绕过授权直接绑定现有标签页。')
+    }
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+    if (!tab) throw new Error('No tab with that tabId; it may have been closed')
+    if (protectedPage(tab.url, ruleOf(context.protectedPages))) {
+      return json({ success: false, errorCode: 'LINXIQ_OWN_UI', error: '这是灵栖自己的页面，禁止绑定。' })
+    }
+    if (!/^https?:/.test(tab.url ?? '')) throw new Error('只能绑定普通 http(s) 网页标签，不支持浏览器内置页面')
+    if (await sensitiveTab(tab.id) || await page.containsSensitiveInput(tab.id).catch(() => false)) {
+      throw new Error('该标签页包含密码、验证码或支付等敏感输入，禁止绑定。')
+    }
+    const adopted = await adoptTab(session, tab.id, { operator: context.operator?.id, label: context.operator?.label })
+    clearSessionRevoked(session)
+    return json({
+      success: true,
+      attached: true,
+      inPlace: true,
+      tabId: adopted.id,
+      session,
+      page: { url: adopted.url, title: adopted.title },
+      note: '已获用户授权原地绑定此标签页（未刷新、未切换）。结束后请调 detach；detach 与 close 均只解绑、绝不关闭用户原有标签页。',
+    })
+  }
+  if (action === 'detach') {
+    const result = await detachSession(session)
+    closing.delete(session)
+    shown.delete(session)
+    return json({
+      success: true,
+      detached: result.detached,
+      ...(result.tabId !== undefined ? { tabId: result.tabId } : {}),
+      note: result.detached ? '已解绑标签页，用户原有标签页保持打开不变。' : '当前会话未绑定任何标签页。',
+    })
   }
   if (action === 'switch') {
     const tab = await bindSession(session, args.tabId)
@@ -905,6 +995,17 @@ const closing = new Set()
 async function closeAction(session) {
   const had = closing.has(session) || Boolean(await sessionTab(session))
   const outcome = await closeSession(session, tabId => page.closeTab(tabId))
+  if (outcome.detached) {
+    closing.delete(session)
+    shown.delete(session)
+    return json({
+      success: true,
+      closed: false,
+      detached: true,
+      tabId: outcome.tabId,
+      note: '该会话绑定的是用户原有标签页，已自动转为安全解绑（未关闭用户原本打开的标签页）。',
+    })
+  }
   if (outcome.closed) { closing.delete(session); shown.delete(session); return json({ success: true, closed: had }) }
   const tab = await chrome.tabs.get(outcome.tabId).catch(() => undefined)
   const info = tab ? { url: tab.url, title: tab.title } : undefined

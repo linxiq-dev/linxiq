@@ -994,6 +994,36 @@ export async function captureTab(tab, quality = 70) {
 const FULL_PAGE_MAX = 16_000
 
 /**
+ * Background-only CDP screenshot for an arbitrary tab (`screenshot({ tabId })`, P3-2).
+ * NEVER calls `chrome.tabs.captureVisibleTab` and NEVER activates or focuses the tab.
+ */
+export async function backgroundScreenshot(tab, { fullPage = false, quality = 70 } = {}) {
+  return withDebugger(tab.id, async send => {
+    if (tab.frozen) {
+      await send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {})
+    }
+    if (fullPage) {
+      const size = await viewport(tab.id).catch(() => undefined)
+      try {
+        return await within(CAPTURE_MS * 2, wholePage(send, size?.dpr ?? 1), 'The background capture')
+      } catch {
+        throw new Error('该后台标签页当前无法渲染完整画面（可能所在窗口已最小化）；请改用 snapshot({ tabId }) 或 text({ tabId }) 读取内容，或还原浏览器窗口后再截图。')
+      }
+    }
+    try {
+      const { data } = await within(
+        CAPTURE_MS,
+        send('Page.captureScreenshot', { format: 'jpeg', quality, fromSurface: true }),
+        'The background capture',
+      )
+      return { data }
+    } catch {
+      throw new Error('该后台标签页当前无法截取画面（可能所在窗口已最小化或未绘制 surface）；请改用 snapshot({ tabId }) 或 text({ tabId }) 读取页面，或取消最小化后再试。')
+    }
+  })
+}
+
+/**
  * The visible part of the tab (it must be the shown tab of its window), or with fullPage the whole page, also where it
  * scrolls in a box of its own → { data, note? }: a JPEG (base64), and what the picture leaves out.
  */

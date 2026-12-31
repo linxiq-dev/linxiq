@@ -98,8 +98,8 @@ const SCREENS_MS = 2 * 60 * 60_000, ASKED_MS = 3_000, SAID_MS = 800
  * The browser tool before any browser of the account has described it (only Agent browsers, none running yet): enough
  * to call it, which starts the browser; its full description comes with the next list.
  */
-const BROWSER_FALLBACK = { name: 'browser', description: 'Operate this browser through the linxiq extension: every call except action="status" names a session (one tab of your own); open starts it with a URL. The full description of this tool comes once the browser has started (call link_devices again).',
-  inputSchema: { type: 'object', properties: { session: { type: 'string', description: 'Named browser tab session (1-64 chars). Optional only for action="status".' }, action: { type: 'string' }, url: { type: 'string' } }, required: ['action'] } }
+const BROWSER_FALLBACK = { name: 'browser', description: 'Operate this browser through the linxiq extension: interactive calls name a session (one tab of your own); read-only status, tabs, or text/snapshot/screenshot with tabId work without switching tabs; attach/detach binds an existing user tab in place after owner approval. The full description of this tool comes once the browser has started (call link_devices again).',
+  inputSchema: { type: 'object', properties: { session: { type: 'string', description: 'Named browser tab session (1-64 chars). Optional for read-only action="status", "tabs", or "text"/"snapshot"/"screenshot" with tabId.' }, action: { type: 'string' }, url: { type: 'string' }, tabId: { type: 'integer' }, reason: { type: 'string' } }, required: ['action'] } }
 const FLOWS = `${PREFIX}flows`
 export const FLOWS_TOOL = { name: FLOWS,
   description: 'Account 做法库 (device flow library): list/read/run/export flows, draft from a browser session, propose/repair changes (owner approves), remember site notes/pace, or import Playwright JS. Steps use role+label/text and {{param}}; mark submit/delete/send irreversible: true and payments irreversible: "payment"; use action "person" for logins/OTPs. Never pass passwords/OTPs.',
@@ -572,13 +572,19 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     return operator
   }
+  // Attached user browser sessions opened during this MCP session (auto-detached on MCP session close).
+  const attachedBrowserSessions = new Map() // `${deviceId}/${browser}/${session}` -> { deviceId, connector, session }
   // Each logical conversation lets go of the tabs, windows and resource subscriptions it held when this process exits.
   const farewell = () => {
     stopResourceEvents?.()
     const subs = [...subscribedResources.entries()]
     subscribedResources.clear()
+    const attached = [...attachedBrowserSessions.values()]
+    attachedBrowserSessions.clear()
     return Promise.race([
       Promise.all([
+        ...attached.map(({ deviceId, connector, session }) =>
+          controller.call?.(deviceId, connector, 'browser', { action: 'detach', session }, { requestId: newRequestId() }).catch(() => {})),
         ...[...operators.values()].flatMap(operator =>
           [...operator.targets.keys()].map(deviceId => controller.endOperator?.(deviceId, operator.session).catch(() => {}))),
         ...subs.map(([uri, { deviceId, connector }]) =>
@@ -928,7 +934,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
             }
             if (props.session) {
               const sDesc = typeof props.session.description === 'string' ? props.session.description : 'Named browser tab session (1-64 chars).'
-              props.session = { ...props.session, description: sDesc.includes('status') ? sDesc : `${sDesc} Optional only for action="status".` }
+              props.session = { ...props.session, description: sDesc.includes('status') ? sDesc : `${sDesc} Optional for read-only action="status", "tabs", or "text"/"snapshot"/"screenshot" with tabId.` }
             }
             const req = Array.isArray(schema.required) ? schema.required.filter(r => r !== 'session') : undefined
             return {
@@ -1805,8 +1811,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           activeSessions,
         })
       }
-      if (toolName === 'browser' && target.browser && !['signin', 'handoff'].includes(rest.action) && (typeof rest.session !== 'string' || !rest.session.trim())) {
-        return oneText('session is required for link_browser actions other than "status" (1-64 chars [A-Za-z0-9_.-]).', true)
+      const browserSessionOptional = toolName === 'browser' && target.browser && (
+        ['signin', 'handoff', 'tabs', 'tools', 'recording'].includes(rest.action)
+        || (['text', 'snapshot', 'screenshot'].includes(rest.action) && Number.isInteger(rest.tabId))
+      )
+      if (toolName === 'browser' && target.browser && !browserSessionOptional && (typeof rest.session !== 'string' || !rest.session.trim())) {
+        return oneText('session is required for interactive link_browser actions (1-64 chars [A-Za-z0-9_.-]); omit only for read-only status/tabs or text/snapshot/screenshot with tabId.', true)
       }
       // A browser that is not running starts first (link.browserOpen); one that closed since the list starts again once.
       const start = async () => {
@@ -1839,6 +1849,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       let stateBefore
       if (toolName === 'browser' && target.browser) {
         if (rest.action === 'signin' || rest.action === 'handoff') rest = { ...rest, session: rest.session ?? 'signin', timeoutMs: rest.action === 'handoff' ? 630_000 : 660_000 }
+        if (rest.action === 'attach') rest = { ...rest, timeoutMs: 180_000 }
         if (rest.action === 'fill' && typeof rest.text === 'object') rest = { ...rest, timeoutMs: 660_000 }
         rest = await paceForCall(target, rest)
         const known = typeof rest.session === 'string' ? sessions.get(`${target.deviceId}/${target.browser}/${rest.session}`) : undefined
@@ -1864,6 +1875,17 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       let result
       try { result = await callAgentTool({ toolName, args: rest, target, invoke, openJevSettings, signal }) }
       finally { helpWatch.abort() }
+      if (toolName === 'browser' && target.browser && typeof rest.session === 'string' && rest.session) {
+        const attachKey = `${target.deviceId}/${target.browser}/${rest.session}`
+        if (rest.action === 'attach' && !result.isError) {
+          try {
+            const parsed = JSON.parse(result.content?.[0]?.text ?? '{}')
+            if (parsed?.attached === true) attachedBrowserSessions.set(attachKey, { deviceId: target.deviceId, connector, session: rest.session })
+          } catch { /* ignore */ }
+        } else if ((rest.action === 'detach' || rest.action === 'close') && !result.isError) {
+          attachedBrowserSessions.delete(attachKey)
+        }
+      }
       if (stateBefore && !result.isError) { try { afterBrowserCall(target, rest, result, stateBefore) } catch { /* the answer goes back as it is */ } }
       operation?.finish(signal.aborted ? 'cancelled' : result.isError ? 'failed' : 'returned')
       const content = compactResult(result.content)

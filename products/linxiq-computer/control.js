@@ -276,6 +276,7 @@ export class OwnerControl {
     if (method === 'feedback' && this.feedback) return this.feedback(params)
     if (method === 'openWebView' && this.openWebView) return this.openWebView(params)
     if (method === 'webviewIpc' && this.webviewIpc) return this.webviewIpc(params)
+    if (method === 'renameDevice' && this.renameDevice) return this.renameDevice(params)
     if (method === 'status') {
       // The tray reads the macOS permissions (it runs as linxiq) and sends them with its reads.
       if (params.permissions) this.problems?.report(params.permissions)

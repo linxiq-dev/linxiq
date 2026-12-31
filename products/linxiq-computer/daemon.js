@@ -3,6 +3,7 @@ import { cpSync, mkdirSync, openSync, closeSync, statSync, readFileSync, renameS
 import { dirname, join } from 'node:path'
 import { once } from 'node:events'
 import { setTimeout } from 'node:timers/promises'
+import { cleanQuitFlag } from './paths.js'
 
 /** The variables a proxy is told by (Node reads them with NODE_USE_ENV_PROXY), each checked; anything else is dropped. */
 const PROXY_NAMES = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy']
@@ -165,6 +166,60 @@ const RESTART_FOR_UPDATE = 76
 const HEALTHY_UPDATE_UPTIME_MS = 15_000
 const RAPID_CRASH_UPTIME_MS = 10_000
 const ROLLBACK_AFTER_CRASHES = 3
+export const SUPERVISOR_STATE_FILE = 'supervisor-state.json'
+const SUPERVISOR_HEARTBEAT_MS = 60_000
+
+function supervisorStatePath(home) {
+  return join(home, 'logs', SUPERVISOR_STATE_FILE)
+}
+
+function writeSupervisorState(home, state) {
+  try {
+    mkdirSync(join(home, 'logs'), { recursive: true, mode: 0o700 })
+    writeFileSync(supervisorStatePath(home), JSON.stringify(state, null, 2) + '\n', { mode: 0o600 })
+  } catch { /* best-effort diagnostic state */ }
+}
+
+/**
+ * Inspects the previous supervisor state on startup; if the previous run did not exit cleanly
+ * (no clean-quit flag and `clean !== true`), records an explicit unexpected-exit diagnostic line
+ * in `runtime.log` (e.g. SIGKILL, OOM, host reboot, or ephemeral cloud VM replacement).
+ */
+export function recordSupervisorBoot(home, writer, { pid = process.pid, now = () => new Date() } = {}) {
+  const file = supervisorStatePath(home)
+  let prev = null
+  try {
+    if (existsSync(file)) prev = JSON.parse(readFileSync(file, 'utf8'))
+  } catch { prev = null }
+  const cleanQuitPresent = existsSync(cleanQuitFlag(home))
+  let unexpected = null
+  if (prev && prev.clean !== true && !cleanQuitPresent) {
+    unexpected = {
+      pid: prev.pid ?? null,
+      startedAt: prev.startedAt ?? null,
+      lastAliveAt: prev.lastAliveAt ?? null,
+    }
+    writer?.writeLine(
+      'sup',
+      `previous supervisor run (pid=${prev.pid ?? 'unknown'}) ended unexpectedly (likely SIGKILL / host reboot / VM replacement; started=${prev.startedAt ?? 'unknown'}, lastAlive=${prev.lastAliveAt ?? 'unknown'})`,
+    )
+  }
+  const ts = now().toISOString()
+  const state = { pid, startedAt: ts, lastAliveAt: ts, clean: false }
+  writeSupervisorState(home, state)
+  return { state, unexpected }
+}
+
+export function markSupervisorCleanExit(home, state, reason = 'normal', { now = () => new Date() } = {}) {
+  const ts = now().toISOString()
+  writeSupervisorState(home, {
+    ...(state ?? { pid: process.pid }),
+    lastAliveAt: ts,
+    endedAt: ts,
+    clean: true,
+    reason,
+  })
+}
 
 function readPendingUpdate(home) {
   try {
@@ -224,8 +279,16 @@ export async function supervise({
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const log = join(dir, 'runtime.log')
   const writer = createRotatingLogWriter({ file: log })
+  const { state: supState } = recordSupervisorBoot(home, writer)
+  const heartbeat = globalThis.setInterval(() => {
+    supState.lastAliveAt = new Date().toISOString()
+    writeSupervisorState(home, supState)
+  }, SUPERVISOR_HEARTBEAT_MS)
+  heartbeat.unref?.()
+  let cleanExitReason = 'stopped'
   const lifetime = new AbortController()
   const onSignal = sig => {
+    cleanExitReason = `signal:${sig}`
     writer.writeLine('sup', `supervisor received ${sig}; stopping runtime`)
     lifetime.abort()
   }
@@ -275,6 +338,7 @@ export async function supervise({
       if (code === RESTART_WITH_PROXY && proxy) continue
       if (code === RESTART_FOR_UPDATE) {
         if (selfRestartSupervisor) {
+          cleanExitReason = 'update_reexec'
           writer.writeLine('sup', `re-execing supervisor from upgraded runtime (${script})`)
           try {
             const upgraded = spawn(process.execPath, [script, 'daemon', ...args], {
@@ -308,13 +372,18 @@ export async function supervise({
       } else {
         rapidPendingCrashes = 0
       }
-      if (code === 0 || code === 73 || (code === 1 && uptimeMs < 500 && retry >= 30_000)) break
+      if (code === 0 || code === 73 || (code === 1 && uptimeMs < 500 && retry >= 30_000)) {
+        cleanExitReason = `child_exit:${code}`
+        break
+      }
       if (uptimeMs > 60_000) retry = 1000
       writer.writeLine('sup', `restarting runtime in ${retry}ms`)
       await setTimeout(retry, undefined, { signal: lifetime.signal }).catch(() => {})
       retry = Math.min(retry * 2, 30_000)
     }
   } finally {
+    globalThis.clearInterval(heartbeat)
+    markSupervisorCleanExit(home, supState, cleanExitReason)
     writer.close()
     process.removeListener('SIGINT', onSigint); process.removeListener('SIGTERM', onSigterm)
     if (process.platform !== 'win32') process.removeListener('SIGHUP', onSighup)
