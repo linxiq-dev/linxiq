@@ -927,7 +927,7 @@ export async function runStdioBridge({
   let stopped = false
 
   async function tryEnsureDaemon(reason) {
-    if (stopped || typeof ensureDaemon !== 'function') return false
+    if (typeof ensureDaemon !== 'function') return false
     if (!bootstrapPromise) {
       bootstrapPromise = Promise.resolve()
         .then(() => ensureDaemon({ dataDir: resolvedDiscoveryDir, reason }))
@@ -1224,6 +1224,9 @@ export async function runStdioBridge({
       task.finally(() => inFlight.delete(task)).catch(() => {})
     }
   } finally {
+    // If stdin closed right after sending initialize (e.g. piped one-shot probe), let the initial
+    // session establishment / on-demand daemon bootstrap finish before tearing down.
+    if (!sessionId && firstRequest) await firstRequest.catch(() => {})
     stopped = true
     stopSse()
     // DELETE aborts this session's device calls before waiting for their HTTP responses.

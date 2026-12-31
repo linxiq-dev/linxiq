@@ -4776,19 +4776,29 @@ async function ensureLocalDaemon({ dataDir = baseHome, force = false, waitMs = 1
   if (force && existsSync(flagPath)) {
     try { rmSync(flagPath, { force: true }) } catch { /* ignore */ }
   }
-  // Try systemd user unit on Linux first if present and responsive; otherwise spawn detached daemon directly.
+  // Try systemd user unit on Linux ONLY when it explicitly manages this same dataDir and runtime script;
+  // otherwise (or if systemd fails to bring up gateway.json promptly) fall back to detached `linxiq daemon`.
   let launchedViaSystemd = false
   if (process.platform === 'linux' && !process.env.INVOCATION_ID) {
     const unitFile = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user', 'linxiq.service')
     if (existsSync(unitFile)) {
-      launchedViaSystemd = await new Promise(resolveStart => {
-        const proc = spawn('systemctl', ['--user', 'start', 'linxiq.service'], { stdio: 'ignore' })
-        proc.once('error', () => resolveStart(false))
-        proc.once('exit', code => resolveStart(code === 0))
-      })
+      let unitMatches = false
+      try {
+        const unitText = readFileSync(unitFile, 'utf8')
+        const resolvedScript = resolve(process.argv[1] ?? '')
+        const resolvedDataDir = resolve(dataDir)
+        unitMatches = unitText.includes(`LINXIQ_HOME=${resolvedDataDir}`) && (!resolvedScript || unitText.includes(resolvedScript))
+      } catch { unitMatches = false }
+      if (unitMatches) {
+        launchedViaSystemd = await new Promise(resolveStart => {
+          const proc = spawn('systemctl', ['--user', 'start', 'linxiq.service'], { stdio: 'ignore' })
+          proc.once('error', () => resolveStart(false))
+          proc.once('exit', code => resolveStart(code === 0))
+        })
+      }
     }
   }
-  if (!launchedViaSystemd) {
+  const spawnDetachedDaemon = () => {
     const child = spawn(process.execPath, [process.argv[1], 'daemon'], {
       detached: true,
       stdio: 'ignore',
@@ -4798,10 +4808,24 @@ async function ensureLocalDaemon({ dataDir = baseHome, force = false, waitMs = 1
     child.unref()
   }
   const deadline = Date.now() + Math.max(1000, waitMs)
+  if (launchedViaSystemd) {
+    const systemdWaitUntil = Math.min(deadline, Date.now() + 3500)
+    while (Date.now() < systemdWaitUntil) {
+      const ready = await probeLocalGatewayHealth(dataDir, { timeoutMs: 1000 })
+      if (ready.ok) {
+        return { ok: true, started: true, via: 'systemd', gatewayUrl: ready.url, version: ready.version }
+      }
+      await new Promise(r => setTimeout(r, 250))
+    }
+    launchedViaSystemd = false
+    spawnDetachedDaemon()
+  } else {
+    spawnDetachedDaemon()
+  }
   while (Date.now() < deadline) {
     const ready = await probeLocalGatewayHealth(dataDir, { timeoutMs: 1000 })
     if (ready.ok) {
-      return { ok: true, started: true, via: launchedViaSystemd ? 'systemd' : 'daemon', gatewayUrl: ready.url, version: ready.version }
+      return { ok: true, started: true, via: 'daemon', gatewayUrl: ready.url, version: ready.version }
     }
     await new Promise(r => setTimeout(r, 250))
   }

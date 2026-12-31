@@ -167,15 +167,14 @@ test('P3-3 mcp-gateway.js: runStdioBridge auto-bootstraps daemon on missing gate
     output2.setEncoding('utf8')
     output2.on('data', chunk => { out2 += chunk })
 
+    // Also verify immediate stdin EOF right after initialize (e.g. piped one-shot probe) still completes bootstrap!
     const bridge2 = runStdioBridge({ dataDir, input: input2, output: output2, ensureDaemon })
-    input2.write(JSON.stringify({
+    input2.end(JSON.stringify({
       jsonrpc: '2.0',
       id: 2,
       method: 'initialize',
       params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'qa-test', version: '1.0' } },
     }) + '\n')
-    await new Promise(r => setTimeout(r, 1200))
-    input2.end()
     await bridge2
 
     assert.deepEqual(bootReasons, ['conn_refused'])
