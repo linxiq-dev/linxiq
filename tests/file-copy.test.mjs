@@ -244,27 +244,30 @@ test('the command is one a shell takes as it is', { skip: process.platform === '
 })
 
 test('rc.24: 10 MiB sendFile uses 256 KiB pieces (<=4 concurrent), throttles to serial recovery on link drop, and verifies SHA-256', async t => {
-  let inflight = 0, maxInflight = 0, maxPiece = 0, putCalls = 0, droppedOnce = false
-  let inflightRightAfterDrop = 0
+  let inflight = 0, maxInflight = 0, maxPiece = 0, putCalls = 0, droppedOnce = false, drainedAfterDrop = false
+  let postDropMaxInflight = 0, postDropChecks = 0
   const { here, there, ask, waits } = computers(t, async (args, run) => {
     if (args.action === 'put') {
-      putCalls++
+      const callNo = ++putCalls
       const len = Buffer.from(args.data, 'base64').length
       if (len > maxPiece) maxPiece = len
       inflight++
       if (inflight > maxInflight) maxInflight = inflight
+      if (drainedAfterDrop && postDropChecks < 3) {
+        postDropChecks++
+        if (inflight > postDropMaxInflight) postDropMaxInflight = inflight
+      }
       try {
         await new Promise(r => setTimeout(r, 2))
         // Simulate a transport drop right around 1.0 MB (5th 256 KiB piece).
-        if (!droppedOnce && putCalls === 5) {
+        if (!droppedOnce && callNo === 5) {
           droppedOnce = true
           throw Object.assign(new Error('RPC link.mcp terminated because the remote transport closed'), { code: 'TRANSPORT_CLOSED' })
         }
-        // 7th put call is the first fresh piece launched after the drop + retry settle -> must run serially (inflight === 1).
-        if (droppedOnce && putCalls === 7) inflightRightAfterDrop = inflight
         return await run(args)
       } finally {
         inflight--
+        if (droppedOnce && inflight === 0) drainedAfterDrop = true
       }
     }
     return run(args)
@@ -280,5 +283,6 @@ test('rc.24: 10 MiB sendFile uses 256 KiB pieces (<=4 concurrent), throttles to 
   assert.equal(maxPiece, SEND_PIECE_BYTES, 'sendFile must split into 256 KiB pieces')
   assert.ok(maxInflight <= 4, `expected <=4 concurrent puts, saw ${maxInflight}`)
   assert.equal(droppedOnce, true)
-  assert.equal(inflightRightAfterDrop, 1, 'recovery after link drop must throttle to serial (window=1)')
+  assert.ok(postDropChecks >= 1, 'expected recovery pieces after transport drop')
+  assert.equal(postDropMaxInflight, 1, 'recovery after link drop must throttle to serial (window=1)')
 })
