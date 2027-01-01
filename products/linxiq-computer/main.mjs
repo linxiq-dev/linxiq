@@ -2706,6 +2706,9 @@ async function start() {
         'link.mcp': async (params, peer) => {
           const connector = params?.connector
           let message = params?.message
+          const trace = message?.method === 'tools/call'
+            ? peerToolTrace(message.params?.name, message.params?._meta?.['linxiq.com/requestId'], 'receiver')
+            : () => {}
           if (typeof connector === 'string' && connector.startsWith('plugin:')) {
             if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接没有插件权限')
             plugins.unsubscribed(peer, connector, message)
@@ -3166,7 +3169,7 @@ async function start() {
           const inner = message?.params?.arguments?.args
           const target = message?.params?.name === 'computer' && Number.isSafeInteger(inner?.window_id) ? { kind: 'window', pid: inner.pid, window_id: inner.window_id } : { kind: 'computer' }
           try {
-            return await operated(peer, message, target, async op => {
+            const result = await operated(peer, message, target, async op => {
               // The desktop driver session of this operator: its element tokens and screenshots are its own.
               let sent = op && message.params?.name === 'computer' ? { ...message, params: { ...message.params, arguments: { ...message.params.arguments, session: coordinator.driverSession(op) } } } : message
               // An action naming only an element_token goes to the window that token was read from.
@@ -3188,17 +3191,19 @@ async function start() {
                   && Number.isSafeInteger(driverArgs.pid) && await isBrowserPid(driverArgs.pid)) {
                 sent = { ...sent, params: { ...sent.params, arguments: { ...sent.params.arguments, args: { ...driverArgs, delivery_mode: 'foreground' } } } }
               }
-              const reply = await control.guard(peer, connector, sent, async () => ({ message: await server(sent, { signal, caller: { ...peerOf(peer), operator: op?.key,
+              const reply = await control.guard(peer, connector, sent, async () => { trace('handler-start'); return { message: await server(sent, { signal, caller: { ...peerOf(peer), operator: op?.key,
                 assistant: op?.assistant, task: op?.task, files: !grant && agentScopes.allows(peer.deviceId, 'files'),
-                ...(grant?.kind === 'assist' ? { guest: { grantId: grant.grantId, person: guests.personOf(grant.grantId), files: grant.permissions.files === true } } : {}), master: String(sent.params?._meta?.['linxiq.com/operator']?.master ?? '').slice(0, 80) } }) }), signal)
+                ...(grant?.kind === 'assist' ? { guest: { grantId: grant.grantId, person: guests.personOf(grant.grantId), files: grant.permissions.files === true } } : {}), master: String(sent.params?._meta?.['linxiq.com/operator']?.master ?? '').slice(0, 80) } }) } }, signal)
               // Where this step acted: the operator's cursor on the HUD moves there (pointer.js).
               if (op && !signal.aborted && message.params?.name === 'computer') pointers.seen(op, sent.params.arguments, reply)
               // A read of a browser window: its page is better operated with the browser tool (once per operator and window).
               return op && message.params?.name === 'computer' && message.params.arguments?.action === 'get_window_state' ? browserHint(reply, { browsers: browsers.list(), computer: settings.name, operator: op.id, seen: hinted }) : reply
             })
+            trace(result?.message?.result?.isError ? 'tool-error' : 'handler-finished')
+            return result
           }
           // The controller (and its Agent) is told what the owner did (paused, disconnected, ended), not that something failed.
-          catch (error) { throw toRpcError(error) }
+          catch (error) { trace('receiver-error', error); throw toRpcError(error) }
         },
         /** What the owner's tray shows, for a controller's device card: online, paused, who operates. Read-only. */
         'link.status': () => {
@@ -4133,6 +4138,23 @@ async function start() {
     try { result.connectors.push(...await plugins.describe({ deviceId: hostId })) } catch {}
     return result
   }
+  // Compare caller and receiver without logging command text, file paths, secrets,
+  // identities or arbitrary exception messages. Tags only cover command/files.
+  function peerToolTrace(name, requestId, side) {
+    if (!['command', 'files'].includes(name) || typeof requestId !== 'string' || !requestId || requestId.length > 256) return () => {}
+    const tag = createHash('sha256').update(requestId).digest('hex').slice(0, 16)
+    const start = performance.now()
+    const report = (phase, error) => {
+      const code = error?.code
+      const safeCode = ['NOT_SENT', 'MAY_HAVE_RUN', 'TRANSPORT_CLOSED', 'CONNECTION_FAILED', 'CONNECTION_BROKE',
+        'SECURE_CHANNEL_FAILED', 'RPC_TIMEOUT', 'HOST_OFFLINE', 'PERMISSION_DENIED', 'ABORT_ERR'].includes(code) ? code
+        : error ? 'OTHER' : undefined
+      console.log('peer tool stage', JSON.stringify({ side, tool: name, requestTag: tag, phase, elapsedMs: Math.round(performance.now() - start),
+        ...(safeCode !== undefined ? { code: safeCode } : {}) }))
+    }
+    report('start')
+    return report
+  }
   const withAccountLink = run => async (...args) => run(await desktopController(), ...args)
   mcpDeviceTools = createMcpDeviceTools({
     version: VERSION, masterName: settings.name, masterId: settings.machineId, masterDeviceId: () => hostId,
@@ -4178,7 +4200,18 @@ async function start() {
           if (!listeners.size) gatewayResourceListeners.delete(sessionId)
         }
       },
-      call: withAccountLink((link, deviceId, connector, name, args, options) => callDevice(link, deviceId, connector, name, args, options)),
+      call: async (deviceId, connector, name, args, options = {}) => {
+        const trace = peerToolTrace(name, options.requestId, 'caller')
+        try {
+          options.signal?.throwIfAborted()
+          const link = await desktopController()
+          options.signal?.throwIfAborted()
+          trace('controller-ready')
+          const result = await callDevice(link, deviceId, connector, name, args, options)
+          trace(result?.isError ? 'tool-error' : 'result')
+          return result
+        } catch (error) { trace('caller-error', error); throw error }
+      },
       directFile: withAccountLink((link, deviceId, params, signal) => askOver(link, deviceId,
         remote => remote.client.rpc('file.direct.tcp', params, signal, { timeoutMs: 8_000 }),
         { reads: params?.op === 'fetch_offer' })),
