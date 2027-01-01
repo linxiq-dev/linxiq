@@ -195,3 +195,35 @@ test('pre-aborted signal does not initiate a session or dispatch any operation',
   await assert.rejects(dt.call('new','agent','link_command',{device:'x'},{signal:abort.signal,requestId:1}),/Cancelled/)
   assert.equal(touched,0)
 })
+
+test('gateway core handlers receive the per-request signal; cancellation leaves the other core operation untouched', async t => {
+  const root=mkdtempSync(join(tmpdir(),'lxq-core-abort-'))
+  const started=Promise.withResolvers()
+  const seen=[]
+  const gw=await createLocalMcpGateway({dataDir:join(root,'data'),driveDir:join(root,'drive'),coreTools:[{
+    name:'link_qa_core',
+    inputSchema:{type:'object',properties:{wait:{type:'boolean'}}},
+    async call(args, {requestId, signal}) {
+      assert.ok(signal instanceof AbortSignal)
+      seen.push({requestId,signal})
+      if(!args.wait) return {content:[{type:'text',text:'ok'}]}
+      started.resolve()
+      return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+    },
+  }]})
+  t.after(async()=>{await gw.close();rmSync(root,{recursive:true,force:true})})
+  const input=new PassThrough(),output=new PassThrough(),replies=new Map()
+  output.on('data',chunk=>{for(const line of String(chunk).split('\n'))if(line.trim()){const msg=JSON.parse(line);replies.get(msg.id)?.resolve(msg)}})
+  const bridge=runStdioBridge({dataDir:join(root,'data'),input,output})
+  function call(id,method,params){const pending=Promise.withResolvers();replies.set(id,pending);input.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');return pending.promise}
+  await call(1,'initialize',{clientInfo:{name:'qa-core',version:'1'}})
+  const held=call(2,'tools/call',{name:'link_qa_core',arguments:{wait:true}})
+  await started.promise
+  assert.equal((await call(3,'tools/call',{name:'link_qa_core',arguments:{wait:false}})).result.content[0].text,'ok')
+  input.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/cancelled',params:{requestId:2}})+'\n')
+  assert.match((await held).result.content[0].text,/Cancelled/)
+  assert.equal(seen.length,2)
+  assert.equal(seen[0].signal.aborted,true)
+  assert.equal(seen[1].signal.aborted,false)
+  input.end(); await bridge
+})
