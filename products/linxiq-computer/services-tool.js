@@ -47,6 +47,7 @@ export function createServicesTool({ services, access = () => undefined, command
       result = await calls.call({
         target,
         method: args.method,
+        ...(options.signal ? { signal: options.signal } : {}),
         path: args.path,
         headers: args.headers ?? {},
         body: args.body,

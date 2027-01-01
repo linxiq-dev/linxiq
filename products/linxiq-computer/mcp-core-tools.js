@@ -7,6 +7,8 @@
  * `additionalProperties` is `false`, so both `action` and legacy `op` are explicit schema fields.
  */
 
+import { withServiceDeadline } from './service-call-deadline.js'
+
 const STORAGE_OPS = ['list', 'read', 'write', 'delete', 'restore', 'history', 'pin', 'unpin', 'conflicts', 'status', 'sync', 'resolve', 'quota']
 const DIRECT_UPLOAD_MAX_BYTES = 4 * 1024 * 1024
 
@@ -267,7 +269,7 @@ export function createLinkServicesCoreTool(deps) {
     name: 'link_services',
     description: 'List, publish, pause, resume, delete/remove, call, or read large responses of HTTP/WS shared services (1.0). action="list" without device returns account service registry; action="publish" {name, localPort or url, slug?, entry?} publishes a local app; action="call" {serviceId/slug/target, method?, path?, headers?, body?, saveToPath?, timeoutMs?} sends one authenticated request (responses >64 KiB up to 100 MiB are automatically spooled to savedPath with responseId, or written directly to saveToPath); action="read_response" {responseId, offset?, maxBytes?, encoding?} reads chunks of a spooled large response. Legacy op:"list" returns the raw registry.',
     inputSchema: SERVICES_TOOL_SCHEMA,
-    async call(args = {}, { agentLabel = 'Agent', sessionId, requestId } = {}) {
+    async call(args = {}, { agentLabel = 'Agent', sessionId, requestId, signal } = {}) {
       const action = args.action ?? args.op
       if (!action) throw Object.assign(new Error('请传 action（list/publish/pause/resume/delete/call）或 op: "list"'), { code: 'INVALID_REQUEST' })
       const callDevice = (forwardArgs) => deps.callDevice({ args: forwardArgs, agentLabel, sessionId, requestId })
@@ -338,26 +340,31 @@ export function createLinkServicesCoreTool(deps) {
       }
 
       if (action === 'call') {
-        if (args.device && !deps.isLocalDevice(args.device)) {
-          const { device: _d, action: _a, op: _o, ...rest } = args
-          return callDevice({ action: 'call', device: args.device, ...rest, target: args.target ?? args.url })
-        }
-        const access = deps.serviceAccess()
-        if (!access) throw new Error('这台电脑还没有登录灵栖账号，不能调用共享服务')
-        let target = args.target ?? args.url
-        if (!target && (args.serviceId || args.slug || args.name)) {
-          const item = matchItem(await registryItems(), args)
-          target = item?.host ? `https://${item.host}` : (item?.slug ?? args.slug ?? args.name)
-        }
-        if (!target) throw Object.assign(new Error('调用服务需要 serviceId、slug 或 target（https 地址/服务名）'), { code: 'INVALID_REQUEST' })
-        const out = await access.call({
-          target, method: args.method ?? 'GET', path: args.path,
-          headers: args.headers ?? {},
-          ...(args.body !== undefined ? { body: args.body } : {}),
-          ...(args.saveToPath !== undefined ? { saveToPath: args.saveToPath } : {}),
-          ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+        return withServiceDeadline(args.timeoutMs, signal, async callSignal => {
+          if (args.device && !deps.isLocalDevice(args.device)) {
+            const { device: _d, action: _a, op: _o, ...rest } = args
+            return deps.callDevice({ args: { action: 'call', device: args.device, ...rest, target: args.target ?? args.url }, agentLabel, sessionId, requestId, signal: callSignal })
+          }
+          const access = deps.serviceAccess()
+          if (!access) throw new Error('这台电脑还没有登录灵栖账号，不能调用共享服务')
+          let target = args.target ?? args.url
+          if (!target && (args.serviceId || args.slug || args.name)) {
+            // Reuse the authenticated service directory instead of fetching a second, unbounded registry.
+            const items = access.catalogForCall ? await access.catalogForCall(callSignal) : await registryItems()
+            callSignal.throwIfAborted()
+            const item = matchItem(items, args)
+            target = item?.host ? `https://${item.host}` : (item?.slug ?? args.serviceId ?? args.slug ?? args.name)
+          }
+          if (!target) throw Object.assign(new Error('调用服务需要 serviceId、slug 或 target（https 地址/服务名）'), { code: 'INVALID_REQUEST' })
+          const out = await access.call({
+            target, signal: callSignal, method: args.method ?? 'GET', path: args.path,
+            headers: args.headers ?? {},
+            ...(args.body !== undefined ? { body: args.body } : {}),
+            ...(args.saveToPath !== undefined ? { saveToPath: args.saveToPath } : {}),
+            ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+          })
+          return textResult(out)
         })
-        return textResult(out)
       }
 
       if (action === 'read_response') {

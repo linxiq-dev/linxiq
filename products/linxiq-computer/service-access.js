@@ -14,20 +14,21 @@
  * Local entries listen on 127.0.0.1 only: any program of this computer may use them.
  */
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, createWriteStream, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from 'node:fs'
+import { closeSync, createWriteStream, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync } from 'node:fs'
 import { createServer, request as localRequest } from 'node:http'
 import { connect as localConnect } from 'node:net'
 import { request as httpsRequest } from 'node:https'
 import { connect as tlsConnect } from 'node:tls'
+import { addAbortSignal, Readable } from 'node:stream'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { isSafeLoopbackBrowserRequest } from './storage/service-peer.js'
 
+import { normalizeCallTimeout, waitFor, withServiceDeadline } from './service-call-deadline.js'
+
 const LIST_TTL_MS = 60_000
 const MAX_CALL_BODY_BYTES = 65_536
 const MAX_SPOOL_BODY_BYTES = 100 * 1024 * 1024 // 100 MiB full response spool / saveToPath cap
-const DEFAULT_CALL_TIMEOUT_MS = 180_000 // 3 min default for slow LLM / image generation calls
-const MAX_CALL_TIMEOUT_MS = 600_000 // 10 min max (aligned with Go data-plane HeadTimeout)
 const RESPONSE_TTL_MS = 24 * 60 * 60_000
 const MAX_SPOOLED_FILES = 50
 const DEFAULT_READ_CHUNK_BYTES = 262_144 // 256 KiB per read_response chunk
@@ -69,11 +70,8 @@ function isTextLikeContentType(contentType) {
   return !ct || ct.startsWith('text/') || ct === 'application/json' || ct.endsWith('+json') || ct === 'application/xml' || ct.endsWith('+xml') || ct === 'application/javascript'
 }
 
-function normalizeCallTimeout(timeoutMs) {
-  if (timeoutMs === undefined || timeoutMs === null) return DEFAULT_CALL_TIMEOUT_MS
-  const n = Number(timeoutMs)
-  if (!Number.isFinite(n)) return DEFAULT_CALL_TIMEOUT_MS
-  return Math.max(1_000, Math.min(MAX_CALL_TIMEOUT_MS, Math.floor(n)))
+function discardResponse(response) {
+  try { response?.body?.cancel?.().catch(() => {}) } catch { /* already closed */ }
 }
 
 function normalizeSaveToPath(raw) {
@@ -109,7 +107,7 @@ function pruneSpoolDir(dir) {
  * - full streaming write to explicit `saveToPath` OR automatic overflow spool when `totalBytes > MAX_CALL_BODY_BYTES`
  * - incremental SHA-256 digest & totalBytes (up to `MAX_SPOOL_BODY_BYTES`)
  */
-async function collectServiceResponse({ stream, contentType, saveToPath, spoolDir }) {
+async function collectServiceResponse({ stream, contentType, saveToPath, spoolDir, signal }) {
   const previewChunks = []
   let previewBytes = 0
   let totalBytes = 0
@@ -118,38 +116,56 @@ async function collectServiceResponse({ stream, contentType, saveToPath, spoolDi
   const ext = extensionForContentType(contentType)
 
   let writer = null
+  let pendingPath = null
   let writerDone = null
   let savedPath = null
   let responseId = null
 
   const openWriter = targetPath => {
     mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 })
-    const ws = createWriteStream(targetPath, { mode: 0o600 })
+    pendingPath = targetPath + '.' + randomBytes(8).toString('hex') + '.part'
+    const ws = createWriteStream(pendingPath, { flags: 'wx', mode: 0o600, signal })
     writerDone = new Promise((resolve, reject) => {
       ws.once('finish', resolve)
       ws.once('error', reject)
     })
+    writerDone.catch(() => {}) // writes can fail before the final await
     writer = ws
     savedPath = targetPath
   }
 
   const writeChunk = async buf => {
     if (!writer) return
+    signal?.throwIfAborted()
+    if (writer.destroyed) await writerDone
     if (!writer.write(buf)) {
       await new Promise((resolve, reject) => {
         const onDrain = () => { cleanup(); resolve() }
         const onErr = err => { cleanup(); reject(err) }
-        const cleanup = () => { writer?.off('drain', onDrain); writer?.off('error', onErr) }
+        const onClose = () => onErr(writer.errored || new Error('Service response writer closed'))
+        const cleanup = () => { writer?.off('drain', onDrain); writer?.off('error', onErr); writer?.off('close', onClose) }
         writer.once('drain', onDrain)
         writer.once('error', onErr)
+        writer.once('close', onClose)
+        if (writer.destroyed) onClose()
       })
     }
   }
 
-  if (saveToPath) openWriter(saveToPath)
-
+  const finishWriter = async () => {
+    writer.end()
+    await writerDone
+    signal?.throwIfAborted()
+    renameSync(pendingPath, savedPath)
+    pendingPath = null
+  }
   try {
-    for await (const rawChunk of stream) {
+    signal?.throwIfAborted()
+    if (saveToPath) openWriter(saveToPath)
+    const input = !signal ? stream : addAbortSignal(signal, stream instanceof Readable ? stream :
+      typeof stream?.getReader === 'function' ? Readable.fromWeb(stream) : Readable.from(stream))
+    for await (const rawChunk of input) {
+      signal?.throwIfAborted()
       const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
       if (!buf.length) continue
       totalBytes += buf.length
@@ -183,77 +199,76 @@ async function collectServiceResponse({ stream, contentType, saveToPath, spoolDi
         }
       }
     }
-  } catch (err) {
-    try { writer?.destroy() } catch { /* ignore */ }
-    if (writerDone) writerDone.catch(() => {})
-    throw err
-  }
+    if (writer) await finishWriter()
 
-  if (writer) {
-    writer.end()
-    await writerDone
-  }
+    const sha256 = hash.digest('hex')
+    const previewBuf = Buffer.concat(previewChunks, previewBytes)
+    const truncated = totalBytes > MAX_CALL_BODY_BYTES
+    const textLike = isTextLikeContentType(contentType)
 
-  const sha256 = hash.digest('hex')
-  const previewBuf = Buffer.concat(previewChunks, previewBytes)
-  const truncated = totalBytes > MAX_CALL_BODY_BYTES
-  const textLike = isTextLikeContentType(contentType)
-
-  if (saveToPath) {
-    const preview = textLike ? truncateUtf8Buffer(previewBuf, Math.min(4096, MAX_CALL_BODY_BYTES)) : undefined
-    return {
-      savedPath,
-      totalBytes,
-      sha256,
-      ...(spoolLimitHit ? { spoolTruncatedAtBytes: MAX_SPOOL_BODY_BYTES } : {}),
-      ...(preview !== undefined ? { preview } : {}),
+    if (saveToPath) {
+      const preview = textLike ? truncateUtf8Buffer(previewBuf, Math.min(4096, MAX_CALL_BODY_BYTES)) : undefined
+      return {
+        savedPath,
+        totalBytes,
+        sha256,
+        ...(spoolLimitHit ? { spoolTruncatedAtBytes: MAX_SPOOL_BODY_BYTES } : {}),
+        ...(preview !== undefined ? { preview } : {}),
+      }
     }
-  }
 
-  // Binary responses (e.g. PNG/JPEG/PDF/ZIP/octet-stream) cannot be losslessly represented as UTF-8 text.
-  // Always spool binary payloads (>0 bytes) to disk when spoolDir is available so callers get exact bytes via savedPath/read_response
-  // instead of corrupted UTF-8 replacement characters in `body`.
-  if (!textLike && totalBytes > 0 && spoolDir && !savedPath) {
-    pruneSpoolDir(spoolDir)
-    responseId = `resp_${randomBytes(12).toString('hex')}`
-    openWriter(join(spoolDir, `${responseId}${ext}`))
-    await writeChunk(previewBuf)
-    writer.end()
-    await writerDone
-  }
+    // Binary responses (e.g. PNG/JPEG/PDF/ZIP/octet-stream) cannot be losslessly represented as UTF-8 text.
+    // Always spool binary payloads (>0 bytes) to disk when spoolDir is available so callers get exact bytes via savedPath/read_response
+    // instead of corrupted UTF-8 replacement characters in `body`.
+    if (!textLike && totalBytes > 0 && spoolDir && !savedPath) {
+      pruneSpoolDir(spoolDir)
+      responseId = `resp_${randomBytes(12).toString('hex')}`
+      openWriter(join(spoolDir, `${responseId}${ext}`))
+      await writeChunk(previewBuf)
+      await finishWriter()
+    }
 
-  if (!textLike && savedPath) {
+    if (!textLike && savedPath) {
+      return {
+        binary: true,
+        truncated,
+        totalBytes,
+        returnedBytes: 0,
+        savedPath,
+        ...(responseId ? { responseId } : {}),
+        sha256,
+        ...(spoolLimitHit ? { spoolTruncatedAtBytes: MAX_SPOOL_BODY_BYTES } : {}),
+        hint: `Binary response (${totalBytes} bytes, ${String(contentType ?? 'application/octet-stream')}) was saved losslessly to savedPath. Read savedPath directly, or read base64 chunks via link_services action="read_response" with responseId="${responseId}" (encoding="base64", offset, maxBytes), or pass saveToPath on call.`,
+      }
+    }
+
+    if (!truncated) {
+      return { body: previewBuf.toString('utf8') }
+    }
+    // Put metadata (savedPath/responseId/totalBytes/sha256/hint) BEFORE the truncated text preview so
+    // downstream MCP clients that truncate long tool output never lose the spool pointer at the tail.
+    const bodyText = truncateUtf8Buffer(previewBuf, MAX_CALL_BODY_BYTES)
     return {
-      binary: true,
-      truncated,
+      truncated: true,
       totalBytes,
-      returnedBytes: 0,
-      savedPath,
+      returnedBytes: Buffer.byteLength(bodyText, 'utf8'),
+      ...(savedPath ? { savedPath } : {}),
       ...(responseId ? { responseId } : {}),
       sha256,
       ...(spoolLimitHit ? { spoolTruncatedAtBytes: MAX_SPOOL_BODY_BYTES } : {}),
-      hint: `Binary response (${totalBytes} bytes, ${String(contentType ?? 'application/octet-stream')}) was saved losslessly to savedPath. Read savedPath directly, or read base64 chunks via link_services action="read_response" with responseId="${responseId}" (encoding="base64", offset, maxBytes), or pass saveToPath on call.`,
+      ...(responseId ? {
+        hint: `Full response (${totalBytes} bytes) was saved to savedPath. Read savedPath directly, or paginate via link_services action="read_response" with responseId="${responseId}" (offset/maxBytes/encoding), or pass saveToPath on call.`,
+      } : {}),
+      body: bodyText,
     }
-  }
-
-  if (!truncated) {
-    return { body: previewBuf.toString('utf8') }
-  }
-  // Put metadata (savedPath/responseId/totalBytes/sha256/hint) BEFORE the truncated text preview so
-  // downstream MCP clients that truncate long tool output never lose the spool pointer at the tail.
-  const bodyText = truncateUtf8Buffer(previewBuf, MAX_CALL_BODY_BYTES)
-  return {
-    truncated: true,
-    totalBytes,
-    returnedBytes: Buffer.byteLength(bodyText, 'utf8'),
-    ...(savedPath ? { savedPath } : {}),
-    ...(responseId ? { responseId } : {}),
-    sha256,
-    ...(spoolLimitHit ? { spoolTruncatedAtBytes: MAX_SPOOL_BODY_BYTES } : {}),
-    ...(responseId ? {
-      hint: `Full response (${totalBytes} bytes) was saved to savedPath. Read savedPath directly, or paginate via link_services action="read_response" with responseId="${responseId}" (offset/maxBytes/encoding), or pass saveToPath on call.`,
-    } : {}),
-    body: bodyText,
+  } catch (error) {
+    if (writer && !writer.closed) {
+      const closed = new Promise(resolve => writer.once('close', resolve))
+      writer.destroy()
+      await closed
+    }
+    if (pendingPath) { try { rmSync(pendingPath, { force: true }) } catch { /* best effort */ } }
+    throw error
   }
 }
 
@@ -283,35 +298,41 @@ const fail = (message, code) => Object.assign(new Error(message), { code })
  * @param {{ home: string, server: () => string | undefined, account: () => string | undefined, token: () => Promise<string>,
  *   fetch?: typeof fetch, log?: (line: string) => void, upstream?: { request: typeof httpsRequest, connect: typeof tlsConnect } }} options
  */
-export function createServiceAccess({ home, direct, server, account, token, fetch: request = globalThis.fetch, log = () => {},
+export function createServiceAccess({ home, direct, localServices = () => undefined, server, account, token, fetch: request = globalThis.fetch, log = () => {},
   upstream = { request: httpsRequest, connect: tlsConnect } }) {
   const listening = new Map()
   const ephemeral = new Map() // host -> { proxy, port, timer }
-  let catalog, entries = [], loadedFrom
+  let catalog, catalogGeneration = 0, entries = [], loadedFrom
 
-  async function tryDirectStream(serviceInfo) {
+  async function tryDirectStream(serviceInfo, signal, trace) {
     if (!direct) return null
-    const connector = typeof direct === 'function' ? direct.connectStream : direct.connectStream
+    const connector = direct.connectStream
     if (typeof connector !== 'function') return null
-    try { return await connector(serviceInfo) } catch { return null }
+    try {
+      return await waitFor(signal, () => connector.call(direct, serviceInfo, { signal, trace }), late => late?.stream?.destroy())
+    } catch { signal?.throwIfAborted(); return null }
   }
 
-  async function api(method, path, body) {
+  async function api(method, path, body, signal) {
     const base = server()
     if (!base) throw fail('这台电脑还没有登录灵栖账号', 'SERVICE_UNSUPPORTED')
-    const response = await request(new URL(path, base), {
-      method, headers: { authorization: `Bearer ${await token()}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30_000),
-    })
-    const data = await response.json().catch(() => ({}))
+    const stageSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000)
+    const credential = await waitFor(stageSignal, token)
+    const response = await waitFor(stageSignal, () => request(new URL(path, base), {
+      method, headers: { authorization: `Bearer ${credential}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: stageSignal,
+    }), discardResponse)
+    const data = await waitFor(stageSignal, () => response.json().catch(() => ({})))
     if (!response.ok) throw fail(`灵栖服务器拒绝了请求（${data?.error?.code ?? response.status}）`, data?.error?.code)
     return data
   }
 
   /** The account's services by hostname: its own and those shared with it via teams (GET /api/v1/services, once a minute). */
-  async function services() {
-    if (!catalog || Date.now() - catalog.at > LIST_TTL_MS) {
-      const list = await api('GET', '/api/v1/services')
+  async function services(signal) {
+    const scope = JSON.stringify([server(), account()])
+    if (!catalog || catalog.scope !== scope || Date.now() - catalog.at > LIST_TTL_MS) {
+      const generation = catalogGeneration
+      const list = await api('GET', '/api/v1/services', undefined, signal)
       const found = (list.items ?? []).flatMap(item => {
         try {
           const rawUrl = item.url ?? (item.host ? `https://${item.host}/` : undefined)
@@ -333,18 +354,20 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
           }]
         } catch { return [] }
       })
-      catalog = { at: Date.now(), found }
+      signal?.throwIfAborted()
+      if (scope !== JSON.stringify([server(), account()]) || generation !== catalogGeneration) throw fail('服务目录已变化，请重新调用', 'SERVICE_DIRECTORY_CHANGED')
+      catalog = { scope, at: Date.now(), found }
     }
     return catalog.found
   }
 
   /** A target → { host, hostname, port, name, path }: an https address of a service, or a name, slug, serviceId or host from the list. */
-  async function resolve(target) {
+  async function resolve(target, signal) {
     const text = String(target ?? '').trim()
     if (!text) throw fail('要指明是哪个服务：它的 https 地址、slug、serviceId 或名称', 'SERVICE_TARGET_UNKNOWN')
     let address
     try { address = new URL(text) } catch { address = undefined }
-    const list = await services()
+    const list = await services(signal)
     if (address) {
       if (address.protocol !== 'https:') throw fail('服务地址要是 https://…', 'SERVICE_TARGET_UNKNOWN')
       const wanted = address.host.toLowerCase()
@@ -532,7 +555,8 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
 
   return {
     resolve,
-    invalidate() { catalog = undefined },
+    catalogForCall: services,
+    invalidate() { catalogGeneration++; catalog = undefined },
     /**
      * Transparent fastest-path opener for desktop "打开" clicks:
      *   1. Service hosted by THIS computer -> 0ms direct http://127.0.0.1:<localPort> (or local gateway loopback if it has private authorization)
@@ -681,88 +705,114 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
     connections() { load(); return { items: entries.map(view) } },
     /** One request to a service (the Agents' link_services call): streams large responses (>64 KiB, up to 100 MiB) to saveToPath or auto-spools without losing data. */
     async call({ target, method = 'GET', path, headers = {}, body, saveToPath: saveToPathArg, timeoutMs, actor: _actor, signal }) {
-      const found = await resolve(target)
-      const at = typeof path === 'string' && path.startsWith('/') ? path : found.path
-      const payload = body === undefined || body === null ? undefined : typeof body === 'string' ? body : JSON.stringify(body)
-      const saveToPath = normalizeSaveToPath(saveToPathArg)
-      const callTimeoutMs = normalizeCallTimeout(timeoutMs)
-      const spoolDir = join(home, 'service-responses')
-      const merged = {}
-      for (const [name, value] of Object.entries(headers ?? {})) {
-        const lower = String(name).toLowerCase()
-        if (value !== undefined && lower !== 'linxiq-token') merged[lower] = value
+      // A single deadline from tool entry, including discovery, route selection, token, headers and the entire body.
+      const id = randomBytes(8).toString('hex'), start = performance.now()
+      let phase = 'directory', transport = 'unknown'
+      const report = (event, extra = {}) => {
+        try { log('service.call ' + JSON.stringify({ trace: id, phase, transport, event, elapsedMs: Math.round(performance.now() - start), ...extra })) } catch {}
       }
-      delete merged.authorization
-      if (payload && typeof body !== 'string' && !merged['content-type']) merged['content-type'] = 'application/json'
+      const run = withServiceDeadline(timeoutMs, signal, async callSignal => {
+        const found = await resolve(target, callSignal)
+        report('directory_ready')
+        phase = 'route'
+        const at = typeof path === 'string' && path.startsWith('/') ? path : found.path
+        const payload = body === undefined || body === null ? undefined : typeof body === 'string' ? body : JSON.stringify(body)
+        const saveToPath = normalizeSaveToPath(saveToPathArg)
+        const spoolDir = join(home, 'service-responses')
+        const merged = {}
+        for (const [name, value] of Object.entries(headers ?? {})) {
+          const lower = String(name).toLowerCase()
+          if (value !== undefined && lower !== 'linxiq-token') merged[lower] = value
+        }
+        delete merged.authorization
+        if (payload && typeof body !== 'string' && !merged['content-type']) merged['content-type'] = 'application/json'
 
-      // Layer 2: try direct LAN Encrypted TCP / P2P stream first for same-account/team devices
-      const directConn = await tryDirectStream(found)
-      if (directConn?.stream) {
-        const { stream } = directConn
-        const reqHeaders = { ...merged, host: found.host, connection: 'close', ...(payload !== undefined ? { 'content-length': String(Buffer.byteLength(payload)) } : {}) }
-        return await new Promise((resolveCall, rejectCall) => {
-          const timer = setTimeout(() => { stream.destroy(); rejectCall(fail(`调用服务 ${found.name}（${found.host}${at}）超时（${Math.round(callTimeoutMs / 1000)}s）`, 'SERVICE_CALL_TIMEOUT')) }, callTimeoutMs)
-          timer.unref?.()
-          const onAbort = () => { clearTimeout(timer); stream.destroy(); rejectCall(signal?.reason ?? new Error('Aborted')) }
-          signal?.addEventListener('abort', onAbort, { once: true })
-          const reqOut = localRequest({ method: String(method).toUpperCase(), path: at, headers: reqHeaders, createConnection: () => stream }, answer => {
-            const statusCode = answer.statusCode ?? 502
-            const kept = Object.fromEntries(Object.entries(answer.headers).filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
-            void collectServiceResponse({ stream: answer, contentType: kept['content-type'], saveToPath, spoolDir }).then(collected => {
-              clearTimeout(timer)
-              signal?.removeEventListener('abort', onAbort)
-              const diagnostic = diagnosticFor(statusCode, collected.body ?? collected.preview ?? '', found)
-              resolveCall({
-                status: statusCode,
-                headers: kept,
-                ...collected,
-                ...(diagnostic ? { diagnostic } : {}),
+        // Layer 2: try direct LAN Encrypted TCP / P2P stream first for same-account/team devices
+        // A matching active local publisher uses its gateway peer path, not raw local app access.
+        // Keep the authenticated catalog as source of truth and recheck live local service version.
+        let directConn
+        const workbench = localServices()
+        const local = workbench?.resolveLocal?.(found.host)
+        if (account() && found.status === 'active' && local?.active && local.id === found.id &&
+            local.version === found.version && workbench?.peer) {
+          try {
+            const stream = workbench.peer({ id: local.id, host: local.host, version: local.version, user: account() }, 'local')
+            stream.setTimeout = () => stream
+            directConn = { stream, transport: 'local' }
+          } catch { /* no request dispatched; use authoritative public route */ }
+        }
+        directConn ??= await tryDirectStream(found, callSignal, (step, detail) => report(step, detail))
+        callSignal.throwIfAborted()
+        transport = directConn?.transport ?? (directConn?.stream ? 'direct-unknown' : 'public-https')
+        report('route_ready')
+        if (directConn?.stream) {
+          const { stream } = directConn
+          const reqHeaders = { ...merged, host: found.host, connection: 'close', ...(payload !== undefined ? { 'content-length': String(Buffer.byteLength(payload)) } : {}) }
+          phase = 'headers'
+          return await new Promise((resolveCall, rejectCall) => {
+            const reqOut = localRequest({ method: String(method).toUpperCase(), path: at, headers: reqHeaders, createConnection: () => stream, signal: callSignal }, answer => {
+              const statusCode = answer.statusCode ?? 502
+              report('response_headers', { status: statusCode }); phase = 'body'
+              const kept = Object.fromEntries(Object.entries(answer.headers).filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
+              void collectServiceResponse({ stream: answer, contentType: kept['content-type'], saveToPath, spoolDir, signal: callSignal }).then(collected => {
+                const diagnostic = diagnosticFor(statusCode, collected.body ?? collected.preview ?? '', found)
+                resolveCall({
+                  status: statusCode,
+                  headers: kept,
+                  ...collected,
+                  ...(diagnostic ? { diagnostic } : {}),
+                })
+              }, err => {
+                rejectCall(err)
               })
-            }, err => {
-              clearTimeout(timer)
-              signal?.removeEventListener('abort', onAbort)
-              rejectCall(err)
             })
-          })
-          reqOut.on('error', err => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); stream.destroy(); rejectCall(err) })
-          if (payload !== undefined) reqOut.write(payload)
-          reqOut.end()
-        })
-      }
+            reqOut.on('error', err => { stream.destroy(); rejectCall(err) })
+            if (payload !== undefined) reqOut.write(payload)
+            reqOut.end()
+          }).finally(() => stream.destroy())
+        }
 
-      const issued = await tokenFor(found.host)
-      merged.authorization = `Bearer ${issued.token}`
-      const targetUrl = `https://${found.host}${at}`
-      const callSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(callTimeoutMs)]) : AbortSignal.timeout(callTimeoutMs)
-      let response
-      try {
-        response = await request(targetUrl, {
-          method: String(method).toUpperCase(), redirect: 'manual', signal: callSignal,
-          headers: merged,
-          ...(payload !== undefined ? { body: payload } : {}),
-        })
-      } catch (error) {
-        const causeCode = error?.cause?.code || error?.code
-        const causeMsg = error?.cause?.message || error?.message || String(error)
-        const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError' || causeCode === 'UND_ERR_CONNECT_TIMEOUT'
-        const detail = isTimeout
-          ? `调用服务 ${found.name}（${found.host}${at}）超时（${Math.round(callTimeoutMs / 1000)}s），请检查发布端设备及本机应用是否正常响应`
-          : `调用服务 ${found.name}（${found.host}${at}）网络失败：${causeCode ? `${causeCode} ` : ''}${causeMsg}${found.publisherConnected === false ? '（该服务发布通道当前处于断开状态）' : ''}`
-        throw fail(detail, isTimeout ? 'SERVICE_CALL_TIMEOUT' : 'SERVICE_UNREACHABLE')
-      }
-      const kept = Object.fromEntries([...response.headers].filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
-      const bodyStream = response.body ?? (async function* () {
-        const buf = Buffer.from(await response.arrayBuffer())
-        if (buf.length) yield buf
-      })()
-      const collected = await collectServiceResponse({ stream: bodyStream, contentType: kept['content-type'], saveToPath, spoolDir })
-      const diagnostic = diagnosticFor(response.status, collected.body ?? collected.preview ?? '', found)
-      return {
-        status: response.status,
-        headers: kept,
-        ...collected,
-        ...(diagnostic ? { diagnostic } : {}),
-      }
+        phase = 'token'
+        const issued = await waitFor(callSignal, tokenFor)
+        report('token_ready'); phase = 'headers'
+        merged.authorization = `Bearer ${issued.token}`
+        const targetUrl = `https://${found.host}${at}`
+        let response
+        try {
+          response = await waitFor(callSignal, () => request(targetUrl, {
+            method: String(method).toUpperCase(), redirect: 'manual', signal: callSignal,
+            headers: merged,
+            ...(payload !== undefined ? { body: payload } : {}),
+          }), discardResponse)
+        } catch (error) {
+          callSignal.throwIfAborted()
+          const causeCode = error?.cause?.code || error?.code
+          const causeMsg = error?.cause?.message || error?.message || String(error)
+          const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError' || causeCode === 'UND_ERR_CONNECT_TIMEOUT'
+          const detail = isTimeout
+            ? `调用服务 ${found.name}（${found.host}${at}）超时（${Math.round(normalizeCallTimeout(timeoutMs) / 1000)}s），请检查发布端设备及本机应用是否正常响应`
+            : `调用服务 ${found.name}（${found.host}${at}）网络失败：${causeCode ? `${causeCode} ` : ''}${causeMsg}${found.publisherConnected === false ? '（该服务发布通道当前处于断开状态）' : ''}`
+          throw fail(detail, isTimeout ? 'SERVICE_CALL_TIMEOUT' : 'SERVICE_UNREACHABLE')
+        }
+        report('response_headers', { status: response.status }); phase = 'body'
+        const kept = Object.fromEntries([...response.headers].filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
+        const bodyStream = response.body ?? (async function* () {
+          const buf = Buffer.from(await response.arrayBuffer())
+          if (buf.length) yield buf
+        })()
+        const collected = await collectServiceResponse({ stream: bodyStream, contentType: kept['content-type'], saveToPath, spoolDir, signal: callSignal })
+        const diagnostic = diagnosticFor(response.status, collected.body ?? collected.preview ?? '', found)
+        return {
+          status: response.status,
+          headers: kept,
+          ...collected,
+          ...(diagnostic ? { diagnostic } : {}),
+        }
+      })
+      return run.then(value => { report('complete', { status: value.status }); return value }, error => {
+        report('failed', { code: /^[A-Z_0-9]+$/.test(error?.code ?? '') ? error.code : 'SERVICE_CALL_FAILED' })
+        throw error
+      })
     },
     /** Reads a byte range from an auto-spooled large service response (`action: "read_response"`). */
     readResponse({ responseId, offset = 0, maxBytes = DEFAULT_READ_CHUNK_BYTES, encoding = 'utf8' } = {}) {

@@ -12,6 +12,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createServer, request } from 'node:http'
 import { Duplex } from 'node:stream'
 import { createDirectTcpEndpoint, DataChannelMuxSession, dialDirectTcpOffer, SKIP_VIRTUAL_IFACE } from '../direct-tcp.js'
+import { waitFor } from '../service-call-deadline.js'
 import { createNativeRtcWorkerPool } from '../native-rtc-worker.js'
 
 const P2P_CHUNK = 256 * 1024
@@ -22,7 +23,7 @@ const TCP_DIAL_TIMEOUT_MS = 280
 const PORT_FIRST = 18100, PORT_SPAN = 800
 const stablePortForHost = host => PORT_FIRST + (createHash('sha256').update(String(host).toLowerCase()).digest().readUInt32BE(0) % PORT_SPAN)
 const directMode = mode => mode === 'LAN' || mode === 'P2P'
-function denied() { throw Error('服务连接不再可用') }
+function denied() { throw Object.assign(Error('服务连接不再可用'), { code: 'SERVICE_DIRECT_DENIED' }) }
 
 let weriftModPromise
 async function loadWerift() {
@@ -167,7 +168,7 @@ function attachPeerDuplex(meta, stream, { peer, user, lookup, open, device }) {
     const serviceId = String(meta?.service ?? '')
     if (!host || !serviceId || peer.signal.aborted) return false
     const service = await lookup(host).catch(() => null)
-    if (!service || service.status === 'paused' || service.status === 'paused_by_plan') return false
+    if (peer.signal.aborted || stream.destroyed || !service || service.status === 'paused' || service.status === 'paused_by_plan') return false
     const svcDevice = service.device ?? service.deviceId
     if (svcDevice !== device() || service.id !== serviceId || !isAuthorizedUser(service, user)) return false
     const gatewaySocket = open({ ...service, user }, peer.deviceId)
@@ -634,50 +635,63 @@ export function directServices({
    * Attempt to open a direct binary stream to `service` (LAN Encrypted TCP first, then P2P).
    * Returns `{ stream, transport: 'lan-tcp' | 'p2p' }` or `null` if caller should use Layer 1 HTTPS tunnel.
    */
-  async function connectStream(serviceOrHost) {
+  async function connectStream(serviceOrHost, { signal, trace = () => {} } = {}) {
+    signal?.throwIfAborted()
     if (!enabled()) return null
-    const service = typeof serviceOrHost === 'string'
-      ? await lookup(serviceOrHost.toLowerCase()).catch(() => null)
-      : (serviceOrHost?.id && (serviceOrHost.device || serviceOrHost.deviceId) ? serviceOrHost : await lookup(String(serviceOrHost?.host ?? '').toLowerCase()).catch(() => null))
+    const note = (stage, error) => {
+      try { trace(stage, error ? { code: /^[A-Z_0-9]+$/.test(error?.code ?? '') ? error.code : 'SERVICE_DIRECT_FAILED' } : {}) } catch {}
+    }
+    const service = await waitFor(signal, () => typeof serviceOrHost === 'string'
+      ? lookup(serviceOrHost.toLowerCase()).catch(() => null)
+      : (serviceOrHost?.id && (serviceOrHost.device || serviceOrHost.deviceId) ? serviceOrHost : lookup(String(serviceOrHost?.host ?? '').toLowerCase()).catch(() => null)))
     const targetDevice = service?.device ?? service?.deviceId
     if (!service || !targetDevice || targetDevice === device()) return null
     if (service.status === 'paused' || service.status === 'paused_by_plan') return null
 
-    const connected = await connect(targetDevice).catch(() => null)
+    const connected = await waitFor(signal, () => connect(targetDevice).catch(error => { note('connect_failed', error); return null }))
     const client = connected?.client
     if (!client) return null
 
-    // 1. Try LAN/Tailscale encrypted TCP fast-path (300–1000+ Mbps, 0-RTT optimistic stream open)
-    const tcpSess = await ensureTcpSession(targetDevice, client, service)
-    if (tcpSess && !tcpSess.closed) {
+    const openOn = async (session, transport) => {
+      if (!session || session.closed) return null
       try {
-        const stream = await tcpSess.openStream({ service: service.id, host: service.host }, { timeoutMs: 2_500, optimistic: true })
+        const stream = await waitFor(signal,
+          () => session.openStream({ service: service.id, host: service.host }, { timeoutMs: 2_500, optimistic: true }),
+          late => late?.destroy())
         stream.setTimeout = () => stream
-        return { stream, transport: 'lan-tcp', service }
-      } catch {
-        // Fall through to WAN P2P if stream open failed
+        note(transport + '_ready')
+        return { stream, transport, service }
+      } catch (error) {
+        signal?.throwIfAborted()
+        note(transport + '_open_failed', error)
+        return null
       }
     }
 
-    // 2. Try dedicated WAN P2P binary multiplexed WebRTC DataChannel (30–100+ Mbps, zero Base64, 0-RTT open)
-    const p2pSess = await ensureP2pSession(targetDevice, client, service)
-    if (p2pSess && !p2pSess.closed) {
-      try {
-        const stream = await p2pSess.openStream({ service: service.id, host: service.host }, { timeoutMs: 2_500, optimistic: true })
-        stream.setTimeout = () => stream
-        return { stream, transport: 'p2p-rtc', service }
-      } catch {
-        // Fall through to legacy P2P RPC for older peer builds
-      }
-    }
+    // Prefer an already healthy route before negotiating a new one, keeping the established LAN preference.
+    let opened = await openOn(tcpSessions.get(targetDevice)?.session, 'lan-tcp')
+    if (opened) return opened
+    opened = await openOn(p2pSessions.get(targetDevice)?.session, 'p2p-rtc')
+    if (opened) return opened
 
-    // 3. Legacy fallback for older remote peers still on rpcP2pTunnel
+    // Cancellation only detaches this waiter; a shared handshake may still be needed by another caller.
+    note('lan_negotiating')
+    const tcpSess = await waitFor(signal, () => ensureTcpSession(targetDevice, client, service))
+    opened = await openOn(tcpSess, 'lan-tcp')
+    if (opened) return opened
+
+    note('p2p_negotiating')
+    const p2pSess = await waitFor(signal, () => ensureP2pSession(targetDevice, client, service))
+    opened = await openOn(p2pSess, 'p2p-rtc')
+    if (opened) return opened
+
     if (directMode(client.getStats().mode)) {
       try {
-        const stream = await rpcP2pTunnel(client, service)
+        const stream = await waitFor(signal, () => rpcP2pTunnel(client, service), late => late?.destroy())
         return { stream, transport: 'p2p', service }
-      } catch {
-        return null
+      } catch (error) {
+        signal?.throwIfAborted()
+        note('legacy_open_failed', error)
       }
     }
     return null
