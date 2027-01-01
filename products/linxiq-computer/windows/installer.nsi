@@ -81,8 +81,9 @@ Function .onInit
       IfFileExists "D:\LinxiqStorage\*.*" 0 +2
         StrCpy $LEGACY_STORAGE_DIR "D:\LinxiqStorage"
     ${EndIf}
-    StrCpy $DRIVE_DIR "$PROFILE\LinxiqDrive"
   ${EndIf}
+  StrCmp $DRIVE_DIR "" 0 +2
+    StrCpy $DRIVE_DIR "$PROFILE\LinxiqDrive"
   StrCpy $AUTOSTART_OPT "auto"
   SetRegView 64
   ClearErrors
