@@ -74,9 +74,47 @@ export function createUpdater({ home, version, filesAllowed, platform = process.
   }
 }
 
-function defaultRun(file) {
-  const child = spawn(file, ['/S'], { detached: true, stdio: 'ignore', windowsHide: true })
-  child.on('error', error => console.warn(`auto-update: failed to launch ${basename(file)}: ${error.message}`))
+export function defaultRun(file, { onError, interactive = false } = {}) {
+  const report = error => {
+    console.warn(`auto-update: failed to launch ${basename(file)}: ${error.message}`)
+    try { onError?.(error) } catch { /* ignore */ }
+  }
+  const launchElevated = () => {
+    const ps = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const escaped = String(file).replace(/'/g, "''")
+    const script = `Start-Process -FilePath '${escaped}' -ArgumentList '/S' -Verb RunAs`
+    const encoded = Buffer.from(script, 'utf16le').toString('base64')
+    const elevated = spawn(ps, ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    elevated.on('error', report)
+    elevated.on('exit', code => {
+      if (typeof code === 'number' && code !== 0) {
+        report(new Error(`安装程序提权未完成（已取消或退出码 ${code}）`))
+      }
+    })
+    elevated.unref()
+  }
+  let child
+  try {
+    child = spawn(file, ['/S'], { detached: true, stdio: 'ignore', windowsHide: true })
+  } catch (error) {
+    if (process.platform === 'win32' && error?.code === 'EACCES' && interactive) {
+      launchElevated()
+      return
+    }
+    report(error)
+    return
+  }
+  child.on('error', error => {
+    if (process.platform === 'win32' && error?.code === 'EACCES' && interactive) {
+      launchElevated()
+      return
+    }
+    report(error)
+  })
   child.unref()
 }
 
@@ -193,7 +231,23 @@ export function createAutoUpdate({ home, version, server, possible = () => true,
   function installs(next) {
     log(`auto-update: installing ${next} (from ${version})`)
     const installing = state = { state: 'installing', version: next }
-    later(INSTALL_MS, () => { if (state === installing) state = { state: 'error', error: '更新没有装上，还是原来的版本，可以再试一次', at: new Date().toISOString() } })
+    const watchdog = later(INSTALL_MS, () => {
+      if (state === installing) {
+        ready = null
+        state = { state: 'error', error: '更新没有装上，还是原来的版本，可以再试一次', at: new Date().toISOString() }
+      }
+    })
+    return {
+      fail(error) {
+        clearTimeout(watchdog)
+        ready = null
+        const message = error instanceof Error ? error.message : String(error || '安装程序启动失败')
+        log(`auto-update: ${message}`)
+        if (state === installing) {
+          state = { state: 'error', error: message, at: new Date().toISOString() }
+        }
+      },
+    }
   }
 
   async function publicRelease(url, options) {
@@ -298,40 +352,61 @@ export function createAutoUpdate({ home, version, server, possible = () => true,
       updater.relaunch()
       return state
     }
-    if (!ready) {
-      const base = server()
+    const base = server()
+    let release
+    try {
       const response = await publicRelease(new URL('/api/v1/site', base), { signal: AbortSignal.timeout(30_000) })
       if (!response.ok) throw new Error(`site: HTTP ${response.status}`)
-      const release = siteRelease(await response.json(), base, updater.kind)
-      if (!release || !newerVersion(release.version, version)) { state = { state: 'current', version, published: release?.version ?? null, at: new Date().toISOString() }; return state }
+      release = siteRelease(await response.json(), base, updater.kind)
+    } catch (error) {
+      if (!ready || look) throw error
+      // Offline fallback: keep the already-staged update if the site check momentarily fails during idle retry.
+      release = null
+    }
+    if (release !== null) {
+      if (!release || !newerVersion(release.version, version)) {
+        ready = null
+        state = { state: 'current', version, published: release?.version ?? null, at: new Date().toISOString() }
+        return state
+      }
       if (!asked && isRolledBackBadVersion(release.version)) {
+        ready = null
         log(`auto-update: skipping ${release.version} (previously rolled back after startup crash)`)
         state = { state: 'skipped', version: release.version, reason: 'previously rolled back after startup crash', at: new Date().toISOString() }
         return state
       }
       if (look) { state = { state: 'available', version: release.version }; return state }
-      // A Mac's update is checked by its code signature (self-update.js); the Agent package by its signed SHA256SUMS.
-      if (updater.kind === 'agent') await checkSignedSums(release)
-      const file = join(dir, release.file)
-      if (!(existsSync(file) && createHash('sha256').update(readFileSync(file)).digest('hex') === release.sha256)) {
-        log(`auto-update: downloading ${release.version}`)
-        state = { state: 'downloading', version: release.version }
-        const bytes = await fetchInstaller(release.url, { installer: release.file, sha256: release.sha256 })
-        mkdirSync(dir, { recursive: true })
-        writeFileSync(`${file}.part`, bytes); rmSync(file, { force: true }); renameSync(`${file}.part`, file)
+      // Always supersede a previously staged older version when a newer release is published.
+      if (!ready || ready.version !== release.version) {
+        // A Mac's update is checked by its code signature (self-update.js); the Agent package by its signed SHA256SUMS.
+        if (updater.kind === 'agent') await checkSignedSums(release)
+        const file = join(dir, release.file)
+        if (!(existsSync(file) && createHash('sha256').update(readFileSync(file)).digest('hex') === release.sha256)) {
+          log(`auto-update: downloading ${release.version}`)
+          state = { state: 'downloading', version: release.version }
+          const bytes = await fetchInstaller(release.url, { installer: release.file, sha256: release.sha256 })
+          mkdirSync(dir, { recursive: true })
+          writeFileSync(`${file}.part`, bytes); rmSync(file, { force: true }); renameSync(`${file}.part`, file)
+        }
+        state = { state: 'preparing', version: release.version }
+        ready = { version: release.version, staged: await updater.prepare(file) }
       }
-      state = { state: 'preparing', version: release.version }
-      ready = { version: release.version, staged: await updater.prepare(file) }
     }
     if (look) { state = { state: 'available', version: ready.version }; return state }
     if (busy() && !interrupt) {
       log(`auto-update: ${ready.version} waits until nobody operates this computer`)
       return waits(ready.version)
     }
-    installs(ready.version)
-    updater.install(ready.staged, { version: ready.version })
+    const inst = installs(ready.version)
+    const staged = ready.staged
+    const targetVersion = ready.version
     ready = null
-    restart()
+    try {
+      await updater.install(staged, { version: targetVersion })
+      restart()
+    } catch (error) {
+      inst.fail(error)
+    }
     return state
   }
 
@@ -349,25 +424,56 @@ export function createAutoUpdate({ home, version, server, possible = () => true,
       }
     }
     try {
-      if (!ready) {
-        const base = server()
+      const base = server()
+      let release
+      let fetchFailed = false
+      try {
         const response = await request(new URL(`/api/v1/resources/${RELEASES}/current/release.json`, base), { signal: AbortSignal.timeout(30_000) })
         if (!response.ok) throw new Error(`release.json: HTTP ${response.status}`)
-        const release = await response.json()
-        if (typeof release?.version !== 'string' || !newerVersion(release.version, version)) { state = { state: 'current', version, published: release?.version ?? null, at: new Date().toISOString() }; return state }
+        release = await response.json()
+      } catch (error) {
+        if (!ready || !existsSync(ready.file) || look) throw error
+        fetchFailed = true
+      }
+      if (!fetchFailed) {
+        if (typeof release?.version !== 'string' || !newerVersion(release.version, version)) {
+          ready = null
+          state = { state: 'current', version, published: release?.version ?? null, at: new Date().toISOString() }
+          return state
+        }
         // Signed with a release key (release-keys.js): a server that serves something else gets nothing installed.
         if (!verifyReleaseManifest(release, releaseKeys)) throw new Error('更新包签名不对，没有安装（release.json 没有有效的发布签名）')
         if (!INSTALLER.test(String(release.installer)) || !/^[0-9a-f]{64}$/.test(String(release.sha256))) throw new Error('release.json names no valid installer')
+        if (!asked && isRolledBackBadVersion(release.version)) {
+          ready = null
+          log(`auto-update: skipping ${release.version} (previously rolled back after startup crash)`)
+          state = { state: 'skipped', version: release.version, reason: 'previously rolled back after startup crash', at: new Date().toISOString() }
+          return state
+        }
         if (look) { state = { state: 'available', version: release.version }; return state }
-        ready = { version: release.version, file: await download(base, release) }
+        // Always supersede a previously staged older installer (e.g. rc.31 -> rc.32) as soon as a newer release appears.
+        if (!ready || ready.version !== release.version || !existsSync(ready.file)) {
+          ready = { version: release.version, file: await download(base, release) }
+        }
       }
       if (look) { state = { state: 'available', version: ready.version }; return state }
       if (busy() && !interrupt) {
         log(`auto-update: ${ready.version} waits until nobody operates this computer`)
         return waits(ready.version)
       }
-      installs(ready.version)
-      setTimeout(() => run(ready.file), START_DELAY_MS).unref?.()
+      const targetFile = ready.file
+      const inst = installs(ready.version)
+      ready = null
+      setTimeout(() => {
+        try {
+          const maybePromise = run(targetFile, { onError: error => inst.fail(error), interactive: Boolean(asked) })
+          if (maybePromise && typeof maybePromise.catch === 'function') {
+            maybePromise.catch(error => inst.fail(error))
+          }
+        } catch (error) {
+          inst.fail(error)
+        }
+      }, START_DELAY_MS).unref?.()
       return state
     } catch (error) {
       state = { state: 'error', error: error.message, at: new Date().toISOString() }

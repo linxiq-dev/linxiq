@@ -81,7 +81,7 @@ import { setScreenAddresses } from './computer/screen-engine.js'
 import { createIceAddresses } from './ice-addresses.js'
 import { mcpServer, MCP_PROTOCOL_VERSION } from './mcp.js'
 import { LinkController } from '../../core/sdk/remote-controller/index.js'
-import { createUpdater, createAutoUpdate } from './update.js'
+import { createUpdater, createAutoUpdate, defaultRun as defaultUpdateRun } from './update.js'
 import { relaunchPlan, startDetached } from './self-update.js'
 import { createCanvas, LIBRARIES } from './canvas.js'
 import { createAssets } from './canvas/assets.js'
@@ -1428,14 +1428,53 @@ async function start() {
     renameSync(join(dir, `${name}.tmp`), join(dir, `${name}.json`))
   })
   // The installer stops this service and needs elevation: ask linxiq-service (SYSTEM) to run it
-  // outside the daemon job in both legacy session-0 `service` mode and 1.0 `service-user` mode.
-  const install = (SERVICE || SERVICE_USER)
-    ? file => {
+  // outside the daemon job in both legacy session-0 `service` mode, 1.0 `service-user` mode, AND
+  // whenever this Windows machine is a service install with `Linxiq` service running (defends against
+  // an unmanaged daemon losing LINXIQ_MODE=service-user and failing with EACCES).
+  const queryWinServiceState = () => new Promise(resolveState => {
+    if (process.platform !== 'win32') return resolveState('MISSING')
+    const sc = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'sc.exe')
+    let out = ''
+    const proc = spawn(sc, ['query', 'Linxiq'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+    const timer = setTimeout(() => { try { proc.kill() } catch {}; resolveState('UNKNOWN') }, 3_000)
+    timer.unref?.()
+    proc.stdout?.on('data', d => { out += d.toString('utf8') })
+    proc.once('error', () => { clearTimeout(timer); resolveState('UNKNOWN') })
+    proc.once('exit', code => {
+      clearTimeout(timer)
+      if (code !== 0) return resolveState('MISSING')
+      const m = /STATE\s*:\s*\d+\s+([A-Z_]+)/i.exec(out)
+      resolveState(m ? m[1].toUpperCase() : 'UNKNOWN')
+    })
+  })
+  const install = (SERVICE || SERVICE_USER || (process.platform === 'win32' && resolvedPaths.mode === 'service'))
+    ? async (file, opts = {}) => {
+        const useServicePipe = SERVICE || SERVICE_USER || (await queryWinServiceState()) === 'RUNNING'
+        if (!useServicePipe) {
+          defaultUpdateRun(file, opts)
+          return
+        }
         const dir = join(home, 'service')
-        mkdirSync(dir, { recursive: true })
+        const reqPath = join(dir, 'install-request.json')
         const tmp = join(dir, 'install-request.json.tmp')
+        mkdirSync(dir, { recursive: true })
         writeFileSync(tmp, JSON.stringify({ file, at: Date.now() }))
-        renameSync(tmp, join(dir, 'install-request.json'))
+        renameSync(tmp, reqPath)
+        // linxiq-service.exe polls install-request.json every 2s and deletes it immediately before spawning /S.
+        // If the file is still untouched after 8s, the service did not pick it up — fail fast or elevate interactively.
+        const verifyTimer = setTimeout(() => {
+          try {
+            if (existsSync(reqPath)) {
+              rmSync(reqPath, { force: true })
+              if (opts.interactive) {
+                defaultUpdateRun(file, opts)
+              } else {
+                opts.onError?.(new Error('Windows 灵栖系统服务未在预期时间内接管安装请求，请稍后重试或手动检查服务状态'))
+              }
+            }
+          } catch { /* ignore */ }
+        }, 8_000)
+        verifyTimer.unref?.()
       }
     : undefined
   const updater = createUpdater({ home, version: VERSION, filesAllowed: () => settings.connectors?.computer?.files === true, ...(install ? { run: install } : {}) })
@@ -4826,6 +4865,43 @@ async function ensureLocalDaemon({ dataDir = baseHome, force = false, waitMs = 1
       }
     }
   }
+  // On Windows service installs (`mode === 'service'`), NEVER race ahead and spawn an unmanaged
+  // non-service-user `linxiq daemon` while `Linxiq` Windows Service is installed/restarting (e.g. during
+  // an upgrade window), which would steal the daemon lock from `linxiq-service.exe` and break silent updates.
+  let waitingForWinService = false
+  if (process.platform === 'win32') {
+    const winPaths = resolvePaths()
+    if (winPaths.mode === 'service' && resolve(winPaths.dataDir).toLowerCase() === resolve(dataDir).toLowerCase()) {
+      const sc = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'sc.exe')
+      const svcState = await new Promise(resolveState => {
+        let out = ''
+        const proc = spawn(sc, ['query', 'Linxiq'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+        const timer = setTimeout(() => { try { proc.kill() } catch {}; resolveState('UNKNOWN') }, 2500)
+        timer.unref?.()
+        proc.stdout?.on('data', d => { out += d.toString('utf8') })
+        proc.once('error', () => { clearTimeout(timer); resolveState('UNKNOWN') })
+        proc.once('exit', code => {
+          clearTimeout(timer)
+          if (code !== 0) return resolveState('MISSING')
+          const m = /STATE\s*:\s*\d+\s+([A-Z_]+)/i.exec(out)
+          resolveState(m ? m[1].toUpperCase() : 'UNKNOWN')
+        })
+      })
+      if (svcState === 'RUNNING' || svcState === 'START_PENDING' || svcState === 'STOP_PENDING') {
+        waitingForWinService = true
+      } else if (svcState === 'STOPPED') {
+        // Interactive Users (`IU`) hold SERVICE_START (`RP`) on the Linxiq service (installer.nsi sdset).
+        const started = await new Promise(resolveStart => {
+          const proc = spawn(sc, ['start', 'Linxiq'], { stdio: 'ignore', windowsHide: true })
+          const timer = setTimeout(() => { try { proc.kill() } catch {}; resolveStart(false) }, 3000)
+          timer.unref?.()
+          proc.once('error', () => { clearTimeout(timer); resolveStart(false) })
+          proc.once('exit', code => { clearTimeout(timer); resolveStart(code === 0) })
+        })
+        if (started) waitingForWinService = true
+      }
+    }
+  }
   const spawnDetachedDaemon = () => {
     const child = spawn(process.execPath, [process.argv[1], 'daemon'], {
       detached: true,
@@ -4836,7 +4912,16 @@ async function ensureLocalDaemon({ dataDir = baseHome, force = false, waitMs = 1
     child.unref()
   }
   const deadline = Date.now() + Math.max(1000, waitMs)
-  if (launchedViaSystemd) {
+  if (waitingForWinService) {
+    while (Date.now() < deadline) {
+      const ready = await probeLocalGatewayHealth(dataDir, { timeoutMs: 1000 })
+      if (ready.ok) {
+        return { ok: true, started: true, via: 'windows-service', gatewayUrl: ready.url, version: ready.version }
+      }
+      await new Promise(r => setTimeout(r, 250))
+    }
+    return { ok: false, reason: 'windows_service_timeout' }
+  } else if (launchedViaSystemd) {
     const systemdWaitUntil = Math.min(deadline, Date.now() + 3500)
     while (Date.now() < systemdWaitUntil) {
       const ready = await probeLocalGatewayHealth(dataDir, { timeoutMs: 1000 })
