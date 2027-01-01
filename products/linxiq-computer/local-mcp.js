@@ -57,6 +57,8 @@ function writeBytes(data, encoding) {
 }
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */
 const FIRST_LIST_WAIT_MS = 5_000
+// First callers that already have a usable directory need only a short grace for late plugin metadata.
+const PARTIAL_PLUGIN_WAIT_MS = 2_200
 /** Right after daemon restart when zero remote tools have been discovered yet, allow extra cold-boot time for controller connect. */
 const COLD_EMPTY_WAIT_MS = 10_000
 /** Short extra grace for link_devices when a known plugin-bearing peer is still settling just past LOOKUP_BUDGET_MS. */
@@ -461,11 +463,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   let sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0, listing = null
   let lastCatalogAt = warm?.at ?? 0
   const mergeListeners = new Set()
+  const invalidated = new Map() // deviceId -> latest tools_changed generation
   let pendingDescribes = new Set()
   let pendingTools = 0
   let pendingBehind = false
   const hasPendingPlugins = () => catalog.devices.some(d => !d.browser && (d.describe?.connectors ?? []).some(c => c.pending))
-  const isSettling = () => pendingDescribes.size > 0 || pendingTools > 0 || pendingBehind || hasPendingPlugins()
+  const isSettling = () => invalidated.size > 0 || pendingDescribes.size > 0 || pendingTools > 0 || pendingBehind || hasPendingPlugins()
   const notifyMergeListeners = () => { for (const notify of mergeListeners) { try { notify() } catch {} } }
   const discoveryMeta = () => {
     const pendingDeviceCount = pendingDescribes.size
@@ -645,6 +648,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
    * Its answers, when they come, are merged in behind and the Agent is told the tools changed.
    */
   async function lookup(force = false, { coldStart = false, timeoutMs } = {}) {
+    const cacheGeneration = sharedCache?.getGeneration?.()
+    const invalidationAtStart = new Map(invalidated)
     const effectiveTimeout = timeoutMs ?? (coldStart ? Math.min(COLD_EMPTY_WAIT_MS, 8_000) : DEVICE_LIST_TIMEOUT_MS)
     const listDeadline = Date.now() + effectiveTimeout
     const deadline = Date.now() + LOOKUP_BUDGET_MS, mine = ++lookups
@@ -663,17 +668,24 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     /** The computer was asked again since (lookAgain): this answer is the older one. */
     const outdated = deviceId => current?.looked.has(deviceId) === true
     const pending = []
+    let markUsable
+    const firstUsable = new Promise(resolve => { markUsable = resolve })
     const ask = (device, kind = 'described') => {
       if (device.closed) return
       const prevKind = asked.get(device.name)
       if (prevKind === 'described' || (prevKind === 'fallback' && kind === 'fallback')) return
       asked.set(device.name, kind)
+      const changeGeneration = invalidationAtStart.get(device.deviceId)
       const gen = (askGen.get(device.name) ?? 0) + 1
       askGen.set(device.name, gen)
       if (mine === lookups) pendingTools++
       pending.push(offeredBy(device).then(found => {
         if (outdated(device.deviceId) || askGen.get(device.name) !== gen) return
+        if (kind === 'described' && !device.browser && invalidated.get(device.deviceId) === changeGeneration) {
+          invalidated.delete(device.deviceId)
+        }
         results.set(device.name, found)
+        if (device.online !== false && found.some(r => r.offered?.length)) markUsable()
         if (current) behind()
       }).finally(() => {
         if (mine === lookups) {
@@ -725,6 +737,11 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (mine === lookups) { lookups++; pendingDescribes.clear(); pendingTools = 0; pendingBehind = false }
       throw error
     }).finally(() => clearTimeout(timer))
+    // An authoritative fresh directory can also prove a changed peer gone/offline (no describe
+    // will arrive in that case). Do not clear an event that happened after this lookup started.
+    if (mine === lookups) for (const [id, generation] of invalidationAtStart) {
+      if (invalidated.get(id) === generation && !rawListed.some(d => d.deviceId === id && d.online !== false)) invalidated.delete(id)
+    }
     const fallbackIds = new Set()
     if (mine === lookups) {
       for (const device of rawListed) {
@@ -758,8 +775,15 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     // Those described from memory (and any a controller described without telling as it went) are asked now.
     for (const device of devices) ask(device, fallbackIds.has(device.deviceId) ? 'fallback' : 'described')
     const left = deadline - Date.now()
-    if (left > 0) await Promise.race([Promise.all(pending), new Promise(resolve => setTimeout(resolve, left).unref?.())])
-    listing = current = { devices, results, known, looked: new Set(), unreachable }
+    if (left > 0) {
+      let timer
+      const limit = new Promise(resolve => { timer = setTimeout(resolve, left); timer.unref?.() })
+      // An explicit full refresh keeps its original semantics. Passive discovery can publish the
+      // first usable peer immediately; later verified lists merge and notify using the same generation.
+      try { await Promise.race([Promise.all(pending), limit, ...(!force ? [firstUsable] : [])]) }
+      finally { clearTimeout(timer) }
+    }
+    listing = current = { devices, results, known, looked: new Set(), unreachable, cacheGeneration }
     return merge(current)
   }
 
@@ -770,7 +794,26 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   const changed = new Map() // deviceId → timer
   const looks = new Map() // deviceId → how often it was asked again: only the last answer counts
   function computerChanged(deviceId) {
-    if (typeof deviceId !== 'string' || changed.has(deviceId)) return
+    if (typeof deviceId !== 'string') return
+    // A connector/permission change invalidates old plugin routes immediately, even if a slow
+    // peer's refresh is still in progress. An earlier describe may not resuscitate them.
+    const generation = (looks.get(deviceId) ?? 0) + 1
+    looks.set(deviceId, generation)
+    invalidated.set(deviceId, generation)
+    sharedCache?.invalidate?.()
+    if (listing) merge(listing)
+    else {
+      const names = new Set(catalog.devices.filter(d => d.deviceId === deviceId).map(d => d.name))
+      const tools = new Map()
+      for (const [name, entry] of catalog.tools) {
+        if (!entry.routes?.has(deviceId)) { tools.set(name, entry); continue }
+        const routes = new Map(entry.routes); routes.delete(deviceId)
+        if (routes.size) tools.set(name, { ...entry, routes, devices: entry.devices.filter(d => !names.has(d)) })
+      }
+      catalog = { ...catalog, at: 0, tools, devices: catalog.devices.map(d => d.deviceId === deviceId ? withoutPluginConnectors(d) : d) }
+      toolsChanged()
+    }
+    if (changed.has(deviceId)) return
     const timer = setTimeout(() => { changed.delete(deviceId); void lookAgain(deviceId).catch(() => { catalog.at = 0 }) }, CHANGED_MS)
     timer.unref?.()
     changed.set(deviceId, timer)
@@ -779,14 +822,14 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     await inflight?.catch(() => {})
     const list = listing, before = list?.devices.find(device => !device.browser && device.deviceId === deviceId)
     if (!controller.describe || !before) { catalog.at = 0; return }
-    const look = (looks.get(deviceId) ?? 0) + 1
-    looks.set(deviceId, look)
+    const look = looks.get(deviceId) ?? 0
     const describe = await controller.describe(deviceId)
-    if (describe?.product !== 'linxiq') return
+    if (describe?.product !== 'linxiq') { catalog.at = 0; return }
     const fresh = expand({ ...before, online: true, describe })
     const results = await Promise.all(fresh.filter(device => !device.closed).map(async device => [device.name, await offeredBy(device, { quiet: true })]))
     // A whole new list came in meanwhile: it has this. So has a later look, after another change.
     if (listing !== list || looks.get(deviceId) !== look) return
+    invalidated.delete(deviceId)
     list.looked.add(deviceId)
     list.devices = [...list.devices.filter(device => device.deviceId !== deviceId), ...fresh]
     for (const [name, found] of results) list.results.set(name, found)
@@ -809,7 +852,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   }))
 
   /** The catalog from the devices and the tool lists in so far; a device without its lists keeps the tools it had. */
-  function merge({ devices, results, known, unreachable }) {
+  function merge({ devices, results, known, unreachable, cacheGeneration }) {
+    devices = devices.map(device => invalidated.has(device.deviceId) ? withoutPluginConnectors(device) : device)
     const tools = new Map()
     const lists = []
     for (const device of devices.filter(device => !device.closed)) for (const connector of device.describe.connectors ?? []) {
@@ -882,7 +926,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         }
         return offered.length || (isPlugin(route) && connector.resources) ? [{ ...connector, tools: offered }] : []
       }) } }))
-    const settling = hasPendingPlugins || pendingDescribes.size > 0 || pendingTools > 0 || pendingBehind
+    const settling = invalidated.size > 0 || hasPendingPlugins || pendingDescribes.size > 0 || pendingTools > 0 || pendingBehind
     const unreachableList = unreachable ? [...unreachable.values()] : []
     const now = Date.now()
     if (described.length > 0 || tools.size > 0) lastCatalogAt = now
@@ -891,7 +935,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     // Never overwrite the daemon-wide warm cache with a degraded snapshot while online devices are still
     // describing or plugin tool lists are still in-flight (prevents stripping verified plugin tools across sessions).
     if (sharedCache?.set && !settling && unreachableList.length === 0 && (described.length > 0 || tools.size > 0)) {
-      sharedCache.set({ at: Date.now(), devices: structuredClone(described), tools: new Map([...tools].map(([k, v]) => [k, structuredClone(v)])) })
+      sharedCache.set({ at: Date.now(), devices: structuredClone(described), tools: new Map([...tools].map(([k, v]) => [k, structuredClone(v)])) }, cacheGeneration)
     }
     notifyMergeListeners()
     // Tell the Agent when the list differs from the one it was last given (also after a first list answered early).
@@ -1464,6 +1508,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   }
 
   async function callTool(name, args = {}, signal, context, progress, callId) {
+    signal.throwIfAborted()
     const confirming = handed.size || read.size ? confirmEvents() : undefined
     const declaredTool = listTools().find(t => t.name === name)
     if (declaredTool?.inputSchema) {
@@ -1734,8 +1779,11 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (drawn.reply) return drawn.reply
       ;({ toolName, args } = drawn)
     }
-    let entry = (await discover().catch(() => catalog)).tools.get(toolName)
-    if (!entry) entry = (await discover(true).catch(() => catalog)).tools.get(toolName)
+    // Built-in connector names are reserved; the device/assistance grants and the receiver still
+    // authorize every call. They do not depend on enumerating every other peer's tool schemas.
+    const builtIn = Object.hasOwn(CONNECTOR_OF, toolName)
+    let entry = builtIn ? catalog.tools.get(toolName) : (await discover().catch(() => catalog)).tools.get(toolName)
+    if (!entry && !builtIn) entry = (await discover(true).catch(() => catalog)).tools.get(toolName)
     // A known tool goes ahead without the list (it may be unavailable for a moment); the device answers for itself.
     if (!entry && Object.hasOwn(CONNECTOR_OF, toolName)) entry = { connector: CONNECTOR_OF[toolName], devices: [] }
     if (!entry && !catalog.rejected?.has(toolName)) return { content: [{ type: 'text', text: `No online device offers ${toolName}.` }], isError: true }
@@ -1749,7 +1797,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       return { content: [{ type: 'text', text: `This write is ${writeBytes(rest.data, rest.encoding)} bytes, more than the 1 MiB (1048576 bytes) one request takes: write the file in pieces of at most 1 MiB, append: true after the first. Nothing was sent.` }], isError: true }
     }
     const target = toolName === 'services' && HERE.has(device.trim().toLowerCase()) && controller.here ? await hereDevice(signal) : await resolveDevice(device)
+    signal.throwIfAborted()
     await authorizeDevice?.(target.browser ? (catalog.devices.find(d => !d.browser && d.deviceId === target.deviceId) ?? target) : target, signal)
+    signal.throwIfAborted()
     if (!entry || entry.routes) {
       const current = catalog.tools.get(toolName)
       const connector = !target.browser && target.online !== false && current?.routes?.get(target.deviceId)
@@ -1763,9 +1813,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     if (Boolean(target.browser) !== (entry.connector === 'browser')) throw new Error(`${target.name ?? device} does not offer ${toolName}.`)
     // A tool the device does not offer (commands and files are off until its owner switches them on there).
-    const known = target.browser ? target : catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser)
+    const known = target.browser ? target : described(target)
     if (known?.assistGrant) { const shut = await letIn(known, toolName, signal); if (shut) return shut }
-    const offered = (known?.assistGrant ? catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser) : known)?.describe?.connectors?.flatMap(connector => connector.tools ?? [])
+    const offered = (known?.assistGrant ? (catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser) ?? known) : known)?.describe?.connectors?.flatMap(connector => connector.tools ?? [])
     if (offered?.length && !offered.includes(toolName)) {
       const key = { command: 'exec', files: 'files' }[toolName]
       const off = key ? ` (its owner has not switched ${toolName === 'command' ? 'commands' : 'files'} on there${known.assistGrant || target.browser ? '' : `; your user can: ${whereToTurnOnAt(key, known.platform)}`})` : ''
@@ -1838,6 +1888,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           ? (signal ? AbortSignal.any([signal, AbortSignal.timeout(reqTimeoutMs)]) : AbortSignal.timeout(reqTimeoutMs))
           : signal
         // One ID through every repeat of this call, so that it runs once there whatever the link does (link-lost.js).
+        callSignal?.throwIfAborted()
         try { return await controller.call(target.deviceId, connector, toolName, input, { signal: callSignal, meta, requestId: newRequestId() }) }
         catch (error) {
           if (reqTimeoutMs > 0 && (error?.name === 'TimeoutError' || callSignal?.aborted && !signal?.aborted)) {
@@ -1847,11 +1898,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           if (!gone || !startHere || restarted) throw error
           restarted = true
           await start()
+          callSignal?.throwIfAborted()
           return controller.call(target.deviceId, connector, toolName, input, { signal: callSignal, meta, requestId: newRequestId() })
         }
       }
       if (toolName === 'files' && COPY_ACTIONS.has(rest.action)) {
-        const call = (request, signal) => controller.call(target.deviceId, connector, toolName, request, { signal, meta, requestId: newRequestId() })
+        const call = (request, signal) => { signal?.throwIfAborted(); return controller.call(target.deviceId, connector, toolName, request, { signal, meta, requestId: newRequestId() }) }
         return await copyFile(rest, { target, call, signal, progress })
       }
       // Notify the master before waiting: the person there may answer this very call.
@@ -2081,12 +2133,15 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
               await waitFor(discover(true, { coldStart: true }).catch(() => {}))
             }
           }
-          const left = deadline() - Date.now()
-          if (sent === null && left > 50 && (inflight || isSettling())) {
+          const pluginUnknown = () => pendingDescribes.size > 0 || hasPendingPlugins()
+          const hasLiveTools = () => [...catalog.tools.values()].some(e => e.devices.length > 0)
+          const needMore = () => (inflight || isSettling()) && (!hasLiveTools() || pluginUnknown())
+          const left = Math.min(deadline(), hasLiveTools() ? started + PARTIAL_PLUGIN_WAIT_MS : Infinity) - Date.now()
+          if (sent === null && left > 0 && needMore()) {
             await new Promise(resolve => {
               let done = false
               const finish = () => { if (done) return; done = true; clearTimeout(t); mergeListeners.delete(onMerge); resolve() }
-              const onMerge = () => { if (!inflight && !isSettling()) finish() }
+              const onMerge = () => { if (!needMore()) finish() }
               const t = setTimeout(finish, left)
               mergeListeners.add(onMerge)
             })

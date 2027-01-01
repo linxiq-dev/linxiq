@@ -200,3 +200,63 @@ test('控制器长时间重连时，刷新快速返回缓存并标明在线状�
   assert.match(result.content[0].text, /离线缓存，设备在线状态未核实/)
   assert.match(result.content[0].text, /Mac/)
 })
+
+test('a slow peer does not gate a usable first catalog or healthy built-in dispatch', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  const fast = { deviceId: 'fast', name: 'FAST', online: true, describe: describe('command') }
+  const slow = { ...fast, deviceId: 'slow', name: 'SLOW' }
+  const held = Promise.withResolvers()
+  let sends = 0
+  const controller = {
+    devices: async () => [fast, slow],
+    tools: async id => id === 'slow' ? held.promise : { tools: [tool('command')] },
+    resolve: async () => fast,
+    call: async () => { sends++; return { content: [{ type: 'text', text: 'ok' }] } },
+  }
+  const served = serveLocalMcp({ controller, version: 'test', input, output })
+  t.after(() => { held.resolve({ tools: [] }); input.end(); return served })
+  const { request } = client(input, output)
+  await request('initialize', { clientInfo: { name: 'test', version: '1' } })
+  const t0 = performance.now()
+  const listed = await request('tools/list', {})
+  assert.ok(performance.now() - t0 < 500, 'need not await unrelated tool list')
+  assert.ok(listed.result.tools.some(tool => tool.name === 'link_command'))
+  assert.equal(listed.result._meta['linxiq.com/discovery'].incomplete, true)
+  const t1 = performance.now()
+  const result = await request('tools/call', { name: 'link_command', arguments: { device: 'FAST', command: 'echo ok' } })
+  assert.ok(performance.now() - t1 < 500, 'need not await unrelated tool list')
+  assert.equal(result.result.content[0].text, 'ok')
+  assert.equal(sends, 1)
+})
+
+test('a tools_changed event hides a stale plugin before delayed rediscovery; late old answers cannot revive it', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  const plugin = 'notes_read'
+  const pc = { deviceId: 'pc', name: 'PC', online: true, describe: { ...describe('command'),
+    connectors: [...describe('command').connectors, { type: 'plugin:notes', tools: [plugin] }] } }
+  const gone = describe('command'), slow = Promise.withResolvers()
+  let signalEvent, changed = false, dispatched = 0
+  const controller = {
+    devices: async () => [pc],
+    tools: async (_id, route) => ({ tools: [tool(route === 'plugin:notes' ? plugin : 'command')] }),
+    describe: async () => changed ? slow.promise : pc.describe,
+    resolve: async () => pc,
+    call: async () => { dispatched++; return { content: [{ type:'text',text:'ok' }] } },
+    onResourceNotification(listener) { signalEvent = listener; return () => {} },
+  }
+  const served = serveLocalMcp({ controller, version:'test', input, output })
+  t.after(() => { slow.resolve(gone); input.end(); return served })
+  const { request, notes } = client(input, output)
+  await request('initialize', {clientInfo:{name:'test',version:'1'}})
+  assert.ok((await request('tools/list',{})).result.tools.some(t => t.name === 'link_'+plugin))
+  changed = true
+  signalEvent({ deviceId: 'pc', method: 'notifications/tools/list_changed' })
+  assert.ok(!(await request('tools/list',{})).result.tools.some(t => t.name === 'link_'+plugin))
+  const rejected = await request('tools/call',{name:'link_'+plugin,arguments:{device:'PC'}})
+  assert.equal(rejected.result.isError,true)
+  assert.equal(dispatched,0)
+  slow.resolve(gone)
+  await delay(400)
+  assert.ok(!(await request('tools/list',{})).result.tools.some(t => t.name === 'link_'+plugin))
+  assert.ok(notes.includes('notifications/tools/list_changed'))
+})

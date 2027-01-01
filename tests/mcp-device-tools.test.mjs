@@ -163,3 +163,35 @@ test('a running device call can be cancelled without closing stdio or waiting fo
   input.end()
   await bridge
 })
+
+test('per-request signal cancellation during target resolution does not dispatch or cancel other requests', async t => {
+  const held = Promise.withResolvers(), resolving = Promise.withResolvers()
+  const describe = { product: 'linxiq', connectors: [{ type: 'computer', tools: ['command'] }] }
+  const pc = { deviceId:'pc', name:'PC', online:true, describe }
+  let sends = 0
+  const controller = {
+    devices: async () => [pc],
+    tools: async () => ({ tools: [{ name:'command', description:'command', inputSchema:schemas.command }] }),
+    resolve: async name => { if(name==='hold'){resolving.resolve(); await held.promise}; return pc },
+    call: async () => { sends++; return { content: [{ type:'text',text:'ok' }] } },
+  }
+  const dt = createMcpDeviceTools({ controller, version:'test' })
+  t.after(async () => { held.resolve(); await dt.close() })
+  const abort = new AbortController()
+  const waiting = dt.call('s','agent','link_command',{device:'hold',command:'write'},{requestId:'1',signal:abort.signal})
+  await resolving.promise
+  abort.abort(new Error('Cancelled: before dispatch'))
+  await assert.rejects(waiting,/Cancelled/)
+  held.resolve()
+  assert.equal((await dt.call('s','agent','link_command',{device:'PC',command:'echo ok'},{requestId:'2'})).content[0].text,'ok')
+  assert.equal(sends,1)
+})
+
+test('pre-aborted signal does not initiate a session or dispatch any operation', async t => {
+  let touched=0
+  const dt=createMcpDeviceTools({version:'test',controller:{devices:async()=>{touched++;return []}}})
+  t.after(()=>dt.close())
+  const abort=new AbortController();abort.abort(new Error('Cancelled'))
+  await assert.rejects(dt.call('new','agent','link_command',{device:'x'},{signal:abort.signal,requestId:1}),/Cancelled/)
+  assert.equal(touched,0)
+})

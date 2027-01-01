@@ -412,11 +412,11 @@ export async function createLocalMcpGateway({
     }
   }
 
-  async function callResource(method, params, session, requestId) {
+  async function callResource(method, params, session, requestId, signal) {
     if (typeof sessionTools?.resource !== 'function') {
       throw Object.assign(new Error(`Method not found: ${method}`), { rpcCode: -32601 })
     }
-    return sessionTools.resource(session.id, session.clientName, method, params, { requestId })
+    return sessionTools.resource(session.id, session.clientName, method, params, { requestId, signal })
   }
 
   function resourceFailure(id, error) {
@@ -424,7 +424,7 @@ export async function createLocalMcpGateway({
     return { jsonrpc: '2.0', id, error: { code, message: String(error?.message ?? error) } }
   }
 
-  async function handleJsonRpc(msg, session) {
+  async function handleJsonRpc(msg, session, signal) {
     // Client JSON-RPC response to a server-initiated request (e.g. roots/list sent over SSE).
     if (msg && typeof msg === 'object' && msg.jsonrpc === '2.0' && msg.method === undefined && msg.id !== undefined) {
       sessionTools?.respond?.(session.id, msg)
@@ -437,7 +437,9 @@ export async function createLocalMcpGateway({
     const isNotification = id === undefined || id === null
 
     if (method === 'notifications/cancelled') {
-      await sessionTools?.cancel?.(session.id, params?.requestId, params?.reason)
+      const active = session.active?.get(params?.requestId)
+      if (active) active.abort(new Error(`Cancelled: ${params?.reason ?? 'Cancelled by client'}`))
+      else await sessionTools?.cancel?.(session.id, params?.requestId, params?.reason)
       return null
     }
 
@@ -485,7 +487,7 @@ export async function createLocalMcpGateway({
     if (method === 'resources/list') {
       try {
         const remote = typeof sessionTools?.resource === 'function'
-          ? await callResource(method, params, session, id)
+          ? await callResource(method, params, session, id, signal)
           : { resources: [] }
         const resources = [
           { uri: CONTEXT_URI, name: 'Linxiq Context', description: 'Cloud drive AGENTS.md and enabled plugin instructions', mimeType: 'text/markdown' },
@@ -497,7 +499,7 @@ export async function createLocalMcpGateway({
     }
 
     if (method === 'resources/templates/list') {
-      try { return { jsonrpc: '2.0', id, result: await callResource(method, params, session, id) } }
+      try { return { jsonrpc: '2.0', id, result: await callResource(method, params, session, id, signal) } }
       catch (error) { return resourceFailure(id, error) }
     }
 
@@ -512,7 +514,7 @@ export async function createLocalMcpGateway({
       }
       try {
         if (typeof sessionTools?.resource === 'function') {
-          return { jsonrpc: '2.0', id, result: await callResource(method, params, session, id) }
+          return { jsonrpc: '2.0', id, result: await callResource(method, params, session, id, signal) }
         }
         if (readExtraResource) {
           const out = await readExtraResource(params?.uri, { agentLabel: session.clientName })
@@ -523,7 +525,7 @@ export async function createLocalMcpGateway({
     }
 
     if (method === 'resources/subscribe' || method === 'resources/unsubscribe') {
-      try { return { jsonrpc: '2.0', id, result: await callResource(method, params, session, id) } }
+      try { return { jsonrpc: '2.0', id, result: await callResource(method, params, session, id, signal) } }
       catch (error) { return resourceFailure(id, error) }
     }
 
@@ -572,11 +574,12 @@ export async function createLocalMcpGateway({
           return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: `[INVALID_ARGUMENTS] ${check.error}` }] } }
         }
         try {
+          signal?.throwIfAborted()
           const result = pluginMatch.dynamic?.call
-            ? await pluginMatch.dynamic.call(pluginMatch.rawToolName, pluginArgs, { agentLabel, sessionId: session.id })
+            ? await pluginMatch.dynamic.call(pluginMatch.rawToolName, pluginArgs, { agentLabel, sessionId: session.id, requestId: id, signal })
             : await pluginProvider.callTool(pluginMatch.pluginId, pluginMatch.rawToolName, pluginArgs, {
               agentLabel,
-              sessionId: session.id,
+              sessionId: session.id, requestId: id, signal,
             })
           audit({ agentLabel, tool: toolName, target: `plugin:${pluginMatch.pluginId}`, outcome: result?.isError ? 'error' : 'ok' })
           return { jsonrpc: '2.0', id, result }
@@ -605,11 +608,12 @@ export async function createLocalMcpGateway({
             return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: `[RETIRED_TOOL] ${retired}` }] } }
           }
         }
+        signal?.throwIfAborted()
         let result = coreHandler?.call
-          ? await coreHandler.call(args, { agentLabel, sessionId: session.id, requestId: id })
+          ? await coreHandler.call(args, { agentLabel, sessionId: session.id, requestId: id, signal })
           : sessionTools
-            ? await sessionTools.call(session.id, agentLabel, toolName, args, { requestId: id })
-            : await callBuiltinTool(toolName, args, { agentLabel, sessionId: session.id })
+            ? await sessionTools.call(session.id, agentLabel, toolName, args, { requestId: id, signal })
+            : await callBuiltinTool(toolName, args, { agentLabel, sessionId: session.id, requestId: id, signal })
         // Fallback (§19.2 item 4): inject context summary on first link_devices call for clients ignoring initialize.instructions
         if (toolName === 'link_devices' && !session.seenDevicesContext && result && !result.isError) {
           session.seenDevicesContext = true
@@ -663,6 +667,7 @@ export async function createLocalMcpGateway({
     if (req.method === 'DELETE') {
       if (session) {
         for (const sse of session.sseResponses) { try { sse.end() } catch { /* ignore */ } }
+        for (const ac of session.active?.values() ?? []) ac.abort(new Error('Cancelled: MCP session closed'))
         sessions.delete(session.id)
         await sessionTools?.closeSession?.(session.id)
       }
@@ -712,13 +717,36 @@ export async function createLocalMcpGateway({
       return
     }
 
+    if (res.destroyed) return
+    if (session && sessions.get(sessionId) !== session) {
+      res.writeHead(404, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      res.end(JSON.stringify({ error: { code: 'SESSION_NOT_FOUND', message: 'Unknown or expired MCP session' } }))
+      return
+    }
     if (!session) {
       sessionId = sessionId || randomUUID()
       session = { id: sessionId, clientName: 'unknown-agent', sseResponses: new Set(), seenDevicesContext: false }
       sessions.set(sessionId, session)
     }
 
-    const reply = await handleJsonRpc(body, session)
+    // Track the cancellation before any handler can await a session, target, authorization or
+    // transport. Distinct JSON-RPC requests own distinct controllers (not the whole connection).
+    const tracked = body && body.id != null && (body.method === 'tools/call' || body.method?.startsWith?.('resources/'))
+    let reply
+    if (tracked) {
+      const active = (session.active ??= new Map())
+      if (active.has(body.id)) {
+        reply = { jsonrpc: '2.0', id: body.id, error: { code: -32600, message: 'Duplicate in-flight request ID' } }
+      } else {
+        const cancel = new AbortController()
+        active.set(body.id, cancel)
+        const disconnected = () => { if (!res.writableEnded) cancel.abort(new Error('Cancelled: MCP HTTP request disconnected')) }
+        res.once('close', disconnected)
+        try { reply = await handleJsonRpc(body, session, cancel.signal) }
+        finally { active.delete(body.id); res.off('close', disconnected) }
+      }
+    } else reply = await handleJsonRpc(body, session)
+    if (res.destroyed) return
     if (!reply) {
       res.writeHead(202, { 'mcp-session-id': session.id })
       res.end()
@@ -818,6 +846,7 @@ export async function createLocalMcpGateway({
     listTools: buildToolList,
     async close() {
       stopSessionNotifications?.()
+      for (const session of sessions.values()) for (const ac of session.active?.values() ?? []) ac.abort(new Error('Cancelled: MCP gateway closed'))
       await sessionTools?.close?.()
       if (watcher) { try { watcher.close() } catch { /* ignore */ } watcher = null }
       for (const session of sessions.values()) {

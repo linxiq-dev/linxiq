@@ -9,6 +9,16 @@ const DEFAULT_ALLOWED_TOOLS = Object.freeze([
   'link_canvas', 'link_plugin_events',
 ])
 const RETIRED_TOOLS = new Set(['link_conventions', 'link_wechat_watch', 'link_ssh', 'link_agent', 'link_jev', 'link_mcp_hub', 'link_vault', 'link_env'])
+// A request can abandon session creation without cancelling the shared session opening.
+function untilAborted(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) { promise.catch(() => {}); return Promise.reject(signal.reason) }
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+  })
+}
 const DEVICE_TOOL_NAME = /^link_[a-z][a-z0-9_]{1,127}$/
 
 /** Pure tool permission rule shared by list/call (explicit allowedTools replaces the default allowlist). */
@@ -29,10 +39,13 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
   const sessions = new Map()
   const sessionConfigs = new Map() // sessionId -> { clientName, capabilities }
   const listeners = new Set()
+  let cacheGeneration = 0
   let warmCatalog = null // in-process warm snapshot shared across MCP sessions (never written to disk)
   const sharedCache = {
     get: () => (warmCatalog && Date.now() - warmCatalog.at < 120_000 ? warmCatalog : null),
-    set: snap => { warmCatalog = snap },
+    getGeneration: () => cacheGeneration,
+    invalidate: () => { cacheGeneration++; warmCatalog = null },
+    set: (snap, generation) => { if (generation === cacheGeneration) warmCatalog = snap },
   }
 
   async function open(sessionId, agentLabel) {
@@ -129,13 +142,28 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
         const { tools } = await this.listWithMeta()
         return tools
       },
-      requestFor(method, params, requestId) {
+      requestFor(method, params, requestId, signal) {
+        signal?.throwIfAborted()
+        if (requestId !== undefined && calls.has(requestId)) throw new Error('Duplicate in-flight MCP request ID')
         const innerId = `gateway-${++nextId}`
         if (requestId !== undefined) calls.set(requestId, innerId)
-        return request(method, params, innerId).finally(() => { if (requestId !== undefined) calls.delete(requestId) })
+        const abort = () => {
+          if (!closed) input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled',
+            params: { requestId: innerId, reason: String(signal.reason?.message ?? signal.reason) } }) + '\n')
+          const entry = pending.get(innerId)
+          if (entry) { pending.delete(innerId); clearTimeout(entry.timer); entry.reject(signal.reason) }
+        }
+        // A synchronous listener is installed before writing the request. The mapping stays alive
+        // until the response or cancellation, while the reader consumes any late response.
+        signal?.addEventListener('abort', abort, { once: true })
+        const response = request(method, params, innerId)
+        return untilAborted(response, signal).finally(() => {
+          signal?.removeEventListener('abort', abort)
+          if (requestId !== undefined) calls.delete(requestId)
+        })
       },
-      call(name, args, requestId) {
-        return this.requestFor('tools/call', { name, arguments: args ?? {} }, requestId)
+      call(name, args, requestId, signal) {
+        return this.requestFor('tools/call', { name, arguments: args ?? {} }, requestId, signal)
       },
       cancel(requestId, reason) {
         const innerId = calls.get(requestId)
@@ -227,7 +255,7 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     },
     /** Refreshes warm catalog & notifies active MCP sessions (e.g. after a device rename) without dropping active peer links. */
     refreshCatalog() {
-      warmCatalog = null
+      sharedCache.invalidate()
       clearTimeout(daemonWarmRetryTimer); daemonWarmRetryTimer = null
       if (!closedAll) {
         void this.warmDaemon(0)
@@ -240,7 +268,7 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     },
     /** Called when the host control socket recovers from a silence/network disconnect: purge stale peer links & warm cache and re-discover. */
     onControlReconnect() {
-      warmCatalog = null
+      sharedCache.invalidate()
       clearTimeout(daemonWarmRetryTimer); daemonWarmRetryTimer = null
       try { controller?.dropAll?.() } catch { /* ignore */ }
       if (!closedAll) {
@@ -269,7 +297,7 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       return session.list()
     },
     isPermitted: permitted,
-    async call(sessionId, agentLabel, name, args, { requestId } = {}) {
+    async call(sessionId, agentLabel, name, args, { requestId, signal } = {}) {
       if (!permitted(name)) {
         const retired = retiredToolMessage(name)
         const prefixed = typeof name === 'string' && !name.startsWith('link_') ? `link_${name}` : null
@@ -279,12 +307,14 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
         }
         throw Object.assign(new Error(retired ? `Tool ${name} is not available in the 1.0 gateway: ${retired}` : `Tool is not available in the 1.0 gateway: ${name}.${hint}`), { code: 'METHOD_NOT_FOUND' })
       }
-      const session = await get(sessionId, agentLabel)
-      return session.call(name, args, requestId)
+      signal?.throwIfAborted()
+      const session = await untilAborted(get(sessionId, agentLabel), signal)
+      return session.call(name, args, requestId, signal)
     },
-    async resource(sessionId, agentLabel, method, params, { requestId } = {}) {
-      const session = await get(sessionId, agentLabel)
-      return session.requestFor(method, params, requestId)
+    async resource(sessionId, agentLabel, method, params, { requestId, signal } = {}) {
+      signal?.throwIfAborted()
+      const session = await untilAborted(get(sessionId, agentLabel), signal)
+      return session.requestFor(method, params, requestId, signal)
     },
     async cancel(sessionId, requestId, reason) {
       const opening = sessions.get(sessionId)
