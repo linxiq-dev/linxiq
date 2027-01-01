@@ -17,10 +17,15 @@ const timeoutOf = ({ action, waitMs = 0 }) => action === 'start' || action === '
 
 /** `answer`, or LOST once the link gives no sign of life twice (also for the calls of link-lost.js). */
 export async function whileAlive(answer, alive, everyMs) {
-  let timer, over = false
+  let timer, over = false, probe
   const dead = new Promise((_, reject) => {
     const look = silent => { timer = setTimeout(async () => {
-      const there = await alive().catch(() => false)
+      if (over) return
+      const own = new AbortController()
+      probe = own
+      let there
+      try { there = await alive(own.signal) } catch { there = false }
+      finally { if (probe === own) probe = undefined }
       if (over) return
       if (!there && silent) reject(failure('connection lost: that computer gives no answer', 'CONNECTION_LOST'))
       else look(!there)
@@ -28,7 +33,14 @@ export async function whileAlive(answer, alive, everyMs) {
     look(false)
   })
   answer.catch(() => {})
-  try { return await Promise.race([answer, dead]) } finally { over = true; clearTimeout(timer) }
+  try { return await Promise.race([answer, dead]) }
+  finally {
+    over = true
+    clearTimeout(timer)
+    // A completed or cancelled call no longer needs its dedicated liveness RPC. Detach only
+    // this probe, not the peer connection (other work may use it).
+    probe?.abort(new Error('Watched request ended'))
+  }
 }
 
 /**

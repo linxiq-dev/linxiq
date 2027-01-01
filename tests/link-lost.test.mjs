@@ -23,8 +23,8 @@ const socketFailed = () => new Error('Control socket failed')
  * link after the computer took them; `reach`: what each connection attempt after the first break meets (an error, or
  * 'restarted': a new linxiq there that remembers nothing).
  */
-function network({ breaks = 0, reach = [], answer = async () => ({ text: 'done' }) } = {}) {
-  const ran = []
+function network({ breaks = 0, reach = [], answer = async () => ({ text: 'done' }), retryOnly = true } = {}) {
+  const ran = [], sent=[]
   let requests, broken = false, boot = 0
   const start = () => {
     requests = new ToolRequests(); boot++
@@ -39,7 +39,8 @@ function network({ breaks = 0, reach = [], answer = async () => ({ text: 'done' 
       isClosed: false, getStats: () => ({ mode: 'LAN' }), onClose: fn => closing.push(fn),
       close: async () => { if (!client.isClosed) { client.isClosed = true; closing.forEach(fn => fn()) } },
       rpc: async (method, { message }) => {
-        if (method === 'link.events') return { boot: `boot-${boot}` }
+        if (method === 'link.events') return { boot: `boot-${boot}`, keeps: retryOnly ? ['tool-retry-only-v1'] : [] }
+        if (message?.method === 'tools/call') sent.push(message.params?._meta)
         if (client.isClosed) throw Object.assign(new Error('RPC cannot start after the remote client closed'), { name: 'RemoteClientError', code: 'TRANSPORT_CLOSED' })
         const reply = server(message)
         if (breaks-- > 0) {
@@ -55,13 +56,17 @@ function network({ breaks = 0, reach = [], answer = async () => ({ text: 'done' 
   }
   const link = Object.assign(Object.create(LinkController.prototype), { connections: new Map(), upgrades: new Map(), listed: async () => [], runtime: { connection: { connect } }, logger: undefined })
   const call = (action, options) => callDevice(link, 'pc', 'computer', action === 'write' || action === 'stat' ? 'files' : 'browser', { action, session: 's' }, options)
-  return { ran, link, call }
+  return { ran, link, call, sent }
 }
 
 test('the link breaks and comes back: the first answer is given, the click happened once', async () => {
-  const { ran, call } = network({ breaks: 1 })
+  const { ran, call, sent } = network({ breaks: 1 })
   assert.equal((await call('click')).content[0].text, 'done')
   assert.deepEqual(ran, ['click'])
+  assert.equal(sent.length,2)
+  assert.equal(sent[0]['linxiq.com/retryOnly'],undefined)
+  assert.equal(sent[1]['linxiq.com/retryOnly'],true)
+  assert.equal(sent[0]['linxiq.com/requestId'],sent[1]['linxiq.com/requestId'])
 })
 
 test('the link breaks and stays away: an Agent hears that its click may have happened, and to look before doing it again', async () => {
@@ -92,7 +97,7 @@ test('a computer that crashed under a call does not say so: the link is tried, a
     const sent = []
     let links = 0
     const link = { drop() {}, connect: async () => { const first = !links++; return { first, client: { isClosed: false, getStats: () => ({ bytesReceived: received() }), rpc: (method, params, signal, { timeoutMs }) =>
-      method === 'link.events' ? Promise.resolve({ boot: first ? 'a' : again }) : !first || answers() ? Promise.reject(Object.assign(new Error('No such request'), { code: 'METHOD_NOT_FOUND' }))
+      method === 'link.events' ? Promise.resolve({ boot: first ? 'a' : again, keeps: ['tool-retry-only-v1'] }) : !first || answers() ? Promise.reject(Object.assign(new Error('No such request'), { code: 'METHOD_NOT_FOUND' }))
         : new Promise((resolve, reject) => setTimeout(reject, timeoutMs, Object.assign(new Error(`RPC ${method} timed out after ${timeoutMs}ms`), { code: 'RPC_TIMEOUT' }))) } } },
       async call(deviceId, connector, name, args, { requestId }) { const { first } = await this.connect(); sent.push(requestId); return first ? new Promise(resolve => after < Infinity && setTimeout(resolve, after, 'at last')) : 'answer' } }
     return { link, sent }
@@ -165,17 +170,21 @@ test('the browser closed in the middle: a read waits for it to come back, a clic
   assert.equal(calls, 1)
 })
 
-test('every try of a call carries one request ID, also when linxiq here goes and another link takes over', async () => {
-  const ids = [], requestId = newRequestId()
-  const gone = { connect: async () => ({ client: {} }), drop() {}, call: async (...args) => { ids.push(args[4].requestId); throw Object.assign(new Error('linxiq on this computer closed the request'), { code: 'LINXIQ_HERE_GONE', sent: true }) } }
-  // Thrown on for main.mjs, which calls again over a link of its own with the same options.
-  await assert.rejects(callDevice(gone, 'pc', 'computer', 'command', { command: 'x' }, { requestId }), { code: 'LINXIQ_HERE_GONE' })
-  await callDevice({ ...gone, call: async (...args) => { ids.push(args[4].requestId) } }, 'pc', 'computer', 'command', { command: 'x' }, { requestId })
-  assert.deepEqual(ids, [requestId, requestId])
-  // A request without an ID is not sent twice.
-  const ask = sent => askOver(gone, 'pc', async () => { throw Object.assign(new Error('gone'), { code: 'LINXIQ_HERE_GONE', sent }) })
-  await assert.rejects(ask(true), { code: 'MAY_HAVE_RUN' })
-  await assert.rejects(ask(false), { code: 'LINXIQ_HERE_GONE' })
+test('a shared bridge failure after dispatch cannot justify a normal non-read retry; definitively unsent requests may reuse their ID', async () => {
+  const ids=[], requestId=newRequestId()
+  const gone=sent=>({shared:true, connect:async()=>({client:{}}),drop(){},call:async(...args)=>{
+    ids.push(args[4].requestId)
+    throw Object.assign(Error('linxiq on this computer closed the request'),{code:'LINXIQ_HERE_GONE',...(sent===undefined?{}:{sent})})
+  }})
+  await assert.rejects(callDevice(gone(true),'pc','computer','command',{command:'x'},{requestId}),{code:'MAY_HAVE_RUN'})
+  await assert.rejects(callDevice(gone(undefined),'pc','computer','command',{command:'x'},{requestId}),{code:'MAY_HAVE_RUN'})
+  await assert.rejects(callDevice(gone(false),'pc','computer','command',{command:'x'},{requestId}),{code:'LINXIQ_HERE_GONE'})
+  // A definitively unsent call can be sent over the replacement. It retains its correlation ID.
+  await callDevice({...gone(false),call:async(...args)=>{ids.push(args[4].requestId)}},'pc','computer','command',{command:'x'},{requestId})
+  assert.deepEqual(ids,[requestId,requestId,requestId,requestId])
+  const ask = sent => askOver(gone(sent),'pc',async()=>{throw Object.assign(Error('gone'),{code:'LINXIQ_HERE_GONE',sent})})
+  await assert.rejects(ask(true),{code:'MAY_HAVE_RUN'})
+  await assert.rejects(ask(false),{code:'LINXIQ_HERE_GONE'})
 })
 
 test('through linxiq here, an Agent\'s process is told the same', async t => {
@@ -227,7 +236,7 @@ test('a plugin\'s call is asked again only where linxiq knows it by its ID, ther
   // linxiq here went with the call: its Agent's own link does not send a plugin's again.
   const here = { shared: true, drop() {}, call: async () => { throw Object.assign(new Error('closed'), { code: 'LINXIQ_HERE_GONE', sent: true }) } }
   await assert.rejects(callDevice(here, 'pc', 'plugin:notes', 'notes_send', {}), { code: 'MAY_HAVE_RUN' })
-  await assert.rejects(callDevice(here, 'pc', 'computer', 'command', {}), { code: 'LINXIQ_HERE_GONE' })
+  await assert.rejects(callDevice(here, 'pc', 'computer', 'command', {}), { code: 'MAY_HAVE_RUN' })
 })
 
 test('what counts as only reading', () => {
@@ -274,4 +283,25 @@ test('recovery log exposes hashed request tag and no boot or command content', a
     assert.ok(logs.some(x=>x.includes('"decision":"not-sent"')&&x.includes('"requestTag":')))
     assert.ok(logs.every(x=>!x.includes('fixture-hidden')))
   } finally { console.error=original }
+})
+
+test('old peer without retry-only capability: same boot cannot justify a non-read resend; read recovery unchanged', async () => {
+  const old=network({breaks:1,retryOnly:false})
+  await assert.rejects(old.call('click'),{code:'MAY_HAVE_RUN'})
+  assert.deepEqual(old.ran,['click'])
+  assert.equal(old.sent.length,1)
+  const read=network({breaks:1,retryOnly:false})
+  assert.equal((await read.call('stat')).content[0].text,'done')
+  assert.equal(read.sent.length,2)
+  assert.ok(read.sent.every(meta=>!meta['linxiq.com/retryOnly']))
+})
+
+test('browser-specific connector is not covered by the computer-ledger retry-only capability', async () => {
+  const calls=[]
+  let connections=0
+  const link={connect:async()=>{connections++;return{client:{isClosed:false,close:async()=>{},rpc:async()=>({boot:'unchanged',keeps:['tool-retry-only-v1']})}}},drop(){},
+    call:async (_id,connector,_name,_args,options)=>{calls.push([connector,options.meta]);throw Object.assign(Error('gone'),{code:'TRANSPORT_CLOSED'})}}
+  await assert.rejects(callDevice(link,'pc','browser:edge','browser',{action:'click'}),{code:'MAY_HAVE_RUN'})
+  assert.equal(calls.length,1)
+  assert.equal(calls[0][1]?.['linxiq.com/retryOnly'],undefined)
 })

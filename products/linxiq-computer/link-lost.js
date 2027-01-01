@@ -85,49 +85,70 @@ function recoveryTrace(requestId, name) {
   }
 }
 
-async function reconnectQuietly(link, deviceId, signal) {
+async function reconnectQuietly(link, deviceId, signal, trace = () => {}) {
   const delays = Array.isArray(RECONNECT.delaysMs) && RECONNECT.delaysMs.length ? RECONNECT.delaysMs : [0]
   for (let i = 0; i < delays.length; i += 1) {
     signal?.throwIfAborted()
     if (delays[i] > 0) {
       await sleepAbortable(delays[i], signal)
     }
+    let pending
     try {
-      const remote = await waitForLink(() => link.connect(deviceId), signal)
+      const remote = await waitForLink(() => (pending = link.connect(deviceId)), signal)
       signal?.throwIfAborted()
+      trace('connect','recovery-ready',undefined, transportTrace(remote))
       return remote
     } catch (err) {
       signal?.throwIfAborted()
       if (err?.code === 'HOST_OFFLINE' || !LOST.test(told(err))) return undefined
-      link.drop(deviceId)
+      // The rejected attempt may already have been replaced by another caller.
+      if (pending) link.drop(deviceId, pending)
     }
   }
   return undefined
 }
 /** The answer, or a lost connection once that computer is silent twice. Any answer is a sign of life, also that it knows no such request. */
-function watched(remote, answer) {
+function watched(remote, answer, trace = () => {}) {
   const { rpc } = remote.client ?? {}
   if (!rpc) return answer
   const received = () => remote.client.getStats?.().bytesReceived ?? 0
-  return whileAlive(answer, async () => {
+  return whileAlive(answer, async signal => {
     const before = received()
-    try { await remote.client.rpc('link.alive', {}, undefined, { timeoutMs: LIVENESS.answer }); return true }
-    catch (error) { return !(TIMEOUT.test(told(error)) || broken(remote, error)) || received() > before }
+    trace('watch','probe-start')
+    try {
+      await remote.client.rpc('link.alive', {}, signal, { timeoutMs: LIVENESS.answer })
+      trace('watch','probe-reply')
+      return true
+    } catch (error) {
+      if (signal.aborted) { trace('watch','probe-cancelled'); return false }
+      const there = !(TIMEOUT.test(told(error)) || broken(remote, error)) || received() > before
+      trace('watch',there ? 'probe-traffic' : 'probe-silent',error)
+      return there
+    }
   }, LIVENESS.every)
 }
 
 /** A link to a computer, opened again once when that fails; NOT_SENT when it stays so. */
+function transportTrace(remote) {
+  try {
+    const mode = remote?.client?.getStats?.()?.mode
+    return ['LAN','P2P','Relay','TURN','WebRTC','RELAY','WEBRTC'].includes(mode) ? { transport: mode } : {}
+  } catch { return {} }
+}
+
 export async function reach(link, deviceId, signal, trace = () => {}) {
   for (let again = false; ; again = true) {
+    let pending
     try {
-      const remote = await waitForLink(() => link.connect(deviceId), signal)
+      const remote = await waitForLink(() => (pending = link.connect(deviceId)), signal)
       signal?.throwIfAborted()
+      trace('connect','ready',undefined,transportTrace(remote))
       return remote
     } catch (error) {
       if (signal?.aborted) { trace('connect','cancelled-not-sent',error); throw signal.reason }
       if (!LOST.test(told(error))) { trace('connect','not-sent',error); throw error }
       trace('connect',again?'not-sent':'retry-before-dispatch',error)
-      link.drop(deviceId)
+      if (pending) link.drop(deviceId, pending)
       if (again) throw notSent(error)
     }
   }
@@ -144,12 +165,12 @@ export async function reach(link, deviceId, signal, trace = () => {}) {
 export async function askOver(link, deviceId, run, { reads = false, repeats = false, watches = false, look, signal, trace = () => {} } = {}) {
   for (let again = false; ; again = true) {
     const remote = await reach(link, deviceId, signal, trace)
-    try { signal?.throwIfAborted(); return await (watches ? run(remote) : watched(remote, run(remote))) }
+    try { signal?.throwIfAborted(); return await (watches ? run(remote) : watched(remote, run(remote), trace)) }
     catch (error) {
       if (signal?.aborted || SAID.has(error?.code)) { trace('reply', signal?.aborted ? 'cancelled' : 'classified', error); throw error }
       // linxiq on this computer, which passes requests on, went in the middle of this one (a link of the caller's own takes over).
       const passing = error?.code === 'LINXIQ_HERE_GONE'
-      if (passing && (reads || repeats || !error.sent)) throw error
+      if (passing && (reads || repeats || error.sent === false)) throw error
       const went = browserWent(error), late = TIMEOUT.test(told(error)), broke = !passing && broken(remote, error)
       if (!passing && !broke && !went && !late) throw error
       if (broke) drop(link, deviceId, remote)
@@ -182,7 +203,7 @@ const boots = new WeakMap()
 function runOf(remote) {
   let run = boots.get(remote.client)
   if (!run) boots.set(remote.client, run = Promise.resolve(remote.client.rpc?.('link.events', { waitMs: 0 }, undefined, { timeoutMs: 10_000 }))
-    .then(reply => ({ boot: reply?.boot, plugins: Array.isArray(reply?.keeps) && reply.keeps.includes('plugins') }), () => ({})))
+    .then(reply => ({ boot: reply?.boot, plugins: Array.isArray(reply?.keeps) && reply.keeps.includes('plugins'), retryOnly: Array.isArray(reply?.keeps) && reply.keeps.includes('tool-retry-only-v1') }), () => ({})))
   return run
 }
 const isPlugin = connector => String(connector).startsWith('plugin:')
@@ -191,9 +212,23 @@ const isPlugin = connector => String(connector).startsWith('plugin:')
  * `link` for one sending, over `remote`. The SDK's controller sends a tool call again by itself when its link broke,
  * also to a linxiq that started anew meanwhile and does not know it: then it ran twice.
  */
-function once(link, remote, signal) {
+function once(link, remote, signal, trace = () => {}) {
   let failed
-  const client = { rpc: (...args) => remote.client.rpc(...args).catch(error => { failed = error; throw error }) }
+  const client = { rpc: async (...args) => {
+    // Trace just the actual tools/call RPC owned by this request, not arbitrary control RPC
+    // or payload. The mode is the locally observed carrier, not proof of each frame's route.
+    const toolRpc = args[0] === 'link.mcp' && args[1]?.message?.method === 'tools/call'
+    if (toolRpc) trace('rpc','start',undefined,transportTrace(remote))
+    try {
+      const reply = await remote.client.rpc(...args)
+      if (toolRpc) trace('rpc','result',undefined,transportTrace(remote))
+      return reply
+    } catch (error) {
+      failed = error
+      if (toolRpc) trace('rpc','error',error,transportTrace(remote))
+      throw error
+    }
+  } }
   return Object.create(link, {
     connect: { value: deviceId => !failed ? Promise.resolve({ ...remote, client }) : signal?.aborted ? link.connect(deviceId) : Promise.reject(failed) },
     drop: { value: () => {} },
@@ -205,33 +240,44 @@ export function callDevice(link, deviceId, connector, name, args, { requestId = 
   const trace = recoveryTrace(requestId, name)
   const plugin = isPlugin(connector), reads = !plugin && onlyReads(name, args)
   const look = plugin ? 'read it back with this plugin' : LOOK[name]
-  const send = over => over.call(deviceId, connector, name, args, { requestId, signal, meta })
+  let attempt = 0
+  const send = async (over, retryOnly = false) => {
+    const number = ++attempt
+    signal?.throwIfAborted()
+    trace('dispatch','start',undefined,{attempt:number,...(retryOnly?{retryOnly:true}:{})})
+    try {
+      const result = await over.call(deviceId, connector, name, args, { requestId, signal, meta: retryOnly ? { ...meta, 'linxiq.com/retryOnly': true } : meta })
+      trace('dispatch','result',undefined,{attempt:number})
+      return result
+    } catch (error) { trace('dispatch','error',error,{attempt:number}); throw error }
+  }
   // linxiq here passes it on (agent-links.js), and looks after the link there.
-  // When that goes away under a plugin's call, nobody here knows whether the computer would know the call again.
-  if (link.shared) return askOver({ connect: async () => ({}), drop: id => link.drop(id) }, deviceId, () => send(link), { reads, repeats: !plugin, look, signal, trace })
-  if (reads) return askOver(link, deviceId, remote => send(once(link, remote, signal)), { reads, repeats: true, signal, trace })
+  // If the shared local bridge goes away after dispatch, its caller cannot prove the remote
+  // boot/capability. Never let an ordinary non-read retry cross that boundary.
+  if (link.shared) return askOver({ connect: async () => ({}), drop: id => link.drop(id) }, deviceId, () => send(link), { reads, repeats: reads, look, signal, trace })
+  if (reads) return askOver(link, deviceId, remote => send(once(link, remote, signal, trace)), { reads, repeats: true, signal, trace })
   return askOver(link, deviceId, async remote => {
     const run = runOf(remote)
-    try { return await watched(remote, send(once(link, remote, signal))) }
+    try { return await watched(remote, send(once(link, remote, signal, trace)), trace) }
     catch (error) {
       if (signal?.aborted || !broken(remote, error)) throw error
       drop(link, deviceId, remote)
       trace('reply','checking-boot',error)
       const took = await waitForLink(() => run, signal)
-      const back = took.boot ? await reconnectQuietly(link, deviceId, signal) : undefined
+      const back = took.boot ? await reconnectQuietly(link, deviceId, signal, trace) : undefined
       const now = back && await waitForLink(() => runOf(back), signal)
       signal?.throwIfAborted()
       // Updated meanwhile, it keeps them now, and knows nothing of this one, which the earlier one took.
-      if (!now || !(plugin ? took.plugins && now.plugins : now.boot === took.boot)) {
-        trace('boot','do-not-replay',error,{bootConfirmed:!!now?.boot && !!took.boot,bootMatches:!!now?.boot && now.boot===took.boot})
+      if (!now || !(plugin ? took.plugins && now.plugins : connector === 'computer' && took.retryOnly && now.retryOnly && now.boot === took.boot)) {
+        trace('boot','do-not-replay',error,{bootConfirmed:!!now?.boot && !!took.boot,bootMatches:!!now?.boot && now.boot===took.boot, retryOnlyCompatible:connector==='computer' && !!took.retryOnly && !!now?.retryOnly})
         throw error
       }
-      trace('boot','retry-same-request-id',error,{bootConfirmed:!!now.boot && !!took.boot,bootMatches:!!now.boot && now.boot===took.boot})
-      const again = watched(back, send(once(link, back, signal)))
+      trace('boot','retry-same-request-id',error,{bootConfirmed:!!now.boot && !!took.boot,bootMatches:!!now.boot && now.boot===took.boot,retryOnlyCompatible:connector==='computer' && !!took.retryOnly && !!now.retryOnly})
+      const again = watched(back, send(once(link, back, signal, trace), !plugin), trace)
       // Nobody signed in there yet, the plugin not started: no answer about the first one either.
       return plugin ? again.catch(() => { throw error }) : again
     }
-  }, { repeats: true, watches: true, look, signal, trace })
+  }, { repeats: false, watches: true, look, signal, trace })
 }
 
 /** A request to a plugin connector there that may come twice: its resources, and its events (an answered one comes again). */
