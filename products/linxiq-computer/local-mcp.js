@@ -801,7 +801,10 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     looks.set(deviceId, generation)
     invalidated.set(deviceId, generation)
     sharedCache?.invalidate?.()
-    if (listing) merge(listing)
+    // Hide revoked routes immediately from actual list/call, but do not send a speculative
+    // list_changed before the refreshed catalog is ready. A plugin enable/disable event has
+    // one externally useful notification: the resulting verified catalog.
+    if (listing) merge(listing, { notify: false })
     else {
       const names = new Set(catalog.devices.filter(d => d.deviceId === deviceId).map(d => d.name))
       const tools = new Map()
@@ -811,20 +814,23 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         if (routes.size) tools.set(name, { ...entry, routes, devices: entry.devices.filter(d => !names.has(d)) })
       }
       catalog = { ...catalog, at: 0, tools, devices: catalog.devices.map(d => d.deviceId === deviceId ? withoutPluginConnectors(d) : d) }
-      toolsChanged()
     }
     if (changed.has(deviceId)) return
-    const timer = setTimeout(() => { changed.delete(deviceId); void lookAgain(deviceId).catch(() => { catalog.at = 0 }) }, CHANGED_MS)
+    const timer = setTimeout(() => { changed.delete(deviceId); void lookAgain(deviceId).catch(() => { catalog.at = 0; toolsChanged() }) }, CHANGED_MS)
     timer.unref?.()
     changed.set(deviceId, timer)
   }
   async function lookAgain(deviceId) {
     await inflight?.catch(() => {})
     const list = listing, before = list?.devices.find(device => !device.browser && device.deviceId === deviceId)
-    if (!controller.describe || !before) { catalog.at = 0; return }
+    if (!controller.describe || !before) { catalog.at = 0; toolsChanged(); return }
     const look = looks.get(deviceId) ?? 0
-    const describe = await controller.describe(deviceId)
-    if (describe?.product !== 'linxiq') { catalog.at = 0; return }
+    let timeout
+    const describe = await Promise.race([
+      Promise.resolve().then(() => controller.describe(deviceId)),
+      new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('device describe timed out')), TOOLS_TIMEOUT_MS); timeout.unref?.() }),
+    ]).finally(() => clearTimeout(timeout))
+    if (describe?.product !== 'linxiq') { catalog.at = 0; toolsChanged(); return }
     const fresh = expand({ ...before, online: true, describe })
     const results = await Promise.all(fresh.filter(device => !device.closed).map(async device => [device.name, await offeredBy(device, { quiet: true })]))
     // A whole new list came in meanwhile: it has this. So has a later look, after another change.
@@ -852,7 +858,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   }))
 
   /** The catalog from the devices and the tool lists in so far; a device without its lists keeps the tools it had. */
-  function merge({ devices, results, known, unreachable, cacheGeneration }) {
+  function merge({ devices, results, known, unreachable, cacheGeneration }, { notify = true } = {}) {
     devices = devices.map(device => invalidated.has(device.deviceId) ? withoutPluginConnectors(device) : device)
     const tools = new Map()
     const lists = []
@@ -939,7 +945,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     notifyMergeListeners()
     // Tell the Agent when the list differs from the one it was last given (also after a first list answered early).
-    toolsChanged()
+    if (notify) toolsChanged()
     return catalog
   }
 
