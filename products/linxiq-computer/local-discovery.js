@@ -19,3 +19,9 @@ export function localDiscoveryId({ hostId, settings, runtime, link, control, bus
     return hostId
   } catch { return undefined }
 }
+
+/** Require membership in the signed-in controller's own current device directory. */
+export function hasLocalDirectoryRow(rows, deviceId) {
+  return Boolean(deviceId && Array.isArray(rows) && rows.some(row =>
+    row.deviceId === deviceId && row.online === true && !row.harnessVersion && !row.organizationShare && !row.assistGrant))
+}

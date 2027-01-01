@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { localDiscoveryId } from '../products/linxiq-computer/local-discovery.js'
+import { localDiscoveryId, hasLocalDirectoryRow } from '../products/linxiq-computer/local-discovery.js'
 test('local schema discovery requires exact approved owner and actual controller identity', () => {
   const host={deviceId:'host',endpointId:'host',account:'qa@example.test',authorized:true,online:true}
   const client={deviceId:'controller',identityReady:true,signedIn:true,serverUrl:'https://local.test'}
@@ -22,4 +22,14 @@ test('local schema discovery requires exact approved owner and actual controller
   assert.equal(localDiscoveryId({...options,control:{check:peer=>{assert.equal(peer.deviceId,'controller');throw Error('owner blocked')}}}),undefined)
   assert.equal(localDiscoveryId({...options,hostId:'other'}),undefined)
   assert.equal(localDiscoveryId({...options,settings:{...options.settings,pendingLogout:true}}),undefined)
+})
+
+test('local schema direct path must be present in controller directory; grants and offline rows are excluded', () => {
+  const row={deviceId:'host',name:'same',online:true}
+  assert.equal(hasLocalDirectoryRow([row],'host'),true)
+  assert.equal(hasLocalDirectoryRow([{...row,deviceId:'remote'}],'host'),false)
+  for (const value of [{online:false},{organizationShare:{}},{assistGrant:{}},{harnessVersion:'1'}]) {
+    assert.equal(hasLocalDirectoryRow([{...row,...value}],'host'),false)
+  }
+  assert.equal(hasLocalDirectoryRow(null,'host'),false)
 })

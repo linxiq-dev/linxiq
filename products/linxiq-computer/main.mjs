@@ -217,7 +217,7 @@ import driverPackage from './computer/driver-deps/package.json' with { type: 'js
 import driverLock from './computer/driver-deps/package-lock.json' with { type: 'json' }
 import packageManifest from './package.json' with { type: 'json' }
 import { createLinkStorageCoreTool, createLinkServicesCoreTool } from './mcp-core-tools.js'
-import { localDiscoveryId } from './local-discovery.js'
+import { localDiscoveryId, hasLocalDirectoryRow } from './local-discovery.js'
 import { createLinkSecretsCoreTool } from './secrets-core-tool.js'
 import { createFlowRunner } from './flow-runner.js'
 import { createAgentOnboarding } from './agent-onboarding.js'
@@ -4131,6 +4131,11 @@ async function start() {
   // Actual MCP tool operations still travel through the existing authorized controller path.
   const currentLocalDiscoveryId = link => localDiscoveryId({ hostId, settings, runtime, link, control,
     busy: accountBusy || stopping || replacing, guest: Boolean(guest) })
+  const localSchemaEligible = async (link, deviceId) => {
+    if (!deviceId || deviceId !== currentLocalDiscoveryId(link)) return false
+    const rows = await link.listed().catch(() => null)
+    return deviceId === currentLocalDiscoveryId(link) && hasLocalDirectoryRow(rows, deviceId)
+  }
   const describeLocalSelf = async () => {
     const result = describe(settings, connectors, null, browsers, agentBrowsers, {
       agents: !!agentRuntime,
@@ -4195,7 +4200,7 @@ async function start() {
         const link = await desktopController()
         // Reuse the existing ordinary-account computer tools/list handler, including live
         // exec/files switches. Plugin/browser connectors retain their own authorization path.
-        if (connector === 'computer' && deviceId && deviceId === currentLocalDiscoveryId(link)) {
+        if (connector === 'computer' && await localSchemaEligible(link, deviceId)) {
           const reply = await servers.get('computer')({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/list' })
           if (deviceId !== currentLocalDiscoveryId(link)) throw new Error('Local host discovery changed')
           if (reply?.error) throw new Error(reply.error.message)
@@ -4205,7 +4210,7 @@ async function start() {
       },
       describe: async deviceId => {
         const link = await desktopController()
-        if (deviceId && deviceId === currentLocalDiscoveryId(link)) {
+        if (await localSchemaEligible(link, deviceId)) {
           const result = await describeLocalSelf()
           if (deviceId !== currentLocalDiscoveryId(link)) throw new Error('Local host discovery changed')
           return result
