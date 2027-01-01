@@ -14,17 +14,17 @@
  * Local entries listen on 127.0.0.1 only: any program of this computer may use them.
  */
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, createWriteStream, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync } from 'node:fs'
+import { closeSync, constants, createWriteStream, fchmodSync, fchownSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs'
 import { createServer, request as localRequest } from 'node:http'
 import { connect as localConnect } from 'node:net'
 import { request as httpsRequest } from 'node:https'
 import { connect as tlsConnect } from 'node:tls'
 import { addAbortSignal, Readable } from 'node:stream'
-import { dirname, join, resolve as resolvePath } from 'node:path'
+import { basename, dirname, join, resolve as resolvePath } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { isSafeLoopbackBrowserRequest } from './storage/service-peer.js'
 
-import { normalizeCallTimeout, waitFor, withServiceDeadline } from './service-call-deadline.js'
+import { checkServiceDeadline, inheritServiceDeadline, markServiceCommitted, normalizeCallTimeout, waitFor, withServiceDeadline } from './service-call-deadline.js'
 
 const LIST_TTL_MS = 60_000
 const MAX_CALL_BODY_BYTES = 65_536
@@ -79,7 +79,12 @@ function normalizeSaveToPath(raw) {
   if (typeof raw !== 'string' || raw.includes('\0') || raw.length > 4096) {
     throw fail('saveToPath 必须是有效的文件路径', 'INVALID_ARGUMENT')
   }
-  return resolvePath(raw)
+  const target = resolvePath(raw)
+  try {
+    const info = lstatSync(target)
+    if (!info.isFile() || info.nlink !== 1) throw fail('saveToPath 不允许符号链接、多重硬链接或非普通文件', 'SERVICE_SAVE_UNSAFE')
+  } catch (error) { if (error.code !== 'ENOENT') throw error }
+  return target
 }
 
 function pruneSpoolDir(dir) {
@@ -121,22 +126,56 @@ async function collectServiceResponse({ stream, contentType, saveToPath, spoolDi
   let savedPath = null
   let responseId = null
 
+  let finalPath, original, fileStamp, directoryStamp, parentPath, stagingStamp
+  const sameInode = (a, b) => a && b && a.dev === b.dev && a.ino === b.ino
+  const optionalStat = path => {
+    try { return lstatSync(path) } catch (error) { if (error.code !== 'ENOENT') throw error; return null }
+  }
+  const unsafe = () => fail('响应目标是符号链接、多重硬链接、非普通文件或已变化；请选择安全的新文件路径', 'SERVICE_SAVE_UNSAFE')
+
   const openWriter = targetPath => {
+    checkServiceDeadline(signal)
     mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 })
-    pendingPath = targetPath + '.' + randomBytes(8).toString('hex') + '.part'
-    const ws = createWriteStream(pendingPath, { flags: 'wx', mode: 0o600, signal })
-    writerDone = new Promise((resolve, reject) => {
-      ws.once('finish', resolve)
-      ws.once('error', reject)
-    })
-    writerDone.catch(() => {}) // writes can fail before the final await
-    writer = ws
-    savedPath = targetPath
+    // Resolve the directory once. Rename/link only in that directory; never follow the destination itself.
+    parentPath = realpathSync(dirname(targetPath))
+    directoryStamp = statSync(parentPath)
+    finalPath = join(parentPath, basename(targetPath))
+    original = optionalStat(finalPath)
+    if (original) {
+      if (!original.isFile() || original.nlink !== 1) throw unsafe()
+      // Require existing-file write permission without truncating it. O_NOFOLLOW + inode verification guards swaps.
+      const fd = openSync(finalPath, constants.O_WRONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0))
+      try {
+        fileStamp = fstatSync(fd)
+        if (!sameInode(fileStamp, original) || fileStamp.nlink !== 1 || !fileStamp.isFile()) throw unsafe()
+        // Windows exposes synthetic POSIX mode bits; use native open result there.
+        if (process.platform !== 'win32' && !(fileStamp.mode & 0o222)) throw fail('响应用途目标文件不可写', 'SERVICE_SAVE_UNSAFE')
+      } finally { closeSync(fd) }
+    }
+    pendingPath = join(parentPath, '.linxiq-response-' + randomBytes(16).toString('hex') + '.part')
+    const fd = openSync(pendingPath, 'wx', 0o600)
+    try {
+      stagingStamp = fstatSync(fd)
+      if (fileStamp && process.platform !== 'win32') {
+        // Preserve owner/group and permission bits; set-ID files are intentionally not overwritten.
+        if (fileStamp.mode & 0o6000) throw unsafe()
+        if (stagingStamp.uid !== fileStamp.uid || stagingStamp.gid !== fileStamp.gid) fchownSync(fd, fileStamp.uid, fileStamp.gid)
+        fchmodSync(fd, fileStamp.mode & 0o777)
+      }
+      const ws = createWriteStream(pendingPath, { fd, mode: 0o600, signal })
+      writerDone = new Promise((resolve, reject) => {
+        ws.once('finish', resolve)
+        ws.once('error', reject)
+      })
+      writerDone.catch(() => {})
+      writer = ws
+      savedPath = targetPath
+    } catch (error) { closeSync(fd); throw error }
   }
 
   const writeChunk = async buf => {
     if (!writer) return
-    signal?.throwIfAborted()
+    checkServiceDeadline(signal)
     if (writer.destroyed) await writerDone
     if (!writer.write(buf)) {
       await new Promise((resolve, reject) => {
@@ -155,17 +194,38 @@ async function collectServiceResponse({ stream, contentType, saveToPath, spoolDi
   const finishWriter = async () => {
     writer.end()
     await writerDone
-    signal?.throwIfAborted()
-    renameSync(pendingPath, savedPath)
+    if (writer && !writer.closed) await new Promise(resolve => writer.once('close', resolve))
+    checkServiceDeadline(signal)
+    if (realpathSync(dirname(savedPath)) !== parentPath ||
+        !sameInode(statSync(parentPath), directoryStamp)) throw unsafe()
+    const staged = optionalStat(pendingPath)
+    if (!sameInode(staged, stagingStamp) || !staged.isFile() || staged.nlink !== 1) throw unsafe()
+    const current = optionalStat(finalPath)
+    if (fileStamp) {
+      if (!sameInode(current, fileStamp) || !current.isFile() || current.nlink !== 1 ||
+          current.mode !== fileStamp.mode || current.uid !== fileStamp.uid || current.gid !== fileStamp.gid ||
+          current.size !== fileStamp.size || current.mtimeMs !== fileStamp.mtimeMs ||
+          current.ctimeMs !== fileStamp.ctimeMs) throw unsafe()
+      checkServiceDeadline(signal)
+      // Atomic replacement of an unchanged ordinary file. rename never dereferences a symlink at the destination.
+      renameSync(pendingPath, finalPath)
+      markServiceCommitted(signal)
+    } else {
+      checkServiceDeadline(signal)
+      // Atomically fail if ANY destination appeared, even a dangling symlink. No accidental overwrite.
+      linkSync(pendingPath, finalPath)
+      markServiceCommitted(signal)
+      rmSync(pendingPath, { force: true })
+    }
     pendingPath = null
   }
   try {
-    signal?.throwIfAborted()
+    checkServiceDeadline(signal)
     if (saveToPath) openWriter(saveToPath)
     const input = !signal ? stream : addAbortSignal(signal, stream instanceof Readable ? stream :
       typeof stream?.getReader === 'function' ? Readable.fromWeb(stream) : Readable.from(stream))
     for await (const rawChunk of input) {
-      signal?.throwIfAborted()
+      checkServiceDeadline(signal)
       const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
       if (!buf.length) continue
       totalBytes += buf.length
@@ -267,7 +327,7 @@ async function collectServiceResponse({ stream, contentType, saveToPath, spoolDi
       writer.destroy()
       await closed
     }
-    if (pendingPath) { try { rmSync(pendingPath, { force: true }) } catch { /* best effort */ } }
+    if (pendingPath) { try { if (sameInode(optionalStat(pendingPath), stagingStamp)) rmSync(pendingPath, { force: true }) } catch { /* best effort */ } }
     throw error
   }
 }
@@ -310,13 +370,13 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
     if (typeof connector !== 'function') return null
     try {
       return await waitFor(signal, () => connector.call(direct, serviceInfo, { signal, trace }), late => late?.stream?.destroy())
-    } catch { signal?.throwIfAborted(); return null }
+    } catch { checkServiceDeadline(signal); return null }
   }
 
   async function api(method, path, body, signal) {
     const base = server()
     if (!base) throw fail('这台电脑还没有登录灵栖账号', 'SERVICE_UNSUPPORTED')
-    const stageSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000)
+    const stageSignal = inheritServiceDeadline(signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000), signal)
     const credential = await waitFor(stageSignal, token)
     const response = await waitFor(stageSignal, () => request(new URL(path, base), {
       method, headers: { authorization: `Bearer ${credential}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
@@ -354,7 +414,7 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
           }]
         } catch { return [] }
       })
-      signal?.throwIfAborted()
+      checkServiceDeadline(signal)
       if (scope !== JSON.stringify([server(), account()]) || generation !== catalogGeneration) throw fail('服务目录已变化，请重新调用', 'SERVICE_DIRECTORY_CHANGED')
       catalog = { scope, at: Date.now(), found }
     }
@@ -742,7 +802,8 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
           } catch { /* no request dispatched; use authoritative public route */ }
         }
         directConn ??= await tryDirectStream(found, callSignal, (step, detail) => report(step, detail))
-        callSignal.throwIfAborted()
+        try { checkServiceDeadline(callSignal) }
+        catch (error) { directConn?.stream?.destroy(); throw error }
         transport = directConn?.transport ?? (directConn?.stream ? 'direct-unknown' : 'public-https')
         report('route_ready')
         if (directConn?.stream) {
@@ -785,7 +846,7 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
             ...(payload !== undefined ? { body: payload } : {}),
           }), discardResponse)
         } catch (error) {
-          callSignal.throwIfAborted()
+          checkServiceDeadline(callSignal)
           const causeCode = error?.cause?.code || error?.code
           const causeMsg = error?.cause?.message || error?.message || String(error)
           const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError' || causeCode === 'UND_ERR_CONNECT_TIMEOUT'
@@ -794,6 +855,7 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
             : `调用服务 ${found.name}（${found.host}${at}）网络失败：${causeCode ? `${causeCode} ` : ''}${causeMsg}${found.publisherConnected === false ? '（该服务发布通道当前处于断开状态）' : ''}`
           throw fail(detail, isTimeout ? 'SERVICE_CALL_TIMEOUT' : 'SERVICE_UNREACHABLE')
         }
+        try { checkServiceDeadline(callSignal) } catch (error) { discardResponse(response); throw error }
         report('response_headers', { status: response.status }); phase = 'body'
         const kept = Object.fromEntries([...response.headers].filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
         const bodyStream = response.body ?? (async function* () {

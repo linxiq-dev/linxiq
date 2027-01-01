@@ -137,3 +137,94 @@ test('same-machine authenticated local gateway route, concurrent payload integri
   assert.equal(requests,12)
   assert.equal(w.posts(),1)
 })
+
+test('monotonic deadline rejects write after a blocked event loop even if timer callback was delayed', async t => {
+  const w=world(t,{body:()=>new ReadableStream({
+    start(c){ c.enqueue(new Uint8Array(80_000)) },
+    pull(c) {
+      // Fake a blocked completion phase. The one-second timeout cannot execute while JS runs.
+      const end=performance.now()+1200
+      while(performance.now()<end) { /* fixture simulates event loop stall */ }
+      c.close()
+    }
+  })})
+  const target=join(w.home,'existing.bin')
+  writeFileSync(target,'original')
+  await assert.rejects(w.call({saveToPath:target}),timeout)
+  await sleep(60)
+  assert.equal(readFileSync(target,'utf8'),'original')
+  assert.deepEqual(readdirSync(w.home),['existing.bin'])
+  assert.equal(w.posts(),1)
+})
+
+test('saveToPath preserves existing file mode, refuses links and non-writable targets', async t => {
+  const { chmodSync, linkSync, symlinkSync, statSync, lstatSync } = await import('node:fs')
+  const w=world(t)
+  const target=join(w.home,'original.bin'), soft=join(w.home,'soft'), hard=join(w.home,'hard')
+  writeFileSync(target,'original',{mode:0o640})
+  await w.call({saveToPath:target})
+  assert.equal(readFileSync(target,'utf8'),'{"ok":true}')
+  if(process.platform!=='win32') assert.equal(statSync(target).mode&0o777,0o640)
+  symlinkSync(target,soft); linkSync(target,hard)
+  await assert.rejects(w.call({saveToPath:soft}),{code:'SERVICE_SAVE_UNSAFE'})
+  await assert.rejects(w.call({saveToPath:hard}),{code:'SERVICE_SAVE_UNSAFE'})
+  assert.equal(lstatSync(soft).isSymbolicLink(),true)
+  assert.equal(statSync(target).nlink,2)
+  assert.equal(readFileSync(hard,'utf8'),'{"ok":true}')
+  rmSync(hard)
+  if(process.platform!=='win32'){
+    chmodSync(target,0o400)
+    await assert.rejects(w.call({saveToPath:target}))
+    assert.equal(readFileSync(target,'utf8'),'{"ok":true}')
+  }
+  assert.ok(readdirSync(w.home).every(name=>!name.endsWith('.part')))
+})
+
+test('saveToPath cannot replace a newly appeared destination or file modified during collection', async t => {
+  for(const existing of [false,true]){
+    const w=world(t,{body:()=>new ReadableStream({
+      start(c){
+        c.enqueue(new Uint8Array(80_000))
+        setTimeout(()=>{writeFileSync(join(w.home,'out.bin'),'newer content');c.close()},40)
+      }
+    })})
+    const target=join(w.home,'out.bin')
+    if(existing) writeFileSync(target,'old')
+    await assert.rejects(w.call({saveToPath:target}))
+    assert.equal(readFileSync(target,'utf8'),'newer content')
+    assert.deepEqual(readdirSync(w.home),['out.bin'])
+  }
+})
+
+test('cancellation near route and HTTP response promise resolution releases not-yet-consumed resources', async t => {
+  for (const directPath of [true,false]) {
+    const ac=new AbortController()
+    const stream=new PassThrough()
+    let bodyCancelled=false
+    // Microtask abort races promise continuations rather than waiting on a long handshake.
+    const lateAbort=()=>queueMicrotask(()=>queueMicrotask(()=>ac.abort(new Error('cancelled on resolution'))))
+    const w=world(t,{direct:{connectStream:async()=>{
+      if(!directPath)return null
+      lateAbort()
+      return {stream,transport:'fixture'}
+    }},fetch:async()=>{
+      const response=new Response(new ReadableStream({cancel(){bodyCancelled=true}}))
+      lateAbort()
+      return response
+    }})
+    await assert.rejects(w.call({},ac.signal),/cancelled on resolution/)
+    await sleep(30)
+    if (directPath) { assert.ok(stream.destroyed); assert.equal(w.posts(),0) }
+    else { assert.equal(bodyCancelled,true); assert.equal(w.posts(),1) }
+  }
+})
+
+test('deadline after the atomic commit point explicitly marks the completed response file', async () => {
+  const { withServiceDeadline, markServiceCommitted }=await import('../products/linxiq-computer/service-call-deadline.js')
+  await assert.rejects(withServiceDeadline(1000,undefined,outer=>withServiceDeadline(5000,outer,signal=>{
+    markServiceCommitted(signal)
+    const until=performance.now()+1050
+    while(performance.now()<until) { /* simulate late filesystem syscall return */ }
+    return 'done'
+  })),error=>error.code==='SERVICE_CALL_TIMEOUT' && error.responseCommitted===true)
+})

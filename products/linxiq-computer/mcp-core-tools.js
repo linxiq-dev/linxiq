@@ -7,7 +7,7 @@
  * `additionalProperties` is `false`, so both `action` and legacy `op` are explicit schema fields.
  */
 
-import { withServiceDeadline } from './service-call-deadline.js'
+import { checkServiceDeadline, withServiceDeadline } from './service-call-deadline.js'
 
 const STORAGE_OPS = ['list', 'read', 'write', 'delete', 'restore', 'history', 'pin', 'unpin', 'conflicts', 'status', 'sync', 'resolve', 'quota']
 const DIRECT_UPLOAD_MAX_BYTES = 4 * 1024 * 1024
@@ -351,7 +351,7 @@ export function createLinkServicesCoreTool(deps) {
           if (!target && (args.serviceId || args.slug || args.name)) {
             // Reuse the authenticated service directory instead of fetching a second, unbounded registry.
             const items = access.catalogForCall ? await access.catalogForCall(callSignal) : await registryItems()
-            callSignal.throwIfAborted()
+            checkServiceDeadline(callSignal)
             const item = matchItem(items, args)
             target = item?.host ? `https://${item.host}` : (item?.slug ?? args.serviceId ?? args.slug ?? args.name)
           }

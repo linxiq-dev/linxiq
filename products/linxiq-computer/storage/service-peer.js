@@ -12,7 +12,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createServer, request } from 'node:http'
 import { Duplex } from 'node:stream'
 import { createDirectTcpEndpoint, DataChannelMuxSession, dialDirectTcpOffer, SKIP_VIRTUAL_IFACE } from '../direct-tcp.js'
-import { waitFor } from '../service-call-deadline.js'
+import { checkServiceDeadline, waitFor } from '../service-call-deadline.js'
 import { createNativeRtcWorkerPool } from '../native-rtc-worker.js'
 
 const P2P_CHUNK = 256 * 1024
@@ -636,7 +636,7 @@ export function directServices({
    * Returns `{ stream, transport: 'lan-tcp' | 'p2p' }` or `null` if caller should use Layer 1 HTTPS tunnel.
    */
   async function connectStream(serviceOrHost, { signal, trace = () => {} } = {}) {
-    signal?.throwIfAborted()
+    checkServiceDeadline(signal)
     if (!enabled()) return null
     const note = (stage, error) => {
       try { trace(stage, error ? { code: /^[A-Z_0-9]+$/.test(error?.code ?? '') ? error.code : 'SERVICE_DIRECT_FAILED' } : {}) } catch {}
@@ -662,7 +662,7 @@ export function directServices({
         note(transport + '_ready')
         return { stream, transport, service }
       } catch (error) {
-        signal?.throwIfAborted()
+        checkServiceDeadline(signal)
         note(transport + '_open_failed', error)
         return null
       }
@@ -690,7 +690,7 @@ export function directServices({
         const stream = await waitFor(signal, () => rpcP2pTunnel(client, service), late => late?.destroy())
         return { stream, transport: 'p2p', service }
       } catch (error) {
-        signal?.throwIfAborted()
+        checkServiceDeadline(signal)
         note('legacy_open_failed', error)
       }
     }
