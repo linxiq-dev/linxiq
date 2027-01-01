@@ -778,7 +778,7 @@ async fn main() {
         out_tx,
     });
 
-    state.send_json(OutMsg::Ready { version: 1 });
+    state.send_json(OutMsg::Ready { version: 2 });
 
     let mut stdin = tokio::io::stdin();
     let mut len_buf = [0u8; 4];
@@ -813,7 +813,7 @@ async fn main() {
                 };
                 match msg {
                     InMsg::Ping { req } => {
-                        state.send_json_async(OutMsg::Pong { req, version: 1 }).await;
+                        state.send_json_async(OutMsg::Pong { req, version: 2 }).await;
                     }
                     InMsg::Create {
                         req,

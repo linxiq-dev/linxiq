@@ -462,22 +462,24 @@ export function directServices({
       let adapter = null
       try {
         const stunUrls = sanitizeStunUrls(iceServers)
-        if (nativePool?.available()) {
-          try {
-            adapter = await nativePool.createOfferPeerConnection({
-              iceServers: stunUrls,
-              label: P2P_DC_LABEL,
-              protocol: P2P_DC_PROTOCOL,
-            })
-          } catch { adapter = null }
-        }
-        if (!adapter) {
-          adapter = await createWeriftOfferAdapter({
+        const buildOfferAdapter = async () => {
+          if (nativePool?.available()) {
+            try {
+              const native = await nativePool.createOfferPeerConnection({
+                iceServers: stunUrls,
+                label: P2P_DC_LABEL,
+                protocol: P2P_DC_PROTOCOL,
+              })
+              if (native) return native
+            } catch { /* fall back to werift */ }
+          }
+          return createWeriftOfferAdapter({
             iceServers: stunUrls,
             label: P2P_DC_LABEL,
             protocol: P2P_DC_PROTOCOL,
           })
         }
+        adapter = await buildOfferAdapter()
 
         const localCands = []
         let remotePeerId = null

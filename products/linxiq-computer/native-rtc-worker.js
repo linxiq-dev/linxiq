@@ -55,6 +55,7 @@ function encodeBinFrame(dcId, data) {
 export function createNativeRtcWorkerPool({ binary = rtcWorkerBinary, log = () => {} } = {}) {
   let child = null
   let starting = null
+  let workerVersion = 0
   let reqSeq = 1
   let rxBuf = Buffer.alloc(0)
   const pendingReqs = new Map()
@@ -233,6 +234,7 @@ export function createNativeRtcWorkerPool({ binary = rtcWorkerBinary, log = () =
               if (first?.t === 'ready') {
                 settled = true
                 clearTimeout(startTimer)
+                workerVersion = Number(first.version ?? 1)
                 child = proc
                 resolve(proc)
                 continue
@@ -315,7 +317,7 @@ export function createNativeRtcWorkerPool({ binary = rtcWorkerBinary, log = () =
     },
     async createOfferPeerConnection({ iceServers = [], label = 'linxiq-p2p', protocol = 'linxiq-mux-v2' } = {}) {
       const proc = await ensureRunning()
-      if (!proc) return null
+      if (!proc || workerVersion < 2) return null
       const peerId = randomBytes(12).toString('base64url')
       const slot = { id: peerId, onIce: [], onState: [], onDc: [] }
       peers.set(peerId, slot)

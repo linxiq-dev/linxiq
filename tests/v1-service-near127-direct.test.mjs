@@ -91,7 +91,7 @@ test('Direct-TCP defense-in-depth: normalizeRemoteIp & non-private WAN IP guard 
   assert.equal(isAllowedDirectAddress(normalizeRemoteIp('::ffff:8.8.8.8')), false)
   assert.equal(isAllowedDirectAddress(normalizeRemoteIp('::ffff:100.74.113.25')), true)
 
-  const endpoint = createDirectTcpEndpoint({ allowLoopback: true })
+  const endpoint = createDirectTcpEndpoint({ addresses: () => ['127.0.0.1'], allowLoopback: true })
   const received = new Map()
   try {
     const offer = await endpoint.createOffer({

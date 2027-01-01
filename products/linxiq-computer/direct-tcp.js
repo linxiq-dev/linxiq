@@ -71,7 +71,7 @@ export function privateDirectAddresses(interfaces = networkInterfaces(), { inclu
   const v4 = []
   const v6 = []
   for (const [name, list] of Object.entries(interfaces ?? {})) {
-    if (SKIP_VIRTUAL_IFACE.test(name)) continue
+    if (SKIP_VIRTUAL_IFACE.test(name) && !(includeLoopback && /^lo\d*$/i.test(name))) continue
     for (const item of list ?? []) {
       if (!item || typeof item.address !== 'string') continue
       if (item.internal && !includeLoopback) continue
@@ -88,6 +88,7 @@ export function privateDirectAddresses(interfaces = networkInterfaces(), { inclu
       }
     }
   }
+  if (includeLoopback && !v4.includes('127.0.0.1')) v4.unshift('127.0.0.1')
   return [...v4, ...v6].slice(0, 8)
 }
 
@@ -670,7 +671,8 @@ export function createDirectTcpEndpoint({ addresses = opts => privateDirectAddre
 
   return {
     async createOffer({ context = 'service', ttlMs = DEFAULT_TOKEN_TTL_MS, onStream, onSession } = {}) {
-      const addrs = addresses({ includeLoopback: allowLoopback })
+      const rawAddrs = addresses({ includeLoopback: allowLoopback })
+      const addrs = allowLoopback ? rawAddrs.filter(a => a === '127.0.0.1' || a === '::1') : rawAddrs
       if (!addrs.length) return null
       const listenPort = await ensureListening()
       const tokenBuf = randomBytes(32)
