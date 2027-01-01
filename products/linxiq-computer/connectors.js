@@ -225,10 +225,11 @@ export function createConnectors({ exec = false, files = false, desktop: hasDesk
       if ((caller || grantId) && (typeof caller?.deviceId !== 'string' || !caller.deviceId)) {
         throw new Error('An authenticated caller identity is required')
       }
+      const requestTag = createHash('sha256').update(requestId).digest('hex').slice(0,16)
       requestId = createHash('sha256').update(JSON.stringify([grantId ?? null, caller?.deviceId ?? null, requestId])).digest('base64url')
       const lifetime = entry.tool === 'device_desktop' ? screens.writeLifetime.signal : undefined
       const callSignal = lifetime && signal ? AbortSignal.any([signal, lifetime]) : lifetime ?? signal
-      return executor.run({ requestId, tool: entry.tool, arguments: args ?? {}, retryOnly }, callSignal)
+      return executor.run({ requestId, tool: entry.tool, arguments: args ?? {}, retryOnly, requestTag }, callSignal)
     },
   }
 }

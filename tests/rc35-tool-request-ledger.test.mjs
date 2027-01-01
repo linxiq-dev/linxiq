@@ -111,3 +111,18 @@ test('recovery cannot execute connector branches that bypass the result ledger',
   await call('computer','canvas',{text:'synthetic'},{...options,retryOnly:false})
   assert.equal(actual,1)
 })
+
+
+test('ledger emits only wire correlation, fixed category and outcome, not parameters or identities', async () => {
+  const events=[]
+  const req=new ToolRequests({audit:fields=>events.push(fields)})
+  req.definitions.set('command',{execute:async()=>({text:'private-synthetic-result'})})
+  const call={requestId:'private-receipt-id',requestTag:'0123456789abcdef',tool:'command',arguments:{command:'private-synthetic-command'}}
+  await req.run(call)
+  await req.run({...call,retryOnly:true})
+  await assert.rejects(req.run({...call,arguments:{command:'private-changed'}}),{code:'REQUEST_ID_CONFLICT'})
+  await assert.rejects(req.run({...call,requestId:'missing-receipt-id',retryOnly:true}),{code:'REQUEST_RESULT_EXPIRED'})
+  assert.deepEqual(events.map(e=>e.decision),['miss','hit','conflict','retry-miss'])
+  assert.ok(events.every(e=>e.requestTag===call.requestTag&&e.tool==='command'&&Object.keys(e).length===3))
+  assert.ok(!JSON.stringify(events).includes('private'))
+})

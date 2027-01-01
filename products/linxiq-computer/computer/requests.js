@@ -33,9 +33,16 @@ function fingerprint(tool, args) {
       : value
   return createHash('sha256').update(JSON.stringify([tool, args], canonical)).digest('hex')
 }
-function checkFingerprint(entry, signature) {
-  if (entry.signature !== signature) throw fail('REQUEST_ID_CONFLICT', 'A request ID was reused with a different tool or arguments.')
+function checkFingerprint(entry, signature, record) {
+  if (entry.signature !== signature) {
+    record('conflict')
+    throw fail('REQUEST_ID_CONFLICT', 'A request ID was reused with a different tool or arguments.')
+  }
 }
+const operationCategory = tool => ['device_exec','command'].includes(tool) ? 'command'
+  : ['device_files','files'].includes(tool) ? 'files'
+  : ['device_desktop','computer'].includes(tool) ? 'desktop' : 'other'
+
 
 
 /** Capture one tool call's screenshots for an inline MCP response. */
@@ -60,12 +67,13 @@ export function captureToolImages() {
 }
 
 export class ToolRequests {
-  constructor({ now = () => performance.now(), historyLimit = REQUEST_HISTORY_LIMIT } = {}) {
+  constructor({ now = () => performance.now(), historyLimit = REQUEST_HISTORY_LIMIT, audit = fields => console.log('tool request ledger', JSON.stringify(fields)) } = {}) {
     this.definitions = new Map()
     this.images = new AsyncLocalStorage()
     this.results = new Map()
     this.expired = new Map()
     this.now = now
+    this.audit = audit
     this.historyLimit = Number.isSafeInteger(historyLimit) ? Math.max(1, Math.min(REQUEST_HISTORY_LIMIT, historyLimit)) : REQUEST_HISTORY_LIMIT
   }
 
@@ -80,10 +88,18 @@ export class ToolRequests {
   attachments(fallback) { return this.images.getStore() ?? fallback }
 
   /** Run `tool` with `arguments` once for `requestId` → { text, images }. */
-  async run({ requestId, tool, arguments: args = {}, retryOnly = false }, signal) {
+  async run({ requestId, tool, arguments: args = {}, retryOnly = false, requestTag }, signal) {
     if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(requestId)) throw new Error('A requestId is required')
     if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('arguments must be an object')
     const signature = fingerprint(tool, args), now = this.now()
+    const tag = typeof requestTag === 'string' && /^[0-9a-f]{16}$/.test(requestTag)
+      ? requestTag : createHash('sha256').update(requestId).digest('hex').slice(0,16)
+    const category = operationCategory(tool)
+    const record = decision => {
+      // No identifiers, raw request IDs, argument hashes, or content in logs.
+      if (category !== 'command' && !retryOnly && !['conflict','tombstone','retry-miss','ledger-full','busy'].includes(decision)) return
+      try { this.audit({ requestTag: tag, tool: category, decision }) } catch { /* logging cannot change execution */ }
+    }
     // In-flight requests never expire or get evicted. Tombstones are ordered
     // by insertion time, so sweeping old ones does not scan the full ledger.
     for (const [id, entry] of this.expired) {
@@ -95,28 +111,35 @@ export class ToolRequests {
     }
     const existing = this.results.get(requestId)
     if (existing) {
-      checkFingerprint(existing, signature)
+      checkFingerprint(existing, signature, record)
+      record(existing.settled ? 'hit' : 'inflight-hit')
       return existing.promise
     }
     const tombstone = this.expired.get(requestId)
     if (tombstone) {
-      checkFingerprint(tombstone, signature)
+      checkFingerprint(tombstone, signature, record)
+      record('tombstone')
       throw expired()
     }
     // Negotiated recovery is lookup-only, not an implicit fresh submission.
-    if (retryOnly) throw expired()
+    if (retryOnly) { record('retry-miss'); throw expired() }
     const definition = this.definitions.get(tool)
     if (!definition) throw new Error(`${tool} is not available on this computer`)
     // The combined ledger is bounded. Never evict a live tombstone to admit a
     // new operation; an expired result must not enable duplicate side effects.
     if (this.results.size + this.expired.size >= this.historyLimit) {
-      throw fail('REQUEST_LEDGER_FULL', 'Too many recent requests; this new request was not started.')
+      record('ledger-full')
+      throw Object.assign(fail('REQUEST_LEDGER_FULL', 'Too many recent requests; this new request was not started.'), { requestNotStarted: true })
     }
     if (this.results.size >= RESULT_LIMIT) {
       const old = [...this.results].filter(([, entry]) => entry.settled && now - entry.at >= SETTLED_MIN_MS).sort((a, b) => a[1].at - b[1].at)
       for (const [id, entry] of old) { if (this.results.size < RESULT_LIMIT) break; this.evict(id, entry, now) }
     }
-    if (this.results.size >= RESULT_LIMIT) throw new Error('Too many requests are running or were just answered; this request was not started')
+    if (this.results.size >= RESULT_LIMIT) {
+      record('busy')
+      throw Object.assign(fail('REQUEST_LEDGER_FULL', 'Too many requests are running or were just answered; this request was not started'), { requestNotStarted: true })
+    }
+    record('miss')
     const { images, attachments } = captureToolImages()
     const entry = { at: now, settled: false, promise: null, signature }
     // Scheduled after registration, so even a synchronous throw stays deduplicated.
