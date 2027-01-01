@@ -247,3 +247,31 @@ test('long link_browser session rides over a transient reconnect blip with backo
   assert.equal(res.content[0].text, 'done')
   assert.deepEqual(ran, ['evaluate'])
 })
+
+test('cancel during shared connect does not dispatch or drop the connection', async () => {
+  let resolveConnect, started=0, dropped=0, sent=0
+  const conn=new Promise(resolve=>{resolveConnect=resolve})
+  const link={connect(){started++;return conn},drop(){dropped++}}
+  const ac=new AbortController()
+  const call=askOver(link,'fixture',()=>{sent++;return 'done'},{signal:ac.signal})
+  await Promise.resolve()
+  ac.abort(new Error('cancelled before dispatch'))
+  await assert.rejects(call,/cancelled before dispatch/)
+  resolveConnect({client:{}})
+  assert.equal(await askOver(link,'fixture',()=>{sent++;return 'done'}),'done')
+  assert.equal(started,2)
+  assert.equal(dropped,0)
+  assert.equal(sent,1)
+})
+
+test('recovery log exposes hashed request tag and no boot or command content', async () => {
+  const original = console.error
+  const logs=[]
+  console.error = line => logs.push(String(line))
+  try {
+    const link={drop(){},connect:async()=>{throw Object.assign(new Error('closed fixture-hidden-content'),{code:'TRANSPORT_CLOSED'})}}
+    await assert.rejects(callDevice(link,'fixture-device','computer','command',{command:'fixture-hidden-command'},{requestId:'fixture-hidden-request'}), {code:'NOT_SENT'})
+    assert.ok(logs.some(x=>x.includes('"decision":"not-sent"')&&x.includes('"requestTag":')))
+    assert.ok(logs.every(x=>!x.includes('fixture-hidden')))
+  } finally { console.error=original }
+})
