@@ -13,17 +13,25 @@
  * A target is a service's https address (its page too) or its name or hostname as GET /api/v1/services lists it.
  * Local entries listen on 127.0.0.1 only: any program of this computer may use them.
  */
-import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { closeSync, createWriteStream, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from 'node:fs'
 import { createServer, request as localRequest } from 'node:http'
 import { connect as localConnect } from 'node:net'
 import { request as httpsRequest } from 'node:https'
 import { connect as tlsConnect } from 'node:tls'
-import { join } from 'node:path'
+import { dirname, join, resolve as resolvePath } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 
 const LIST_TTL_MS = 60_000
 const MAX_CALL_BODY_BYTES = 65_536
+const MAX_SPOOL_BODY_BYTES = 100 * 1024 * 1024 // 100 MiB full response spool / saveToPath cap
+const DEFAULT_CALL_TIMEOUT_MS = 180_000 // 3 min default for slow LLM / image generation calls
+const MAX_CALL_TIMEOUT_MS = 600_000 // 10 min max (aligned with Go data-plane HeadTimeout)
+const RESPONSE_TTL_MS = 24 * 60 * 60_000
+const MAX_SPOOLED_FILES = 50
+const DEFAULT_READ_CHUNK_BYTES = 262_144 // 256 KiB per read_response chunk
+const MAX_READ_CHUNK_BYTES = 1_048_576 // 1 MiB max per read_response chunk
+const RESPONSE_ID_RE = /^resp_[0-9a-f]{24}$/
 const AGENT_LOOPBACK_IDLE_MS = 15 * 60_000
 /** Local entries: a port per service, stable (derived from its hostname) unless the person picks one. */
 const PORT_FIRST = 18100, PORT_SPAN = 800
@@ -40,6 +48,183 @@ function truncateUtf8Buffer(buf, maxBytes = MAX_CALL_BODY_BYTES) {
   let end = maxBytes
   while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1
   return buf.subarray(0, end).toString('utf8')
+}
+
+function extensionForContentType(contentType) {
+  const ct = String(contentType ?? '').split(';', 1)[0].trim().toLowerCase()
+  if (ct === 'application/json' || ct.endsWith('+json')) return '.json'
+  if (ct === 'image/png') return '.png'
+  if (ct === 'image/jpeg' || ct === 'image/jpg') return '.jpg'
+  if (ct === 'image/webp') return '.webp'
+  if (ct === 'image/gif') return '.gif'
+  if (ct === 'image/svg+xml') return '.svg'
+  if (ct === 'application/pdf') return '.pdf'
+  if (ct.startsWith('text/')) return '.txt'
+  return '.bin'
+}
+
+function isTextLikeContentType(contentType) {
+  const ct = String(contentType ?? '').split(';', 1)[0].trim().toLowerCase()
+  return !ct || ct.startsWith('text/') || ct === 'application/json' || ct.endsWith('+json') || ct === 'application/xml' || ct.endsWith('+xml') || ct === 'application/javascript'
+}
+
+function normalizeCallTimeout(timeoutMs) {
+  if (timeoutMs === undefined || timeoutMs === null) return DEFAULT_CALL_TIMEOUT_MS
+  const n = Number(timeoutMs)
+  if (!Number.isFinite(n)) return DEFAULT_CALL_TIMEOUT_MS
+  return Math.max(1_000, Math.min(MAX_CALL_TIMEOUT_MS, Math.floor(n)))
+}
+
+function normalizeSaveToPath(raw) {
+  if (raw === undefined || raw === null || raw === '') return null
+  if (typeof raw !== 'string' || raw.includes('\0') || raw.length > 4096) {
+    throw fail('saveToPath 必须是有效的文件路径', 'INVALID_ARGUMENT')
+  }
+  return resolvePath(raw)
+}
+
+function pruneSpoolDir(dir) {
+  try {
+    const now = Date.now()
+    const entries = readdirSync(dir)
+      .filter(name => /^resp_[0-9a-f]{24}\.[a-z0-9]+$/i.test(name))
+      .map(name => {
+        const full = join(dir, name)
+        try { return { full, mtimeMs: statSync(full).mtimeMs } } catch { return null }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    entries.forEach((item, idx) => {
+      if (idx >= MAX_SPOOLED_FILES || now - item.mtimeMs > RESPONSE_TTL_MS) {
+        try { rmSync(item.full, { force: true }) } catch { /* ignore */ }
+      }
+    })
+  } catch { /* ignore */ }
+}
+
+/**
+ * Streams an async iterable or Node readable body while capturing:
+ * - up to `MAX_CALL_BODY_BYTES` preview in memory
+ * - full streaming write to explicit `saveToPath` OR automatic overflow spool when `totalBytes > MAX_CALL_BODY_BYTES`
+ * - incremental SHA-256 digest & totalBytes (up to `MAX_SPOOL_BODY_BYTES`)
+ */
+async function collectServiceResponse({ stream, contentType, saveToPath, spoolDir }) {
+  const previewChunks = []
+  let previewBytes = 0
+  let totalBytes = 0
+  let spoolLimitHit = false
+  const hash = createHash('sha256')
+  const ext = extensionForContentType(contentType)
+
+  let writer = null
+  let writerDone = null
+  let savedPath = null
+  let responseId = null
+
+  const openWriter = targetPath => {
+    mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 })
+    const ws = createWriteStream(targetPath, { mode: 0o600 })
+    writerDone = new Promise((resolve, reject) => {
+      ws.once('finish', resolve)
+      ws.once('error', reject)
+    })
+    writer = ws
+    savedPath = targetPath
+  }
+
+  const writeChunk = async buf => {
+    if (!writer) return
+    if (!writer.write(buf)) {
+      await new Promise((resolve, reject) => {
+        const onDrain = () => { cleanup(); resolve() }
+        const onErr = err => { cleanup(); reject(err) }
+        const cleanup = () => { writer?.off('drain', onDrain); writer?.off('error', onErr) }
+        writer.once('drain', onDrain)
+        writer.once('error', onErr)
+      })
+    }
+  }
+
+  if (saveToPath) openWriter(saveToPath)
+
+  try {
+    for await (const rawChunk of stream) {
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
+      if (!buf.length) continue
+      totalBytes += buf.length
+      hash.update(buf)
+
+      if (previewBytes < MAX_CALL_BODY_BYTES) {
+        const take = Math.min(buf.length, MAX_CALL_BODY_BYTES - previewBytes)
+        previewChunks.push(take === buf.length ? buf : buf.subarray(0, take))
+        previewBytes += take
+      }
+
+      if (!writer && !saveToPath && totalBytes > MAX_CALL_BODY_BYTES && spoolDir) {
+        pruneSpoolDir(spoolDir)
+        responseId = `resp_${randomBytes(12).toString('hex')}`
+        openWriter(join(spoolDir, `${responseId}${ext}`))
+        for (const prior of previewChunks) {
+          await writeChunk(prior)
+        }
+        // Write only the tail of current chunk that wasn't already included in previewChunks.
+        const already = Math.max(0, previewBytes - (totalBytes - buf.length))
+        const rem = already < buf.length ? buf.subarray(already) : Buffer.alloc(0)
+        if (rem.length) {
+          if (totalBytes <= MAX_SPOOL_BODY_BYTES) await writeChunk(rem)
+          else spoolLimitHit = true
+        }
+      } else if (writer) {
+        if (totalBytes <= MAX_SPOOL_BODY_BYTES) {
+          await writeChunk(buf)
+        } else {
+          spoolLimitHit = true
+        }
+      }
+    }
+  } catch (err) {
+    try { writer?.destroy() } catch { /* ignore */ }
+    if (writerDone) writerDone.catch(() => {})
+    throw err
+  }
+
+  if (writer) {
+    writer.end()
+    await writerDone
+  }
+
+  const sha256 = hash.digest('hex')
+  const previewBuf = Buffer.concat(previewChunks, previewBytes)
+  const truncated = totalBytes > MAX_CALL_BODY_BYTES
+
+  if (saveToPath) {
+    const preview = isTextLikeContentType(contentType) ? truncateUtf8Buffer(previewBuf, Math.min(4096, MAX_CALL_BODY_BYTES)) : undefined
+    return {
+      savedPath,
+      totalBytes,
+      sha256,
+      ...(spoolLimitHit ? { spoolTruncatedAtBytes: MAX_SPOOL_BODY_BYTES } : {}),
+      ...(preview !== undefined ? { preview } : {}),
+    }
+  }
+
+  const bodyText = truncated ? truncateUtf8Buffer(previewBuf, MAX_CALL_BODY_BYTES) : previewBuf.toString('utf8')
+  if (!truncated) {
+    return { body: bodyText }
+  }
+  return {
+    body: bodyText,
+    truncated: true,
+    totalBytes,
+    returnedBytes: Buffer.byteLength(bodyText, 'utf8'),
+    ...(savedPath ? { savedPath } : {}),
+    ...(responseId ? { responseId } : {}),
+    sha256,
+    ...(spoolLimitHit ? { spoolTruncatedAtBytes: MAX_SPOOL_BODY_BYTES } : {}),
+    ...(responseId ? {
+      hint: `Full response (${totalBytes} bytes) was saved to savedPath. Read savedPath directly, or paginate via link_services action="read_response" with responseId="${responseId}" (offset/maxBytes/encoding), or pass saveToPath on call.`,
+    } : {}),
+  }
 }
 
 function diagnosticFor(status, bodyText, found) {
@@ -345,11 +530,14 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
       return { removed: entry.name ?? entry.host }
     },
     connections() { load(); return { items: entries.map(view) } },
-    /** One request to a service (the Agents' link_services call): its answer, the body cut at 64 KB. */
-    async call({ target, method = 'GET', path, headers = {}, body, actor: _actor, signal }) {
+    /** One request to a service (the Agents' link_services call): streams large responses (>64 KiB, up to 100 MiB) to saveToPath or auto-spools without losing data. */
+    async call({ target, method = 'GET', path, headers = {}, body, saveToPath: saveToPathArg, timeoutMs, actor: _actor, signal }) {
       const found = await resolve(target)
       const at = typeof path === 'string' && path.startsWith('/') ? path : found.path
       const payload = body === undefined || body === null ? undefined : typeof body === 'string' ? body : JSON.stringify(body)
+      const saveToPath = normalizeSaveToPath(saveToPathArg)
+      const callTimeoutMs = normalizeCallTimeout(timeoutMs)
+      const spoolDir = join(home, 'service-responses')
       const merged = {}
       for (const [name, value] of Object.entries(headers ?? {})) {
         const lower = String(name).toLowerCase()
@@ -364,41 +552,28 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
         const { stream } = directConn
         const reqHeaders = { ...merged, host: found.host, connection: 'close', ...(payload !== undefined ? { 'content-length': String(Buffer.byteLength(payload)) } : {}) }
         return await new Promise((resolveCall, rejectCall) => {
-          const timer = setTimeout(() => { stream.destroy(); rejectCall(new Error('Direct service call timed out')) }, 60_000)
+          const timer = setTimeout(() => { stream.destroy(); rejectCall(fail(`调用服务 ${found.name}（${found.host}${at}）超时（${Math.round(callTimeoutMs / 1000)}s）`, 'SERVICE_CALL_TIMEOUT')) }, callTimeoutMs)
           timer.unref?.()
           const onAbort = () => { clearTimeout(timer); stream.destroy(); rejectCall(signal?.reason ?? new Error('Aborted')) }
           signal?.addEventListener('abort', onAbort, { once: true })
           const reqOut = localRequest({ method: String(method).toUpperCase(), path: at, headers: reqHeaders, createConnection: () => stream }, answer => {
-            const chunks = []
-            let collected = 0
-            let totalBytes = 0
-            answer.on('data', c => {
-              const buf = Buffer.isBuffer(c) ? c : Buffer.from(c)
-              totalBytes += buf.length
-              if (collected < MAX_CALL_BODY_BYTES) {
-                const take = Math.min(buf.length, MAX_CALL_BODY_BYTES - collected)
-                chunks.push(take === buf.length ? buf : buf.subarray(0, take))
-                collected += take
-              }
-            })
-            answer.on('end', () => {
+            const statusCode = answer.statusCode ?? 502
+            const kept = Object.fromEntries(Object.entries(answer.headers).filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
+            void collectServiceResponse({ stream: answer, contentType: kept['content-type'], saveToPath, spoolDir }).then(collected => {
               clearTimeout(timer)
               signal?.removeEventListener('abort', onAbort)
-              const raw = Buffer.concat(chunks, collected)
-              const truncated = totalBytes > MAX_CALL_BODY_BYTES
-              const bodyText = truncated ? truncateUtf8Buffer(raw, MAX_CALL_BODY_BYTES) : raw.toString('utf8')
-              const statusCode = answer.statusCode ?? 502
-              const kept = Object.fromEntries(Object.entries(answer.headers).filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
-              const diagnostic = diagnosticFor(statusCode, bodyText, found)
+              const diagnostic = diagnosticFor(statusCode, collected.body ?? collected.preview ?? '', found)
               resolveCall({
                 status: statusCode,
                 headers: kept,
-                body: bodyText,
-                ...(truncated ? { truncated: true, totalBytes, returnedBytes: Buffer.byteLength(bodyText, 'utf8') } : {}),
+                ...collected,
                 ...(diagnostic ? { diagnostic } : {}),
               })
+            }, err => {
+              clearTimeout(timer)
+              signal?.removeEventListener('abort', onAbort)
+              rejectCall(err)
             })
-            answer.on('error', err => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); rejectCall(err) })
           })
           reqOut.on('error', err => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); stream.destroy(); rejectCall(err) })
           if (payload !== undefined) reqOut.write(payload)
@@ -409,10 +584,11 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
       const issued = await tokenFor(found.host)
       merged.authorization = `Bearer ${issued.token}`
       const targetUrl = `https://${found.host}${at}`
+      const callSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(callTimeoutMs)]) : AbortSignal.timeout(callTimeoutMs)
       let response
       try {
         response = await request(targetUrl, {
-          method: String(method).toUpperCase(), redirect: 'manual', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
+          method: String(method).toUpperCase(), redirect: 'manual', signal: callSignal,
           headers: merged,
           ...(payload !== undefined ? { body: payload } : {}),
         })
@@ -421,22 +597,78 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
         const causeMsg = error?.cause?.message || error?.message || String(error)
         const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError' || causeCode === 'UND_ERR_CONNECT_TIMEOUT'
         const detail = isTimeout
-          ? `调用服务 ${found.name}（${found.host}${at}）超时（60s），请检查发布端设备及本机应用是否正常响应`
+          ? `调用服务 ${found.name}（${found.host}${at}）超时（${Math.round(callTimeoutMs / 1000)}s），请检查发布端设备及本机应用是否正常响应`
           : `调用服务 ${found.name}（${found.host}${at}）网络失败：${causeCode ? `${causeCode} ` : ''}${causeMsg}${found.publisherConnected === false ? '（该服务发布通道当前处于断开状态）' : ''}`
         throw fail(detail, isTimeout ? 'SERVICE_CALL_TIMEOUT' : 'SERVICE_UNREACHABLE')
       }
-      const rawBuf = Buffer.from(await response.arrayBuffer())
-      const totalBytes = rawBuf.byteLength
-      const truncated = totalBytes > MAX_CALL_BODY_BYTES
-      const bodyText = truncated ? truncateUtf8Buffer(rawBuf, MAX_CALL_BODY_BYTES) : rawBuf.toString('utf8')
       const kept = Object.fromEntries([...response.headers].filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
-      const diagnostic = diagnosticFor(response.status, bodyText, found)
+      const bodyStream = response.body ?? (async function* () {
+        const buf = Buffer.from(await response.arrayBuffer())
+        if (buf.length) yield buf
+      })()
+      const collected = await collectServiceResponse({ stream: bodyStream, contentType: kept['content-type'], saveToPath, spoolDir })
+      const diagnostic = diagnosticFor(response.status, collected.body ?? collected.preview ?? '', found)
       return {
         status: response.status,
         headers: kept,
-        body: bodyText,
-        ...(truncated ? { truncated: true, totalBytes, returnedBytes: Buffer.byteLength(bodyText, 'utf8') } : {}),
+        ...collected,
         ...(diagnostic ? { diagnostic } : {}),
+      }
+    },
+    /** Reads a byte range from an auto-spooled large service response (`action: "read_response"`). */
+    readResponse({ responseId, offset = 0, maxBytes = DEFAULT_READ_CHUNK_BYTES, encoding = 'utf8' } = {}) {
+      const id = String(responseId ?? '').trim()
+      if (!RESPONSE_ID_RE.test(id)) throw fail('responseId 格式无效（应为 link_services call 返回的 resp_...）', 'INVALID_ARGUMENT')
+      const enc = encoding === 'base64' ? 'base64' : 'utf8'
+      const off = Number.isInteger(offset) && offset >= 0 ? offset : 0
+      const limit = Number.isInteger(maxBytes) ? Math.max(1, Math.min(MAX_READ_CHUNK_BYTES, maxBytes)) : DEFAULT_READ_CHUNK_BYTES
+      const spoolDir = join(home, 'service-responses')
+      let matched = null
+      try {
+        const name = readdirSync(spoolDir).find(f => f.startsWith(`${id}.`))
+        if (name) matched = join(spoolDir, name)
+      } catch { /* directory missing */ }
+      if (!matched) throw fail(`找不到响应缓存 ${id}（可能已过期被清理，请重新调用服务）`, 'NOT_FOUND')
+      const totalBytes = statSync(matched).size
+      if (off >= totalBytes) {
+        return { responseId: id, savedPath: matched, offset: off, bytesRead: 0, totalBytes, nextOffset: null, eof: true, encoding: enc, content: '' }
+      }
+      const toRead = Math.min(limit, totalBytes - off)
+      const buf = Buffer.allocUnsafe(toRead)
+      const fd = openSync(matched, 'r')
+      let actual = 0
+      try { actual = readSync(fd, buf, 0, toRead, off) } finally { closeSync(fd) }
+      let slice = buf.subarray(0, actual)
+      let content
+      if (enc === 'base64') {
+        content = slice.toString('base64')
+      } else {
+        // Avoid splitting a multi-byte UTF-8 sequence when more bytes remain in the file.
+        let end = slice.length
+        if (off + end < totalBytes) {
+          let i = end - 1
+          while (i >= 0 && (slice[i] & 0xc0) === 0x80) i -= 1
+          if (i >= 0) {
+            const lead = slice[i]
+            const needed = lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : 4
+            if (i + needed > end) end = i
+          }
+        }
+        if (end > 0) slice = slice.subarray(0, end)
+        content = slice.toString('utf8')
+      }
+      const next = off + slice.length
+      const eof = next >= totalBytes
+      return {
+        responseId: id,
+        savedPath: matched,
+        offset: off,
+        bytesRead: slice.length,
+        totalBytes,
+        nextOffset: eof ? null : next,
+        eof,
+        encoding: enc,
+        content,
       }
     },
     /** Opens the entries kept from before (after signing in or a restart). */

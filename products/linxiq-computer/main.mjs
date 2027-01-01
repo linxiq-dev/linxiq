@@ -5262,11 +5262,11 @@ else if (command === 'conventions') {
 else if (command === 'token') {
   // A token to one of the account's services for a script (service-access.js): stdout has the token alone.
   const [target] = positional
-  if (!target) fail('用法：linxiq token <服务名或 https 地址>   例：curl -H "Linxiq-Token: $(linxiq token 知识库)" https://…')
+  if (!target) fail('用法：linxiq token <服务名或 https 地址>   例：curl -H "Authorization: Bearer $(linxiq token 知识库)" https://…')
   try {
     const reply = await requestControl('serviceToken', { target }, home, 60_000)
     if (reply === null) fail('linxiq is not running on this computer')
-    console.error(`「${reply.name}」https://${reply.host} 的令牌，${new Date(reply.expiresAt).toLocaleTimeString('zh-CN', { hour12: false })} 前有效；放在请求头 Linxiq-Token 里。`)
+    console.error(`「${reply.name}」https://${reply.host} 的访问令牌，放在请求头 Authorization: Bearer <token> 里。`)
     console.log(reply.token)
   } catch (error) { fail(error.message) }
 }

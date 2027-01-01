@@ -64,8 +64,8 @@ export function createR2CloudAdapter({
     async list({ prefix, includeDeleted = true } = {}) {
       const items = []
       let cursor = null
-      for (let page = 0; page < 100; page++) {
-        const qs = new URLSearchParams({ limit: '200' })
+      for (let page = 0; page < 200; page++) {
+        const qs = new URLSearchParams({ limit: '1000' })
         if (includeDeleted) qs.set('includeDeleted', '1')
         if (prefix) qs.set('prefix', prefix)
         if (cursor) qs.set('cursor', cursor)

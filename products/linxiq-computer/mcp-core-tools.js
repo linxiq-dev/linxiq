@@ -36,7 +36,7 @@ export const SERVICES_TOOL_SCHEMA = {
   type: 'object',
   required: [],
   properties: {
-    action: { type: 'string', enum: ['list', 'publish', 'pause', 'resume', 'delete', 'remove', 'call'] },
+    action: { type: 'string', enum: ['list', 'publish', 'pause', 'resume', 'delete', 'remove', 'call', 'read_response'] },
     op: { type: 'string', enum: ['list'] },
     device: { type: 'string' },
     serviceId: { type: 'string' },
@@ -50,6 +50,11 @@ export const SERVICES_TOOL_SCHEMA = {
     path: { type: 'string' },
     headers: { type: 'object' },
     body: { type: 'string' },
+    saveToPath: { type: 'string' },
+    timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000 },
+    responseId: { type: 'string' },
+    encoding: { type: 'string', enum: ['utf8', 'base64'] },
+    maxBytes: { type: 'integer', minimum: 1, maximum: 1048576 },
     limit: { type: 'integer', minimum: 1, maximum: 500 },
     offset: { type: 'integer', minimum: 0 },
   },
@@ -260,7 +265,7 @@ export function createLinkServicesCoreTool(deps) {
 
   return {
     name: 'link_services',
-    description: 'List, publish, pause, resume, delete/remove, or call HTTP/WS shared services (1.0). action="list" without device returns account service registry; action="publish" {name, localPort or url, slug?, entry?} publishes a local app; action="call" {serviceId/slug/target, method?, path?, headers?, body?} sends one authenticated request. Legacy op:"list" returns the raw registry.',
+    description: 'List, publish, pause, resume, delete/remove, call, or read large responses of HTTP/WS shared services (1.0). action="list" without device returns account service registry; action="publish" {name, localPort or url, slug?, entry?} publishes a local app; action="call" {serviceId/slug/target, method?, path?, headers?, body?, saveToPath?, timeoutMs?} sends one authenticated request (responses >64 KiB up to 100 MiB are automatically spooled to savedPath with responseId, or written directly to saveToPath); action="read_response" {responseId, offset?, maxBytes?, encoding?} reads chunks of a spooled large response. Legacy op:"list" returns the raw registry.',
     inputSchema: SERVICES_TOOL_SCHEMA,
     async call(args = {}, { agentLabel = 'Agent', sessionId, requestId } = {}) {
       const action = args.action ?? args.op
@@ -347,12 +352,31 @@ export function createLinkServicesCoreTool(deps) {
         if (!target) throw Object.assign(new Error('调用服务需要 serviceId、slug 或 target（https 地址/服务名）'), { code: 'INVALID_REQUEST' })
         const out = await access.call({
           target, method: args.method ?? 'GET', path: args.path,
-          headers: args.headers ?? {}, ...(args.body !== undefined ? { body: args.body } : {}),
+          headers: args.headers ?? {},
+          ...(args.body !== undefined ? { body: args.body } : {}),
+          ...(args.saveToPath !== undefined ? { saveToPath: args.saveToPath } : {}),
+          ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
         })
         return textResult(out)
       }
 
-      throw Object.assign(new Error('action 只能是 list、publish、pause、resume、delete、remove 或 call'), { code: 'INVALID_REQUEST' })
+      if (action === 'read_response') {
+        if (args.device && !deps.isLocalDevice(args.device)) {
+          const { device: _d, action: _a, op: _o, ...rest } = args
+          return callDevice({ action: 'read_response', device: args.device, ...rest })
+        }
+        const access = deps.serviceAccess()
+        if (!access?.readResponse) throw new Error('当前版本不支持分片读取共享服务大响应')
+        const out = access.readResponse({
+          responseId: args.responseId,
+          offset: args.offset,
+          maxBytes: args.maxBytes,
+          encoding: args.encoding,
+        })
+        return textResult(out)
+      }
+
+      throw Object.assign(new Error('action 只能是 list、publish、pause、resume、delete、remove、call 或 read_response'), { code: 'INVALID_REQUEST' })
     },
   }
 }
