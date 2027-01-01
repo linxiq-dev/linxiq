@@ -227,6 +227,23 @@ export const LINK_CONTEXT_TOOL = Object.freeze({
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
 })
 
+const GATEWAY_PLUGIN_WRAPPER_KEYS = Object.freeze(['device', 'task', 'plannedApps', 'conversation'])
+
+function stripPluginGatewayWrapperArgs(schema, args) {
+  if (!args || typeof args !== 'object') return {}
+  const declared = schema?.properties && typeof schema.properties === 'object' ? schema.properties : {}
+  let changed = false
+  const cleaned = {}
+  for (const [k, v] of Object.entries(args)) {
+    if (GATEWAY_PLUGIN_WRAPPER_KEYS.includes(k) && !Object.hasOwn(declared, k)) {
+      changed = true
+      continue
+    }
+    cleaned[k] = v
+  }
+  return changed ? cleaned : args
+}
+
 /**
  * Starts the single local Streamable HTTP MCP gateway on 127.0.0.1:<port>/mcp.
  */
@@ -240,6 +257,7 @@ export async function createLocalMcpGateway({
   getInjectPaths = null,
   coreTools = null,
   sessionTools = null,
+  isLocalDevice = null,
   builtinTools = () => [],
   callBuiltinTool = async () => ({ isError: true, content: [{ type: 'text', text: 'Tool handler not configured' }] }),
   pluginProvider = null, // { listEnabled(): Array<{ id, instructions?, tools: Array<{ name, description?, inputSchema }> }>, callTool(pluginId, rawToolName, args, meta): Promise<any> }
@@ -532,16 +550,31 @@ export async function createLocalMcpGateway({
       }
 
       const pluginMatch = resolvePluginTool(toolName)
-      if (pluginMatch) {
-        const check = validateToolArguments(toolName, pluginMatch.tool?.inputSchema, args)
+      const pluginSchemaProps = pluginMatch?.tool?.inputSchema?.properties
+      const pluginDeclaresDevice = Boolean(pluginSchemaProps && Object.hasOwn(pluginSchemaProps, 'device'))
+      const requestedDevice = !pluginDeclaresDevice && typeof args.device === 'string' ? args.device.trim() : ''
+      const targetIsRemotePlugin = Boolean(
+        pluginMatch
+        && sessionTools
+        && typeof isLocalDevice === 'function'
+        && requestedDevice
+        && !isLocalDevice(requestedDevice),
+      )
+      if (pluginMatch && !targetIsRemotePlugin) {
+        if (!pluginDeclaresDevice && args.device !== undefined && typeof args.device !== 'string') {
+          audit({ agentLabel, tool: toolName, target: `plugin:${pluginMatch.pluginId}`, outcome: 'error', detail: { code: 'INVALID_ARGUMENTS' } })
+          return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: `[INVALID_ARGUMENTS] Field "device" for ${toolName} must be a string` }] } }
+        }
+        const pluginArgs = stripPluginGatewayWrapperArgs(pluginMatch.tool?.inputSchema, args)
+        const check = validateToolArguments(toolName, pluginMatch.tool?.inputSchema, pluginArgs)
         if (!check.ok) {
           audit({ agentLabel, tool: toolName, target: `plugin:${pluginMatch.pluginId}`, outcome: 'error', detail: { code: 'INVALID_ARGUMENTS' } })
           return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: `[INVALID_ARGUMENTS] ${check.error}` }] } }
         }
         try {
           const result = pluginMatch.dynamic?.call
-            ? await pluginMatch.dynamic.call(pluginMatch.rawToolName, args, { agentLabel, sessionId: session.id })
-            : await pluginProvider.callTool(pluginMatch.pluginId, pluginMatch.rawToolName, args, {
+            ? await pluginMatch.dynamic.call(pluginMatch.rawToolName, pluginArgs, { agentLabel, sessionId: session.id })
+            : await pluginProvider.callTool(pluginMatch.pluginId, pluginMatch.rawToolName, pluginArgs, {
               agentLabel,
               sessionId: session.id,
             })

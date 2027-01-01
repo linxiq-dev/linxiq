@@ -3889,7 +3889,15 @@ async function start() {
       servicesV1: params => control.servicesV1(params),
       services: () => runtime ? services : undefined,
       serviceAccess: () => runtime ? serviceAccess : undefined,
-      isLocalDevice: d => d === undefined || d === null || d === '' || ['here', settings.name, hostId, settings.machineId].filter(Boolean).map(String).includes(String(d)),
+      isLocalDevice: d => {
+        if (d === undefined || d === null || d === '') return true
+        const needle = String(d).trim().toLowerCase()
+        if (!needle) return true
+        return ['here', settings.name || defaultName(), hostId, settings.machineId]
+          .filter(Boolean)
+          .map(v => String(v).trim().toLowerCase())
+          .includes(needle)
+      },
       callDevice: ({ args, agentLabel, sessionId, requestId }) => mcpDeviceTools.call(sessionId, agentLabel, 'link_services', args, { requestId }),
       selfLabel: () => settings.name || defaultName(),
     }),
@@ -4015,6 +4023,15 @@ async function start() {
       getInjectPaths: () => Array.isArray(settings.contextInjectPaths) && settings.contextInjectPaths.length ? settings.contextInjectPaths : ['AGENTS.md'],
       coreTools: mcpCoreTools,
       sessionTools: mcpDeviceTools,
+      isLocalDevice: d => {
+        if (d === undefined || d === null || d === '') return true
+        const needle = String(d).trim().toLowerCase()
+        if (!needle) return true
+        return ['here', settings.name || defaultName(), hostId, settings.machineId]
+          .filter(Boolean)
+          .map(v => String(v).trim().toLowerCase())
+          .includes(needle)
+      },
       version: VERSION,
       log: line => console.log(line),
     })

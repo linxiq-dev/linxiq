@@ -245,6 +245,123 @@ test('M3.1 MCP gateway: dynamic plugin tools (no double prefix) + notifications/
   }
 })
 
+test('M3.1 MCP gateway: local plugin tools strip gateway wrapper fields (device/task) and forward remote device to sessionTools', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lxq-mcp-plug-route-'))
+  const localCalls = []
+  const remoteCalls = []
+  const gw = await createLocalMcpGateway({
+    dataDir: join(dir, 'data'),
+    driveDir: join(dir, 'drive'),
+    isLocalDevice: d => ['here', 'home-pc', 'dev-local-1'].includes(String(d ?? '').trim().toLowerCase()),
+    sessionTools: {
+      list: async () => [
+        {
+          name: 'link_muse_status',
+          description: 'On a linxiq device (HOME-PC, Mac): muse status',
+          inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['device'],
+            properties: {
+              device: { type: 'string' },
+              include_accounts: { type: 'boolean' },
+              task: { type: 'string' },
+            },
+          },
+        },
+      ],
+      call: async (_sid, _agent, toolName, args) => {
+        remoteCalls.push({ toolName, args })
+        return { content: [{ type: 'text', text: `remote:${toolName}:${args.device}` }] }
+      },
+    },
+  })
+  try {
+    gw.registerPlugin({
+      id: 'muse',
+      tools: [
+        {
+          name: 'muse_status',
+          description: 'Muse status',
+          inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: { include_accounts: { type: 'boolean' } },
+          },
+        },
+        {
+          name: 'muse_custom_task',
+          description: 'Tool that explicitly declares its own task field',
+          inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['task'],
+            properties: { task: { type: 'string' } },
+          },
+        },
+      ],
+      call: async (name, args) => {
+        localCalls.push({ name, args })
+        return { content: [{ type: 'text', text: JSON.stringify({ local: name, args }) }] }
+      },
+    })
+
+    const callTool = async (name, args) => {
+      const res = await localRequest(`http://127.0.0.1:${gw.port}/mcp`, {
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      })
+      assert.equal(res.status, 200)
+      return res.json().result
+    }
+
+    // 1. Passing local device + gateway wrapper fields succeeds against strict additionalProperties: false plugin schema
+    const localWithDevice = await callTool('link_muse_status', {
+      device: 'HOME-PC',
+      task: 'check muse',
+      plannedApps: ['Muse'],
+      conversation: { id: 'conv-1' },
+      include_accounts: true,
+    })
+    assert.ok(!localWithDevice.isError, `expected success, got: ${JSON.stringify(localWithDevice)}`)
+    assert.deepEqual(JSON.parse(localWithDevice.content[0].text), {
+      local: 'muse_status',
+      args: { include_accounts: true },
+    })
+
+    // 2. Omitting device also succeeds locally
+    const localNoDevice = await callTool('link_muse_status', { include_accounts: false })
+    assert.ok(!localNoDevice.isError)
+    assert.deepEqual(JSON.parse(localNoDevice.content[0].text), {
+      local: 'muse_status',
+      args: { include_accounts: false },
+    })
+
+    // 3. Targeting a remote device routes to sessionTools instead of executing locally
+    const remoteRes = await callTool('link_muse_status', { device: 'Mac', include_accounts: true })
+    assert.ok(!remoteRes.isError)
+    assert.equal(remoteRes.content[0].text, 'remote:link_muse_status:Mac')
+    assert.equal(remoteCalls.length, 1)
+    assert.equal(remoteCalls[0].args.device, 'Mac')
+
+    // 4. Plugin tool that explicitly declares `task` keeps `task` while still stripping `device`
+    const declaredTask = await callTool('link_muse_custom_task', { device: 'here', task: 'generate image' })
+    assert.ok(!declaredTask.isError)
+    assert.deepEqual(JSON.parse(declaredTask.content[0].text), {
+      local: 'muse_custom_task',
+      args: { task: 'generate image' },
+    })
+
+    // 5. Genuine unknown fields are still rejected
+    const badExtra = await callTool('link_muse_status', { device: 'HOME-PC', bogus: 123 })
+    assert.equal(badExtra.isError, true)
+    assert.match(badExtra.content[0].text, /Unknown field "bogus"/)
+  } finally {
+    await gw.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('M3.1 CLI rejects --as and LINXIQ_AS bypasses', () => {
   const bundle = join(import.meta.dirname, '..', '.artifacts', 'linxiq', 'linxiq.mjs')
   assert.throws(
