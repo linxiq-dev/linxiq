@@ -22,6 +22,7 @@ import { connect as tlsConnect } from 'node:tls'
 import { addAbortSignal, Readable } from 'node:stream'
 import { basename, dirname, join, resolve as resolvePath } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
+import { isServiceDirectDenial } from './storage/service-directory.js'
 import { isSafeLoopbackBrowserRequest } from './storage/service-peer.js'
 
 import { checkServiceDeadline, inheritServiceDeadline, markServiceCommitted, normalizeCallTimeout, waitFor, withServiceDeadline } from './service-call-deadline.js'
@@ -370,7 +371,7 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
     if (typeof connector !== 'function') return null
     try {
       return await waitFor(signal, () => connector.call(direct, serviceInfo, { signal, trace }), late => late?.stream?.destroy())
-    } catch { checkServiceDeadline(signal); return null }
+    } catch (error) { checkServiceDeadline(signal); if (isServiceDirectDenial(error)) throw error; return null }
   }
 
   async function api(method, path, body, signal) {
@@ -403,6 +404,7 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
             id: item.id,
             slug: typeof item.slug === 'string' && item.slug.trim() ? item.slug.trim().toLowerCase() : parsed.hostname.split('.')[0].toLowerCase(),
             deviceId: item.deviceId ?? item.device,
+            userId: item.userId,
             version: item.version,
             status: item.status,
             ...(typeof item.publisherConnected === 'boolean' ? { publisherConnected: item.publisherConnected } : {}),
@@ -534,7 +536,8 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
       }
       // Path 1: Same-machine loopback gateway fast-path (<0.5ms); Path 2: LAN Encrypted TCP / WAN P2P binary stream.
       // Route is locked BEFORE forwarding request body (never replays non-idempotent writes across transports).
-      const directConn = openLocalDirectStream() ?? await tryDirectStream(entry.host)
+      let directConn
+      try { directConn = openLocalDirectStream() ?? await tryDirectStream(entry.host) } catch (error) { failed(res, error, 403); return }
       if (directConn?.stream) {
         const { stream } = directConn
         const headers = rewriteOriginHeaders(outgoing(req.headers, entry.host, null), req.url)
@@ -572,7 +575,8 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
         socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
         return
       }
-      const directConn = openLocalDirectStream() ?? await tryDirectStream(entry.host)
+      let directConn
+      try { directConn = openLocalDirectStream() ?? await tryDirectStream(entry.host) } catch { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return }
       if (directConn?.stream) {
         const remote = directConn.stream
         const headers = { ...rewriteOriginHeaders(outgoing(req.headers, entry.host, null), req.url), connection: 'Upgrade', upgrade: req.headers.upgrade }

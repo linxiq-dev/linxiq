@@ -12,6 +12,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createServer, request } from 'node:http'
 import { Duplex } from 'node:stream'
 import { createDirectTcpEndpoint, DataChannelMuxSession, dialDirectTcpOffer, SKIP_VIRTUAL_IFACE } from '../direct-tcp.js'
+import { isServiceDirectDenial, serviceDirectUnavailable } from './service-directory.js'
 import { checkServiceDeadline, waitFor } from '../service-call-deadline.js'
 import { createNativeRtcWorkerPool } from '../native-rtc-worker.js'
 
@@ -162,15 +163,19 @@ function isAuthorizedUser(service, user) {
   return false
 }
 
-function attachPeerDuplex(meta, stream, { peer, user, lookup, open, device }) {
+function attachPeerDuplex(meta, stream, { peer, user, lookup, open, device, authorize, validatePeer }) {
   return (async () => {
     const host = String(meta?.host ?? '').toLowerCase()
     const serviceId = String(meta?.service ?? '')
     if (!host || !serviceId || peer.signal.aborted) return false
-    const service = await lookup(host).catch(() => null)
+    // A reused encrypted session is not a standing authorization. Recheck the
+    // current active companion on every newly opened dedicated stream.
+    if (await authorize(peer, { directOnly: false }) !== user || peer.signal.aborted || stream.destroyed) return false
+    const service = await lookup(host, { fresh: true }).catch(() => null)
     if (peer.signal.aborted || stream.destroyed || !service || service.status === 'paused' || service.status === 'paused_by_plan') return false
     const svcDevice = service.device ?? service.deviceId
     if (svcDevice !== device() || service.id !== serviceId || !isAuthorizedUser(service, user)) return false
+    validatePeer(peer)
     const gatewaySocket = open({ ...service, user }, peer.deviceId)
     const closeBoth = () => {
       if (!gatewaySocket.destroyed) gatewaySocket.destroy()
@@ -196,6 +201,7 @@ function attachPeerDuplex(meta, stream, { peer, user, lookup, open, device }) {
  */
 export function servicePeerHost({
   authorize,
+  validatePeer = peer=>{if(peer.signal.aborted) denied()},
   lookup,
   open,
   device,
@@ -223,12 +229,13 @@ export function servicePeerHost({
 
     // Layer 2 WAN P2P Binary Multiplexed WebRTC DataChannel (replaces slow Base64 JSON RPC)
     if (op === 'direct_p2p_offer') {
-      if (p2pPeers.size >= MAX_P2P_PEERS) denied()
+      if (p2pPeers.size >= MAX_P2P_PEERS) throw serviceDirectUnavailable()
       const user = await authorize(peer, { directOnly: false })
-      const service = await lookup(String(data.host ?? '').toLowerCase())
+      const service = await lookup(String(data.host ?? '').toLowerCase(), { fresh: true })
       const svcDevice = service?.device ?? service?.deviceId
-      if (!service || svcDevice !== device() || service.id !== data.service || !isAuthorizedUser(service, user) || peer.signal.aborted) denied()
-      if (typeof data.sdp !== 'string' || !data.sdp || data.sdp.length > 16_000) denied()
+      if (!service || service.status !== 'active' || svcDevice !== device() || service.id !== data.service || !isAuthorizedUser(service, user) || peer.signal.aborted) denied()
+      validatePeer(peer)
+      if (typeof data.sdp !== 'string' || !data.sdp || data.sdp.length > 16_000) throw serviceDirectUnavailable()
 
       const stunUrls = sanitizeStunUrls(iceServers)
       let adapter = null
@@ -236,6 +243,7 @@ export function servicePeerHost({
         try { adapter = await nativePool.createPeerConnection({ iceServers: stunUrls }) } catch { adapter = null }
       }
       if (!adapter) adapter = await createWeriftAnswerAdapter({ iceServers: stunUrls })
+      if (peer.signal.aborted) { try { adapter.close() } catch {} denied() }
 
       const p2pId = randomUUID()
       const entry = { id: p2pId, connection: peer.connectionId, adapter, mux: null }
@@ -260,7 +268,7 @@ export function servicePeerHost({
         }
         entry.mux = new DataChannelMuxSession(dc, {
           role: 'server',
-          onStream: (meta, stream) => attachPeerDuplex(meta, stream, { peer, user, lookup, open, device }),
+          onStream: (meta, stream) => attachPeerDuplex(meta, stream, { peer, user, lookup, open, device, authorize, validatePeer }),
           onClose: () => {
             peer.signal.removeEventListener('abort', onAbort)
             dropP2pPeer(p2pId)
@@ -274,11 +282,13 @@ export function servicePeerHost({
           if (isUsableP2pCandidate(c)) await adapter.addIceCandidate(c)
         }
         await new Promise(resolve => { const t = setTimeout(resolve, 140); t.unref?.() })
+        validatePeer(peer)
         return { id: p2pId, sdp: answerSdp, candidates: gathered }
-      } catch {
+      } catch (error) {
         peer.signal.removeEventListener('abort', onAbort)
         dropP2pPeer(p2pId)
-        denied()
+        if(isServiceDirectDenial(error))throw error
+        throw serviceDirectUnavailable()
       }
     }
 
@@ -295,13 +305,15 @@ export function servicePeerHost({
     // because two Tailscale/LAN hosts may negotiate TCP while their control WS is still on relay!).
     if (op === 'direct_tcp') {
       const user = await authorize(peer, { directOnly: false })
-      const service = await lookup(String(data.host ?? '').toLowerCase())
+      const service = await lookup(String(data.host ?? '').toLowerCase(), { fresh: true })
       const svcDevice = service?.device ?? service?.deviceId
-      if (!service || svcDevice !== device() || service.id !== data.service || !isAuthorizedUser(service, user) || peer.signal.aborted) denied()
+      if (!service || service.status !== 'active' || svcDevice !== device() || service.id !== data.service || !isAuthorizedUser(service, user) || peer.signal.aborted) denied()
+      validatePeer(peer)
       const offer = await tcpEndpoint.createOffer({
         context: `svc:${peer.deviceId}:${device()}`,
-        onStream: (meta, stream) => attachPeerDuplex(meta, stream, { peer, user, lookup, open, device }),
+        onStream: (meta, stream) => attachPeerDuplex(meta, stream, { peer, user, lookup, open, device, authorize, validatePeer }),
         onSession: sess => {
+          if (peer.signal.aborted) { sess.close(); return }
           tcpSessions.add(sess)
           const drop = () => { tcpSessions.delete(sess); sess.close() }
           peer.signal.addEventListener('abort', drop, { once: true })
@@ -319,15 +331,17 @@ export function servicePeerHost({
 
     if (op === 'direct_tcp_reverse') {
       const user = await authorize(peer, { directOnly: false })
-      const service = await lookup(String(data.host ?? '').toLowerCase())
+      const service = await lookup(String(data.host ?? '').toLowerCase(), { fresh: true })
       const svcDevice = service?.device ?? service?.deviceId
-      if (!service || svcDevice !== device() || service.id !== data.service || !isAuthorizedUser(service, user) || peer.signal.aborted) denied()
-      if (!data.offer) denied()
+      if (!service || service.status !== 'active' || svcDevice !== device() || service.id !== data.service || !isAuthorizedUser(service, user) || peer.signal.aborted) denied()
+      validatePeer(peer)
+      if (!data.offer) throw serviceDirectUnavailable()
       const sess = await dialDirectTcpOffer(data.offer, {
         timeoutMs: TCP_DIAL_TIMEOUT_MS + 120,
         allowLoopback,
-        onStream: (meta, stream) => attachPeerDuplex(meta, stream, { peer, user, lookup, open, device }),
+        onStream: (meta, stream) => attachPeerDuplex(meta, stream, { peer, user, lookup, open, device, authorize, validatePeer }),
       })
+      if (peer.signal.aborted) { sess.close(); denied() }
       tcpSessions.add(sess)
       const drop = () => { tcpSessions.delete(sess); sess.close() }
       peer.signal.addEventListener('abort', drop, { once: true })
@@ -341,13 +355,14 @@ export function servicePeerHost({
     }
 
     // P2P RPC stream path requires a verified LAN/P2P transport (never burn server relay with RPC streaming).
-    if (!directMode(peer.mode)) denied()
+    if (!directMode(peer.mode)) throw serviceDirectUnavailable()
     if (op === 'open' || op === 'probe') {
-      if (sessions.size >= 128) denied()
+      if (sessions.size >= 128) throw serviceDirectUnavailable()
       const user = await authorize(peer)
-      const service = await lookup(String(data.host ?? '').toLowerCase())
+      const service = await lookup(String(data.host ?? '').toLowerCase(), { fresh: true })
       const svcDevice = service?.device ?? service?.deviceId
-      if (!service || svcDevice !== device() || service.id !== data.service || !isAuthorizedUser(service, user) || peer.signal.aborted) denied()
+      if (!service || service.status !== 'active' || svcDevice !== device() || service.id !== data.service || !isAuthorizedUser(service, user) || peer.signal.aborted) denied()
+      validatePeer(peer)
       if (op === 'probe') return { ready: true, chunk: P2P_CHUNK }
       const socket = open({ ...service, user }, peer.deviceId), id = randomUUID()
       const entry = { socket, connection: peer.connectionId, last: Date.now(), reading: false }
@@ -438,6 +453,7 @@ async function rpcP2pTunnel(client, service) {
 export function directServices({
   connect,
   lookup,
+  eligible = () => true,
   enabled,
   device,
   tcpEndpoint = createDirectTcpEndpoint(),
@@ -539,8 +555,9 @@ export function directServices({
         })
         p2pSessions.set(deviceId, { session, adapter })
         return session
-      } catch {
+      } catch (error) {
         try { adapter?.close() } catch {}
+        if (isServiceDirectDenial(error)) throw error
         negativeP2pCache.set(deviceId, Date.now() + 25_000)
         return null
       } finally {
@@ -563,7 +580,7 @@ export function directServices({
     const inflight = (async () => {
       try {
         // 1. Forward dial: ask target device for ephemeral LAN/Tailscale encrypted TCP offer
-        const reply = await client.rpc('service.direct', { op: 'direct_tcp', service: service.id, host: service.host }, undefined, { timeoutMs: 2_500 }).catch(() => null)
+        const reply = await client.rpc('service.direct', { op: 'direct_tcp', service: service.id, host: service.host }, undefined, { timeoutMs: 2_500 }).catch(error => { if (isServiceDirectDenial(error)) throw error; return null })
         if (reply?.tcp) {
           try {
             const session = await dialDirectTcpOffer(reply.tcp, {
@@ -609,16 +626,18 @@ export function directServices({
             }
             // Peer did not confirm connection; close any raced session cleanly.
             if (revSession && !revSession.closed) revSession.close()
-          } catch {
+          } catch (error) {
             // Reverse dial not reachable either; close any raced session cleanly.
             if (revSession && !revSession.closed) revSession.close()
+            if (isServiceDirectDenial(error)) throw error
           } finally {
             if (timer) clearTimeout(timer)
           }
         }
         negativeTcpCache.set(deviceId, Date.now() + 20_000)
         return null
-      } catch {
+      } catch (error) {
+        if (isServiceDirectDenial(error)) throw error
         negativeTcpCache.set(deviceId, Date.now() + 15_000)
         return null
       } finally {
@@ -648,7 +667,8 @@ export function directServices({
     if (!service || !targetDevice || targetDevice === device()) return null
     if (service.status === 'paused' || service.status === 'paused_by_plan') return null
 
-    const connected = await waitFor(signal, () => connect(targetDevice).catch(error => { note('connect_failed', error); return null }))
+    if (!await waitFor(signal, () => eligible(service))) { note('direct_ineligible'); return null }
+    const connected = await waitFor(signal, () => connect(targetDevice).catch(error => { note('connect_failed', error); if (isServiceDirectDenial(error)) throw error; return null }))
     const client = connected?.client
     if (!client) return null
 
@@ -664,6 +684,8 @@ export function directServices({
       } catch (error) {
         checkServiceDeadline(signal)
         note(transport + '_open_failed', error)
+        // A mux that refused an explicitly opened stream already had a valid route; do not silently reroute refusal.
+        if (isServiceDirectDenial(error) || /^(Direct|P2P) stream rejected$/.test(error?.message ?? '')) denied()
         return null
       }
     }
@@ -692,6 +714,7 @@ export function directServices({
       } catch (error) {
         checkServiceDeadline(signal)
         note('legacy_open_failed', error)
+        if (isServiceDirectDenial(error)) throw error
       }
     }
     return null
@@ -706,7 +729,8 @@ export function directServices({
     const targetDevice = service?.device ?? service?.deviceId
     if (!service || !targetDevice || targetDevice === device()) return null
     if (service.status === 'paused' || service.status === 'paused_by_plan') return null
-    const connected = await connect(targetDevice).catch(() => null)
+    if (!await eligible(service)) return null
+    const connected = await connect(targetDevice).catch(error => { if (isServiceDirectDenial(error)) throw error; return null })
     const client = connected?.client
     if (!client) return null
     const tcpSess = await ensureTcpSession(targetDevice, client, service)

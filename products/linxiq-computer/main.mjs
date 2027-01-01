@@ -2164,6 +2164,7 @@ async function start() {
       : runtime?.hostStatus().accountRequired ? '这台电脑在灵栖的登录已失效（可能在账号的设备里被删掉了），请重新登录'
       : '灵栖还在连接服务器，请过几秒再试' })
   const storage = sharedStorage({
+    serviceRpcError: (code,message)=>new RpcError(code,message),
     home, server: remoteServer, token: () => runtime.hostAccessToken(), controller: desktopController, device: () => hostId,
     system: SERVICE, online: () => runtime?.hostStatus().online === true, enabled: () => Boolean(runtime && settings.server && !settings.pendingLogout && !stopping && !control.paused &&
       !runtime.hostStatus().accountRequired && !settings.addedBy && !guest && hostId),

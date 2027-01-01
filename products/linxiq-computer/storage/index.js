@@ -11,10 +11,11 @@ import { privateFolder } from '../private-folder.js'
 import { storageEngine } from './sync.js'
 import { storageHttp } from './http.js'
 import { directServices, servicePeerHost } from './service-peer.js'
+import { createServiceDirectory, serviceDirectDenied } from './service-directory.js'
 import { createDirectFileHost } from '../file-copy.js'
 import { startProvider } from './native.js'
 
-export function sharedStorage({home,server,token,enabled,online=()=>true,files,controller,device,check,open,openFolder,service,iceServers=()=>[],system=false}) {
+export function sharedStorage({home,server,token,enabled,online=()=>true,files,controller,device,check,open,openFolder,service,iceServers=()=>[],system=false,serviceRpcError=(code,message)=>Object.assign(new Error(message),{code})}) {
   let session,opening,lifetime
   const listeners=new Set()
   const emitUpdate=()=>{ for (const fn of listeners) try { fn() } catch {} }
@@ -32,69 +33,9 @@ export function sharedStorage({home,server,token,enabled,online=()=>true,files,c
     return result
   }
   const api=(op,data)=>request(op,data,lifetime?.signal??AbortSignal.timeout(30000))
-  let serviceLookupCache = null
-  const lookup = async host => {
-    const wanted = String(host ?? '').toLowerCase()
-    if (!wanted) throw Error('服务不存在')
-    // Prefer 1.0 GET /api/v1/services (supports own + team-shared services); fall back to legacy storage/service for old test mocks.
-    if (!serviceLookupCache || Date.now() - serviceLookupCache.at > 15_000) {
-      try {
-        const endpoint = new URL('/api/v1/services', server())
-        const auth = await token()
-        const res = await fetch(endpoint, { redirect: 'error', headers: { authorization: 'Bearer ' + auth }, signal: AbortSignal.timeout(10_000) })
-        if (res.ok) {
-          const data = await res.json().catch(() => null)
-          if (Array.isArray(data?.items)) {
-            serviceLookupCache = { at: Date.now(), items: data.items }
-          }
-        }
-      } catch { /* fallback below */ }
-    }
-    if (serviceLookupCache) {
-      const hit = serviceLookupCache.items.find(item => String(item.host ?? '').toLowerCase() === wanted)
-      if (hit) {
-        return {
-          ...hit,
-          device: hit.deviceId ?? hit.device,
-          deviceId: hit.deviceId ?? hit.device,
-          user: hit.userId ?? hit.user,
-          userId: hit.userId ?? hit.user,
-        }
-      }
-    }
-    return api('service', { host: wanted })
-  }
-  const direct=directServices({connect,lookup,device,enabled,iceServers})
-  const trusted=new Map()
-  async function authorize(peer,ability,{directOnly=true}={}) {
-    if (!enabled() || (directOnly && !['LAN','P2P'].includes(peer.mode)) || peer.organization || peer.assist || peer.signal.aborted ||
-        !check(peer,ability)) throw Error('未获准的设备')
-    let verified=trusted.get(peer.connectionId)
-    if (!verified || verified.until<=Date.now() || verified.device!==peer.deviceId) {
-      let user = peer.userId || peer.accountUserId
-      if (!user) {
-        try {
-          const endpoint = new URL('/api/v1/devices', server())
-          const auth = await token()
-          const res = await fetch(endpoint, { redirect: 'error', headers: { authorization: 'Bearer ' + auth }, signal: AbortSignal.timeout(10_000) })
-          if (res.ok) {
-            const data = await res.json().catch(() => null)
-            const row = (data?.items ?? []).find(d => d.id === peer.deviceId || d.deviceId === peer.deviceId)
-            if (row?.userId) user = row.userId
-          }
-        } catch { /* fallback below */ }
-      }
-      if (!user) {
-        const legacy = await api('peer', { id: peer.deviceId })
-        user = legacy.user
-      }
-      verified={user,device:peer.deviceId,until:Date.now()+15000}
-      trusted.set(peer.connectionId,verified)
-      peer.signal.addEventListener('abort',()=>trusted.delete(peer.connectionId),{once:true})
-    }
-    return verified.user
-  }
-  const handleService=servicePeerHost({lookup,device,open:service,iceServers,authorize:(peer,opts)=>authorize(peer,'services',opts)})
+  const directory=createServiceDirectory({server,token,enabled,device,check})
+  const direct=directServices({connect,lookup:directory.lookup,eligible:directory.eligible,device,enabled,iceServers})
+  const handleService=servicePeerHost({lookup:directory.lookup,device,open:service,iceServers,authorize:directory.authorize,validatePeer:directory.validatePeer})
   const handleDirectFile=createDirectFileHost({ allowed: peer => enabled() && files() && !peer.assist && !peer.organization && check(peer, 'files') })
   async function subscribe(engine,signal) {
     while(!signal.aborted) {
@@ -177,7 +118,7 @@ export function sharedStorage({home,server,token,enabled,online=()=>true,files,c
     direct.close()
     handleService.close?.()
     handleDirectFile.close?.()
-    trusted.clear()
+    directory.clear()
     await opening?.catch(()=>{})
     const old=session
     session=undefined
@@ -309,8 +250,17 @@ export function sharedStorage({home,server,token,enabled,online=()=>true,files,c
         return {ok:true,settings:snapshot(currentSession).settings}
       },
       'service.direct':async(data,peer)=>{
-        if(!enabled() || !check(peer,'services')) throw Error('服务已暂停')
-        return handleService(data,peer)
+        try {
+          if(!enabled() || !check(peer,'services')) throw serviceDirectDenied()
+          return await handleService(data,peer)
+        } catch (error) {
+          // Runtime SafeError recognizes RpcError, not arbitrary Error.code.
+          // Forward only known semantic codes and fixed messages (no credentials or host data).
+          const code = error?.code
+          if(code==='SERVICE_DIRECT_DENIED'||code==='SERVICE_DIRECT_DIRECTORY_UNAVAILABLE'||code==='SERVICE_DIRECT_UNAVAILABLE')
+            throw serviceRpcError(code,code==='SERVICE_DIRECT_DENIED'?'服务直连未获授权或不再可用':code==='SERVICE_DIRECT_UNAVAILABLE'?'服务直连路径暂不可用':'暂时无法核实服务直连授权')
+          throw error
+        }
       },
       'file.direct.tcp':async(data,peer)=>{
         if(!enabled() || !files() || !check(peer,'files')) throw Error('Remote file access (files) is turned off on this computer')
