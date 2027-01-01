@@ -2185,7 +2185,7 @@ async function start() {
       // A stdio MCP service runs a command here: only with remote commands on (the switch link_command needs).
       commands: () => settings.connectors?.computer?.exec === true }) })
   // Calling the account's services from here without a browser (service-access.js): tokens, local entries, one call.
-  serviceAccess = createServiceAccess({ home, direct: storage.directHandle, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
+  serviceAccess = createServiceAccess({ home, direct: storage.directHandle, localServices: () => services, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line) })
   control.services = {
     services: () => services.list(),
@@ -3571,9 +3571,10 @@ async function start() {
         startServicesSoon(200)
         syncDeviceNameFromServer(current)
         if (info?.reconnected) {
-          console.log('host control reconnected; dropping stale peer links and refreshing MCP catalog')
-          if (desktopLink) void desktopLink.then(link => link.dropAll?.()).catch(() => {})
-          mcpDeviceTools?.onControlReconnect?.()
+          // This is the inbound Host socket. Independently authenticated outbound links have
+          // their own liveness and revocation handling; an inbound reconnect does not invalidate them.
+          console.log('host control reconnected; refreshing MCP catalog')
+          mcpDeviceTools?.refreshCatalog?.()
         }
       },
       createPeerRouter: (context, send) => {
@@ -3979,8 +3980,8 @@ async function start() {
     }
     throw new Error(`未知的 1.0 插件市场操作: ${op}`)
   }
-  const callDeviceSecretsJson = async (params, agentLabel, sessionId) => {
-    const reply = await mcpDeviceTools.call(sessionId || 'link-secrets-core', agentLabel || 'Agent', 'link_secrets', { ...params, action: params.action ?? 'list' })
+  const callDeviceSecretsJson = async (params, agentLabel, sessionId, { requestId, signal } = {}) => {
+    const reply = await mcpDeviceTools.call(sessionId || 'link-secrets-core', agentLabel || 'Agent', 'link_secrets', { ...params, action: params.action ?? 'list' }, { requestId, signal })
     if (reply?.isError) throw Object.assign(new Error((reply.content ?? []).map(part => part?.text ?? '').join('\n') || 'link_secrets failed'), { code: 'SECRETS_REMOTE_FAILED' })
     const text = (reply?.content ?? []).map(part => part?.text ?? '').join('\n')
     try { return JSON.parse(text) } catch { return { text } }
@@ -4020,7 +4021,7 @@ async function start() {
     secretsOperation: async (params, meta) => {
       const isLocal = !params.device || [settings.name, hostId, 'here'].includes(params.device)
       if (isLocal) return secretsOperation(params, { deviceId: `local-mcp:${meta?.sessionId ?? 'secrets'}`, signal: meta?.signal }, { localAgent: meta?.agentLabel || 'local-mcp' })
-      return callDeviceSecretsJson(params, meta?.agentLabel, meta?.sessionId)
+      return callDeviceSecretsJson(params, meta?.agentLabel, meta?.sessionId, meta)
     },
   })
   const mcpCoreTools = [
@@ -4036,17 +4037,18 @@ async function start() {
           action: { type: 'string', enum: ['status', 'list', 'propose', 'request', 'run'] },
         },
       },
-      async call(args = {}, { agentLabel, sessionId } = {}) {
+      async call(args = {}, { agentLabel, sessionId, requestId, signal } = {}) {
+        signal?.throwIfAborted()
         const op = args.op ?? args.action
         if (op === 'run' || op === 'propose') {
           const local = args.device && [settings.name, hostId, 'here'].includes(args.device)
           if ((!args.device && vaultState?.isOpen() !== true) || (args.device && !local)) {
-            return mcpDeviceTools.call(sessionId, agentLabel, 'link_secrets', { ...args, action: op })
+            return mcpDeviceTools.call(sessionId, agentLabel, 'link_secrets', { ...args, action: op }, { requestId, signal })
           }
-          const out = await secretsOperation({ ...args, action: op }, { deviceId: `local-mcp:${sessionId}` }, { localAgent: agentLabel })
+          const out = await secretsOperation({ ...args, action: op }, { deviceId: `local-mcp:${sessionId}`, signal }, { localAgent: agentLabel })
           return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
         }
-        return linkSecretsCore.call(args, { agentLabel, sessionId })
+        return linkSecretsCore.call(args, { agentLabel, sessionId, requestId, signal })
       },
     },
     createLinkStorageCoreTool({ v1Drive: params => control.v1Drive(params) }),
@@ -4068,8 +4070,9 @@ async function start() {
         },
         required: [], anyOf: [{ required: ['action'] }, { required: ['op'] }],
       },
-      async call(args = {}, { agentLabel, sessionId } = {}) {
-        if (!args.op) return mcpDeviceTools.call(sessionId, agentLabel, 'link_flows', args)
+      async call(args = {}, { agentLabel, sessionId, requestId, signal } = {}) {
+        signal?.throwIfAborted()
+        if (!args.op) return mcpDeviceTools.call(sessionId, agentLabel, 'link_flows', args, { requestId, signal })
         if (args.op === 'run') {
           const target = args.id ?? args.flow
           if (!target) throw Object.assign(new Error('link_flows run 需要流程 id 或 flow 对象'), { code: 'INVALID_FLOW' })
@@ -4093,7 +4096,7 @@ async function start() {
           .map(v => String(v).trim().toLowerCase())
           .includes(needle)
       },
-      callDevice: ({ args, agentLabel, sessionId, requestId }) => mcpDeviceTools.call(sessionId, agentLabel, 'link_services', args, { requestId }),
+      callDevice: ({ args, agentLabel, sessionId, requestId, signal }) => mcpDeviceTools.call(sessionId, agentLabel, 'link_services', args, { requestId, signal }),
       selfLabel: () => settings.name || defaultName(),
     }),
   ]
