@@ -98,8 +98,8 @@ const SCREENS_MS = 2 * 60 * 60_000, ASKED_MS = 3_000, SAID_MS = 800
  * The browser tool before any browser of the account has described it (only Agent browsers, none running yet): enough
  * to call it, which starts the browser; its full description comes with the next list.
  */
-const BROWSER_FALLBACK = { name: 'browser', description: 'Operate this browser through the linxiq extension: interactive calls name a session (one tab of your own); read-only status, tabs, or text/snapshot/screenshot with tabId work without switching tabs; attach/detach binds an existing user tab in place after owner approval. The full description of this tool comes once the browser has started (call link_devices again).',
-  inputSchema: { type: 'object', properties: { session: { type: 'string', description: 'Named browser tab session (1-64 chars). Optional for read-only action="status", "tabs", or "text"/"snapshot"/"screenshot" with tabId.' }, action: { type: 'string' }, url: { type: 'string' }, tabId: { type: 'integer' }, reason: { type: 'string' } }, required: ['action'] } }
+const BROWSER_FALLBACK = { name: 'browser', description: 'Operate this browser through the linxiq extension: interactive calls name a session (one tab of your own); read-only status, tabs, or text/snapshot/screenshot with tabId work without switching tabs; attach/detach binds an existing user tab in place after owner approval; cleanup reclaims idle non-adopted orphan sessions. The full description of this tool comes once the browser has started (call link_devices again).',
+  inputSchema: { type: 'object', properties: { session: { type: 'string', description: 'Named browser tab session (1-64 chars). Optional for read-only action="status", "tabs", "cleanup", or "text"/"snapshot"/"screenshot" with tabId.' }, action: { type: 'string' }, url: { type: 'string' }, tabId: { type: 'integer' }, reason: { type: 'string' }, timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000 }, idleMinutes: { type: 'number', minimum: 0, maximum: 1440 } }, required: ['action'] } }
 const FLOWS = `${PREFIX}flows`
 export const FLOWS_TOOL = { name: FLOWS,
   description: 'Account 做法库 (device flow library): list/read/run/export flows, draft from a browser session, propose/repair changes (owner approves), remember site notes/pace, or import Playwright JS. Steps use role+label/text and {{param}}; mark submit/delete/send irreversible: true and payments irreversible: "payment"; use action "person" for logins/OTPs. Never pass passwords/OTPs.',
@@ -1812,11 +1812,11 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         })
       }
       const browserSessionOptional = toolName === 'browser' && target.browser && (
-        ['signin', 'handoff', 'tabs', 'tools', 'recording'].includes(rest.action)
+        ['signin', 'handoff', 'tabs', 'tools', 'recording', 'cleanup'].includes(rest.action)
         || (['text', 'snapshot', 'screenshot'].includes(rest.action) && Number.isInteger(rest.tabId))
       )
       if (toolName === 'browser' && target.browser && !browserSessionOptional && (typeof rest.session !== 'string' || !rest.session.trim())) {
-        return oneText('session is required for interactive link_browser actions (1-64 chars [A-Za-z0-9_.-]); omit only for read-only status/tabs or text/snapshot/screenshot with tabId.', true)
+        return oneText('session is required for interactive link_browser actions (1-64 chars [A-Za-z0-9_.-]); omit only for read-only status/tabs/cleanup or text/snapshot/screenshot with tabId.', true)
       }
       // A browser that is not running starts first (link.browserOpen); one that closed since the list starts again once.
       const start = async () => {
@@ -1830,14 +1830,24 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       let restarted = false
       const invoke = async input => {
         if (hostStarts) input = withFlowStartupTime(input)
+        // Enforce caller-provided per-call timeoutMs on link_browser so remote transport stalls never block indefinitely.
+        const reqTimeoutMs = toolName === 'browser' && target.browser && Number.isFinite(Number(input?.timeoutMs)) && Number(input.timeoutMs) > 0
+          ? Math.min(660_000, Math.max(5_000, Math.floor(Number(input.timeoutMs)) + 15_000))
+          : 0
+        const callSignal = reqTimeoutMs > 0
+          ? (signal ? AbortSignal.any([signal, AbortSignal.timeout(reqTimeoutMs)]) : AbortSignal.timeout(reqTimeoutMs))
+          : signal
         // One ID through every repeat of this call, so that it runs once there whatever the link does (link-lost.js).
-        try { return await controller.call(target.deviceId, connector, toolName, input, { signal, meta, requestId: newRequestId() }) }
+        try { return await controller.call(target.deviceId, connector, toolName, input, { signal: callSignal, meta, requestId: newRequestId() }) }
         catch (error) {
+          if (reqTimeoutMs > 0 && (error?.name === 'TimeoutError' || callSignal?.aborted && !signal?.aborted)) {
+            throw Object.assign(new Error(`link_browser ${input?.action ?? 'call'} timed out after ${Math.round(reqTimeoutMs / 1000)}s`), { code: 'BROWSER_TIMEOUT' })
+          }
           const gone = error?.code === 'BROWSER_NOT_CONNECTED' || /No browser \S+ is connected to this computer/.test(String(error?.message))
           if (!gone || !startHere || restarted) throw error
           restarted = true
           await start()
-          return controller.call(target.deviceId, connector, toolName, input, { signal, meta, requestId: newRequestId() })
+          return controller.call(target.deviceId, connector, toolName, input, { signal: callSignal, meta, requestId: newRequestId() })
         }
       }
       if (toolName === 'files' && COPY_ACTIONS.has(rest.action)) {

@@ -666,7 +666,13 @@ function browserCallMs(message) {
   if (args.action === 'handoff') return 630_000
   if (args.action === 'signin') return 660_000
   if (args.action === 'attach') return 180_000
-  const own = Math.max(Number(args.timeoutMs) || 0, Number(args.waitMs) || 0)
+  const explicitTimeout = Number(args.timeoutMs)
+  const explicitWait = Number(args.waitMs)
+  if (Number.isFinite(explicitTimeout) && explicitTimeout > 0) {
+    const own = Math.max(explicitTimeout, Number.isFinite(explicitWait) && explicitWait > 0 ? explicitWait : 0)
+    return Math.min(10 * 60_000, Math.max(5_000, Math.floor(own) + 5_000))
+  }
+  const own = Number.isFinite(explicitWait) && explicitWait > 0 ? explicitWait : 0
   return Math.min(10 * 60_000, Math.max(120_000, own + 30_000))
 }
 
@@ -1570,6 +1576,86 @@ async function start() {
     error: '这是灵栖自己的页面（账号、设备、授权），只能由本人操作；没有执行。This is a page of linxiq itself: only the person operates it; nothing was done.' }) }], isError: true } } })
   /** The page each browser session's tab showed last (browser:session → address), from the browser's answers. */
   const sessionPages = new Map()
+  /** Tracks live browser sessions so disconnected/idle non-adopted orphan tab groups are auto-reclaimed. */
+  const browserSessions = new Map() // `${browserId}:${session}` -> { browserId, session, connectionId, lastActiveAt, disconnectedAt, adopted }
+  const ORPHAN_DISCONNECTED_TTL_MS = 10 * 60_000
+  const ORPHAN_IDLE_TTL_MS = 45 * 60_000
+  const touchBrowserSession = (browserId, sessionName, { connectionId = '', adopted = false } = {}) => {
+    if (!browserId || typeof sessionName !== 'string' || !sessionName) return
+    const key = `${browserId}:${sessionName}`
+    const prev = browserSessions.get(key)
+    browserSessions.set(key, {
+      browserId,
+      session: sessionName,
+      connectionId: connectionId || prev?.connectionId || '',
+      lastActiveAt: Date.now(),
+      disconnectedAt: null,
+      adopted: adopted || prev?.adopted === true,
+    })
+    if (browserSessions.size > 512) browserSessions.delete(browserSessions.keys().next().value)
+  }
+  const forgetBrowserSession = (browserId, sessionName) => {
+    if (!browserId || typeof sessionName !== 'string' || !sessionName) return
+    browserSessions.delete(`${browserId}:${sessionName}`)
+  }
+  const closeOrphanBrowserSession = async (browserId, sessionName) => {
+    const key = `${browserId}:${sessionName}`
+    const entry = browserSessions.get(key)
+    if (entry?.adopted) return false
+    try {
+      await browsers.call(browserId, 'link.mcp', {
+        connector: 'browser',
+        message: {
+          jsonrpc: '2.0',
+          id: `orphan-close-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+          method: 'tools/call',
+          params: { name: 'browser', arguments: { session: sessionName, action: 'close' }, _meta: { 'linxiq.com/protected': ownBrowserPages(settings) } },
+        },
+      }, null, { timeoutMs: 10_000 })
+      browserSessions.delete(key)
+      sessionPages.delete(key)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const orphanSweepTimer = setInterval(() => {
+    const now = Date.now()
+    const connectedIds = new Set(browsers.list().map(item => item.id))
+    for (const [key, entry] of [...browserSessions.entries()]) {
+      if (!connectedIds.has(entry.browserId)) {
+        browserSessions.delete(key)
+        continue
+      }
+      if (entry.adopted) continue
+      const disconnectedTooLong = entry.disconnectedAt !== null && (now - entry.disconnectedAt) >= ORPHAN_DISCONNECTED_TTL_MS
+      const idleTooLong = (now - entry.lastActiveAt) >= ORPHAN_IDLE_TTL_MS
+      if (disconnectedTooLong || idleTooLong) {
+        void closeOrphanBrowserSession(entry.browserId, entry.session)
+      }
+    }
+  }, 2 * 60_000)
+  orphanSweepTimer.unref?.()
+  const augmentBrowserToolsList = reply => {
+    const tools = reply?.message?.result?.tools
+    if (!Array.isArray(tools)) return reply
+    for (const tool of tools) {
+      if (tool?.name !== 'browser' || !tool.inputSchema?.properties) continue
+      const actionProp = tool.inputSchema.properties.action
+      if (Array.isArray(actionProp?.enum) && !actionProp.enum.includes('cleanup')) {
+        actionProp.enum = [...actionProp.enum, 'cleanup']
+      }
+      if (!tool.inputSchema.properties.idleMinutes) {
+        tool.inputSchema.properties.idleMinutes = {
+          type: 'number',
+          minimum: 0,
+          maximum: 1440,
+          description: 'For cleanup: close non-adopted Linxiq tab-group sessions idle for at least this many minutes (default 0 cleans all non-adopted orphan sessions). Never closes adopted user tabs.',
+        }
+      }
+    }
+    return reply
+  }
   const rememberPages = (browser, reply, key) => {
     let body
     try { body = JSON.parse(reply?.message?.result?.content?.find(item => item.type === 'text')?.text ?? 'null') } catch { return }
@@ -2590,7 +2676,7 @@ async function start() {
       },
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', 'link.terminal.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
-      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); terminalSenders.delete(peer.connectionId); terminals.peerClosed(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) { void assistHost.refresh(true); if (talkPeers.get(peer.assist.grantId) === peer.connectionId) mirrors?.away?.(peer.assist.grantId) } groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId) },
+      onPeerClosed: peer => { const closedAt = Date.now(); for (const entry of browserSessions.values()) if (entry.connectionId && entry.connectionId === peer.connectionId && entry.disconnectedAt === null) entry.disconnectedAt = closedAt; peerSenders.delete(peer.connectionId); terminalSenders.delete(peer.connectionId); terminals.peerClosed(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) { void assistHost.refresh(true); if (talkPeers.get(peer.assist.grantId) === peer.connectionId) mirrors?.away?.(peer.assist.grantId) } groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId) },
       methods: {
         ...storage.methods,
         'link.browserVerification': async (params, peer) => {
@@ -2753,6 +2839,56 @@ async function start() {
                       const value = await borrow(args.site)
                       return { message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: value.borrowed, ...value }) }] } } }
                     } catch (error) { return refused(message, error.message) }
+                  }
+                  if (calling && args.action === 'cleanup') {
+                    const idleMin = Number.isFinite(Number(args.idleMinutes)) && Number(args.idleMinutes) >= 0 ? Number(args.idleMinutes) : 0
+                    const cutoff = Date.now() - idleMin * 60_000
+                    const listedReply = await browsers.call(id, 'link.mcp', {
+                      connector: 'browser',
+                      message: {
+                        jsonrpc: '2.0',
+                        id: `${message.id}-cleanup-tabs`,
+                        method: 'tools/call',
+                        params: { name: 'browser', arguments: { action: 'tabs', all: false }, _meta: { 'linxiq.com/protected': ownPages } },
+                      },
+                    }, peerOf(peer), { timeoutMs: 10_000 }).catch(() => undefined)
+                    let listed
+                    try { listed = JSON.parse(listedReply?.message?.result?.content?.find(item => item.type === 'text')?.text ?? 'null') } catch { listed = null }
+                    const tabs = Array.isArray(listed?.tabs) ? listed.tabs : []
+                    const targetSession = typeof args.session === 'string' && args.session.trim() ? args.session.trim() : ''
+                    const cleaned = [], skippedAdopted = [], remaining = []
+                    const seenSessions = new Set()
+                    for (const tab of tabs) {
+                      const sName = typeof tab?.session === 'string' ? tab.session : ''
+                      if (!sName || seenSessions.has(sName)) continue
+                      seenSessions.add(sName)
+                      if (targetSession && sName !== targetSession) { remaining.push(sName); continue }
+                      const tracked = browserSessions.get(`${id}:${sName}`)
+                      if (tab.adopted === true || tracked?.adopted === true) {
+                        skippedAdopted.push(sName)
+                        continue
+                      }
+                      const lastAt = tracked?.lastActiveAt ?? 0
+                      if (idleMin > 0 && lastAt > cutoff) {
+                        remaining.push(sName)
+                        continue
+                      }
+                      const ok = await closeOrphanBrowserSession(id, sName)
+                      if (ok) cleaned.push(sName)
+                      else remaining.push(sName)
+                    }
+                    return {
+                      message: {
+                        jsonrpc: '2.0',
+                        id: message.id,
+                        result: {
+                          content: [{
+                            type: 'text',
+                            text: JSON.stringify({ success: true, cleaned, skippedAdopted, remaining, idleMinutes: idleMin }),
+                          }],
+                        },
+                      },
+                    }
                   }
                   if (calling && args.action === 'attach') {
                     ownerAllows(peer)
@@ -2990,8 +3126,17 @@ async function start() {
                   () => calling ? coordinator.usingApp(app, 'browser', invoke) : invoke(), { closing, isSessionOpen }))
                 // What only the desktop reaches goes with the browser window for link_computer.
                 if (calling) {
-                  if (closing && pageKey) sessionPages.delete(pageKey)
-                  else rememberPages(id, reply, pageKey)
+                  if ((closing || args.action === 'detach') && pageKey) {
+                    sessionPages.delete(pageKey)
+                    forgetBrowserSession(id, session)
+                  } else {
+                    rememberPages(id, reply, pageKey)
+                    if (typeof session === 'string' && session && !reply?.message?.result?.isError) {
+                      touchBrowserSession(id, session, { connectionId: peer.connectionId, adopted: args.action === 'attach' })
+                    }
+                  }
+                } else if (message?.method === 'tools/list') {
+                  augmentBrowserToolsList(reply)
                 }
                 return calling ? withDesktop(reply, { brand: browsers.list().find(item => item.id === id)?.brand, computer: settings.name, listWindows }) : reply
               })

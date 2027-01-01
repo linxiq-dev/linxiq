@@ -39,6 +39,7 @@ BrandingText "linxiq ${VERSION}"
 
 Var DATA_DIR
 Var DRIVE_DIR
+Var LEGACY_STORAGE_DIR
 Var AUTOSTART_OPT
 Var hDataDlg
 Var hDataEdit
@@ -72,8 +73,16 @@ Function .onInit
   ; Default customizable DataDir & DriveDir; override via /DATA_DIR= /DRIVE_DIR= /AUTOSTART=0|1
   StrCmp $DATA_DIR "" 0 +2
     StrCpy $DATA_DIR "$R9\linxiq"
-  StrCmp $DRIVE_DIR "" 0 +2
+  StrCpy $LEGACY_STORAGE_DIR ""
+  ${If} $DRIVE_DIR == ""
+    IfFileExists "$PROFILE\LinxiqStorage\*.*" 0 +2
+      StrCpy $LEGACY_STORAGE_DIR "$PROFILE\LinxiqStorage"
+    ${If} $LEGACY_STORAGE_DIR == ""
+      IfFileExists "D:\LinxiqStorage\*.*" 0 +2
+        StrCpy $LEGACY_STORAGE_DIR "D:\LinxiqStorage"
+    ${EndIf}
     StrCpy $DRIVE_DIR "$PROFILE\LinxiqDrive"
+  ${EndIf}
   StrCpy $AUTOSTART_OPT "auto"
   SetRegView 64
   ClearErrors
@@ -215,6 +224,11 @@ Function dataDirsPage
   Pop $hAutoChk
   ${If} $AUTOSTART_OPT != "demand"
     ${NSD_Check} $hAutoChk
+  ${EndIf}
+
+  ${If} $LEGACY_STORAGE_DIR != ""
+    ${NSD_CreateLabel} 0 108u 100% 24u "提示：检测到旧版共享存储目录 $LEGACY_STORAGE_DIR。如需直接沿用原工作区，可将上方云盘目录改为该路径，或安装后在客户端「云盘 / 本机设置」中一键统一。"
+    Pop $0
   ${EndIf}
 
   nsDialogs::Show

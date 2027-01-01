@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   cleanQuitFlag,
+  detectLegacyStorageDirs,
+  dismissLegacyStorageDir,
   trayQuitFlag,
   migrateDirectory,
   resolvePaths,
@@ -126,6 +128,20 @@ test('M3.2 paths.js validateTargetDirectory & migrateDirectory reject traversal/
     assert.equal(JSON.parse(readFileSync(join(newData, 'settings.json'), 'utf8')).name, 'TEST-PC')
     const updatedPtr = JSON.parse(readFileSync(pointerFile, 'utf8'))
     assert.equal(updatedPtr.dataDir, newData)
+
+    // Detect legacy 0.10.x LinxiqStorage beside current driveDir, then dismiss it cleanly.
+    const legacyDir = join(dir, 'LinxiqStorage')
+    mkdirSync(join(legacyDir, 'docs'), { recursive: true })
+    writeFileSync(join(legacyDir, 'docs', 'notes.md'), '# Legacy Workspace\n')
+    const detected = detectLegacyStorageDirs({ driveDir: join(dir, 'LinxiqDrive'), dataDir: newData, home: dir, platform: 'linux' })
+    assert.equal(detected.length, 1)
+    assert.equal(detected[0].path, legacyDir)
+    assert.equal(detected[0].itemCount, 1)
+    assert.deepEqual(detected[0].sampleNames, ['docs'])
+
+    dismissLegacyStorageDir({ dataDir: newData, legacyPath: legacyDir, platform: 'linux' })
+    const afterDismiss = detectLegacyStorageDirs({ driveDir: join(dir, 'LinxiqDrive'), dataDir: newData, home: dir, platform: 'linux' })
+    assert.equal(afterDismiss.length, 0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

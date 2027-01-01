@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServiceAccess } from '../products/linxiq-computer/service-access.js'
+import { createServicesTool } from '../products/linxiq-computer/services-tool.js'
 import { createLinkServicesCoreTool } from '../products/linxiq-computer/mcp-core-tools.js'
 
 const sha256 = buf => createHash('sha256').update(buf).digest('hex')
@@ -130,6 +131,37 @@ test('service-access call natively handles large (>64 KiB) responses via auto-sp
     assert.equal(res1.bytesRead, 1024)
     assert.equal(res1.encoding, 'base64')
     assert.deepEqual(Buffer.from(res1.content, 'base64'), bigPayloadBuf.subarray(0, 1024))
+
+    // 6. Binary response WITHOUT saveToPath auto-spools losslessly and omits corrupted binary UTF-8 from `body`.
+    const autoBin = await access.call({ target: 'cliproxy', path: '/v1/images/raw.png' })
+    assert.equal(autoBin.status, 200)
+    assert.equal(autoBin.binary, true)
+    assert.equal(autoBin.body, undefined)
+    assert.equal(autoBin.returnedBytes, 0)
+    assert.equal(autoBin.totalBytes, pngBytes.byteLength)
+    assert.equal(autoBin.sha256, sha256(pngBytes))
+    assert.ok(autoBin.savedPath && autoBin.savedPath.endsWith('.png'))
+    assert.match(autoBin.responseId, /^resp_[0-9a-f]{24}$/)
+    assert.deepEqual(readFileSync(autoBin.savedPath), pngBytes)
+
+    // 7. Remote device services-tool.js forwards slug, saveToPath, timeoutMs AND supports read_response.
+    const remoteTool = createServicesTool({ services: () => ({}), access: () => access })
+    const remoteOutPng = join(home, 'out', 'remote-saved.png')
+    const remoteSaveRaw = await remoteTool({
+      args: { action: 'call', slug: 'cliproxy', path: '/v1/images/raw.png', saveToPath: remoteOutPng, timeoutMs: 90_000 },
+    })
+    const remoteSave = JSON.parse(remoteSaveRaw.text)
+    assert.equal(remoteSave.status, 200)
+    assert.equal(remoteSave.savedPath, remoteOutPng)
+    assert.equal(remoteSave.totalBytes, pngBytes.byteLength)
+    assert.deepEqual(readFileSync(remoteOutPng), pngBytes)
+
+    const remoteChunkRaw = await remoteTool({
+      args: { action: 'read_response', responseId: autoBin.responseId, offset: 0, maxBytes: 4096, encoding: 'base64' },
+    })
+    const remoteChunk = JSON.parse(remoteChunkRaw.text)
+    assert.equal(remoteChunk.bytesRead, 4096)
+    assert.deepEqual(Buffer.from(remoteChunk.content, 'base64'), pngBytes.subarray(0, 4096))
   } finally {
     rmSync(home, { recursive: true, force: true })
   }

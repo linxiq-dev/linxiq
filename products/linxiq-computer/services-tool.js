@@ -16,7 +16,7 @@ import { SERVICES_TOOL_SCHEMA } from './mcp-core-tools.js'
 export const SERVICES_TOOL = {
   description: [
     "The HTTP/WS web services this computer publishes through linxiq's shared services workbench (https://<slug>.app.linxiq.com/ with isolated subdomain cookies and signed Linxiq-Assertion headers; stdio-MCP publish is removed in 1.0).",
-    'action="list": services on this computer. action="publish" {name, localPort or url, slug?, entry?}: publish a local HTTP app (127.0.0.1/localhost/::1). action="pause" / "resume" / "delete" ("remove"): manage by serviceId, slug or name. action="call" {target/serviceId/slug, method?, path?, headers?, body?}: make one authenticated request to a shared service.',
+    'action="list": services on this computer. action="publish" {name, localPort or url, slug?, entry?}: publish a local HTTP app (127.0.0.1/localhost/::1). action="pause" / "resume" / "delete" ("remove"): manage by serviceId, slug or name. action="call" {target/serviceId/slug, method?, path?, headers?, body?, saveToPath?, timeoutMs?}: make one authenticated request to a shared service (responses >64 KiB or binary payloads are spooled losslessly to savedPath with responseId, up to 100 MiB). action="read_response" {responseId, offset?, maxBytes?, encoding?}: read chunks of a spooled response.',
   ].join(' '),
   inputSchema: SERVICES_TOOL_SCHEMA,
 }
@@ -44,7 +44,26 @@ export function createServicesTool({ services, access = () => undefined, command
       if (!calls) throw new Error('这台电脑的灵栖还不支持调用服务，请先升级')
       const target = String(args.target ?? args.url ?? (args.serviceId || args.slug ? (args.slug ?? args.serviceId) : args.name) ?? '').trim()
       if (!target) throw new Error('要指明是哪个服务：target/serviceId/slug 填它的地址、serviceId 或名称')
-      result = await calls.call({ target, method: args.method, path: args.path, headers: args.headers ?? {}, body: args.body })
+      result = await calls.call({
+        target,
+        method: args.method,
+        path: args.path,
+        headers: args.headers ?? {},
+        body: args.body,
+        ...(args.saveToPath !== undefined ? { saveToPath: args.saveToPath } : {}),
+        ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+      })
+      return { text: JSON.stringify(result) }
+    }
+    if (action === 'read_response') {
+      const calls = access()
+      if (!calls?.readResponse) throw new Error('这台电脑的灵栖当前版本不支持分片读取共享服务大响应，请先升级')
+      result = calls.readResponse({
+        responseId: args.responseId,
+        offset: args.offset,
+        maxBytes: args.maxBytes,
+        encoding: args.encoding,
+      })
       return { text: JSON.stringify(result) }
     }
     if (action === 'list') {
@@ -64,7 +83,7 @@ export function createServicesTool({ services, access = () => undefined, command
         ? await workbench.remove(which, { by: { kind: 'agent', name: agentName(options.caller) } })
         : await workbench.setPaused(which, action === 'pause')
     } else {
-      throw new Error('action 只能是 list、publish、pause、resume、delete/remove 或 call')
+      throw new Error('action 只能是 list、publish、pause、resume、delete/remove、call 或 read_response')
     }
     return { text: JSON.stringify(result) }
   }

@@ -47,6 +47,36 @@ const notSent = error => said(`That computer could not be reached (${reason(erro
 
 /** How often the link is tried while an answer is awaited, and how long that may take: behind a big file on a slow line, long. */
 export const LIVENESS = { every: 5_000, answer: 20_000 }
+/** Short reconnect delays when recovering an active call over a transient transport drop (e.g. long link_browser session). */
+export const RECONNECT = { delaysMs: [0, 250, 750] }
+
+function sleepAbortable(ms, signal) {
+  if (!ms || ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason ?? new Error('Aborted'))
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve() }, ms)
+    timer.unref?.()
+    function onAbort() { clearTimeout(timer); reject(signal?.reason ?? new Error('Aborted')) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function reconnectQuietly(link, deviceId, signal) {
+  const delays = Array.isArray(RECONNECT.delaysMs) && RECONNECT.delaysMs.length ? RECONNECT.delaysMs : [0]
+  for (let i = 0; i < delays.length; i += 1) {
+    if (signal?.aborted) return undefined
+    if (delays[i] > 0) {
+      try { await sleepAbortable(delays[i], signal) } catch { return undefined }
+    }
+    try {
+      return await link.connect(deviceId)
+    } catch (err) {
+      if (err?.code === 'HOST_OFFLINE' || !LOST.test(told(err))) return undefined
+      link.drop(deviceId)
+    }
+  }
+  return undefined
+}
 /** The answer, or a lost connection once that computer is silent twice. Any answer is a sign of life, also that it knows no such request. */
 function watched(remote, answer) {
   const { rpc } = remote.client ?? {}
@@ -152,7 +182,8 @@ export function callDevice(link, deviceId, connector, name, args, { requestId = 
     catch (error) {
       if (signal?.aborted || !broken(remote, error)) throw error
       drop(link, deviceId, remote)
-      const took = await run, back = took.boot && await link.connect(deviceId).catch(() => undefined)
+      const took = await run
+      const back = took.boot ? await reconnectQuietly(link, deviceId, signal) : undefined
       const now = back && await runOf(back)
       // Updated meanwhile, it keeps them now, and knows nothing of this one, which the earlier one took.
       if (!now || !(plugin ? took.plugins && now.plugins : now.boot === took.boot)) throw error

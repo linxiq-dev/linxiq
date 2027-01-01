@@ -197,9 +197,10 @@ async function collectServiceResponse({ stream, contentType, saveToPath, spoolDi
   const sha256 = hash.digest('hex')
   const previewBuf = Buffer.concat(previewChunks, previewBytes)
   const truncated = totalBytes > MAX_CALL_BODY_BYTES
+  const textLike = isTextLikeContentType(contentType)
 
   if (saveToPath) {
-    const preview = isTextLikeContentType(contentType) ? truncateUtf8Buffer(previewBuf, Math.min(4096, MAX_CALL_BODY_BYTES)) : undefined
+    const preview = textLike ? truncateUtf8Buffer(previewBuf, Math.min(4096, MAX_CALL_BODY_BYTES)) : undefined
     return {
       savedPath,
       totalBytes,
@@ -209,12 +210,39 @@ async function collectServiceResponse({ stream, contentType, saveToPath, spoolDi
     }
   }
 
-  const bodyText = truncated ? truncateUtf8Buffer(previewBuf, MAX_CALL_BODY_BYTES) : previewBuf.toString('utf8')
-  if (!truncated) {
-    return { body: bodyText }
+  // Binary responses (e.g. PNG/JPEG/PDF/ZIP/octet-stream) cannot be losslessly represented as UTF-8 text.
+  // Always spool binary payloads (>0 bytes) to disk when spoolDir is available so callers get exact bytes via savedPath/read_response
+  // instead of corrupted UTF-8 replacement characters in `body`.
+  if (!textLike && totalBytes > 0 && spoolDir && !savedPath) {
+    pruneSpoolDir(spoolDir)
+    responseId = `resp_${randomBytes(12).toString('hex')}`
+    openWriter(join(spoolDir, `${responseId}${ext}`))
+    await writeChunk(previewBuf)
+    writer.end()
+    await writerDone
   }
+
+  if (!textLike && savedPath) {
+    return {
+      binary: true,
+      truncated,
+      totalBytes,
+      returnedBytes: 0,
+      savedPath,
+      ...(responseId ? { responseId } : {}),
+      sha256,
+      ...(spoolLimitHit ? { spoolTruncatedAtBytes: MAX_SPOOL_BODY_BYTES } : {}),
+      hint: `Binary response (${totalBytes} bytes, ${String(contentType ?? 'application/octet-stream')}) was saved losslessly to savedPath. Read savedPath directly, or read base64 chunks via link_services action="read_response" with responseId="${responseId}" (encoding="base64", offset, maxBytes), or pass saveToPath on call.`,
+    }
+  }
+
+  if (!truncated) {
+    return { body: previewBuf.toString('utf8') }
+  }
+  // Put metadata (savedPath/responseId/totalBytes/sha256/hint) BEFORE the truncated text preview so
+  // downstream MCP clients that truncate long tool output never lose the spool pointer at the tail.
+  const bodyText = truncateUtf8Buffer(previewBuf, MAX_CALL_BODY_BYTES)
   return {
-    body: bodyText,
     truncated: true,
     totalBytes,
     returnedBytes: Buffer.byteLength(bodyText, 'utf8'),
@@ -225,6 +253,7 @@ async function collectServiceResponse({ stream, contentType, saveToPath, spoolDi
     ...(responseId ? {
       hint: `Full response (${totalBytes} bytes) was saved to savedPath. Read savedPath directly, or paginate via link_services action="read_response" with responseId="${responseId}" (offset/maxBytes/encoding), or pass saveToPath on call.`,
     } : {}),
+    body: bodyText,
   }
 }
 
@@ -291,6 +320,7 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
           if (parsed.protocol !== 'https:') return []
           return [{
             id: item.id,
+            slug: typeof item.slug === 'string' && item.slug.trim() ? item.slug.trim().toLowerCase() : parsed.hostname.split('.')[0].toLowerCase(),
             deviceId: item.deviceId ?? item.device,
             version: item.version,
             status: item.status,
@@ -308,10 +338,10 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
     return catalog.found
   }
 
-  /** A target → { host, hostname, port, name, path }: an https address of a service, or a name or host from the list. */
+  /** A target → { host, hostname, port, name, path }: an https address of a service, or a name, slug, serviceId or host from the list. */
   async function resolve(target) {
     const text = String(target ?? '').trim()
-    if (!text) throw fail('要指明是哪个服务：它的 https 地址或名称', 'SERVICE_TARGET_UNKNOWN')
+    if (!text) throw fail('要指明是哪个服务：它的 https 地址、slug、serviceId 或名称', 'SERVICE_TARGET_UNKNOWN')
     let address
     try { address = new URL(text) } catch { address = undefined }
     const list = await services()
@@ -323,7 +353,8 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
       return { ...found, path: address.pathname + address.search }
     }
     const lower = text.toLowerCase()
-    const found = list.find(item => item.host === lower || item.hostname === lower) ?? list.find(item => item.name === text)
+    const found = list.find(item => item.host === lower || item.hostname === lower || item.id === text || item.slug === lower)
+      ?? list.find(item => item.name === text)
     if (!found) throw fail(MESSAGES.SERVICE_TARGET_UNKNOWN, 'SERVICE_TARGET_UNKNOWN')
     return { ...found, path: '/' }
   }

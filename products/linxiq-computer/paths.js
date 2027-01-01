@@ -11,12 +11,13 @@
  *      - macOS / Linux: $XDG_STATE_HOME/linxiq or ~/.local/share/linxiq
  */
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, parse as parsePath, resolve } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 
 export const DEFAULT_DRIVE_DIR_NAME = 'LinxiqDrive'
+export const LEGACY_STORAGE_DIR_NAME = 'LinxiqStorage'
 export const POINTER_REG_KEY_HKLM = 'HKLM\\SOFTWARE\\Linxiq'
 export const POINTER_REG_KEY_HKCU = 'HKCU\\SOFTWARE\\Linxiq'
 export const UNIX_SYSTEM_POINTER = '/etc/linxiq/install.json'
@@ -271,6 +272,137 @@ export function validateTargetDirectory(candidate, { platform = process.platform
   return normalized
 }
 
+const LEGACY_IGNORE_NAMES = new Set(['.linxiq', '.git', '.DS_Store', 'Thumbs.db', 'desktop.ini', '.linxiq-objects'])
+
+function sameResolvedPath(a, b, platform = process.platform) {
+  const pa = resolve(String(a ?? ''))
+  const pb = resolve(String(b ?? ''))
+  return platform === 'win32' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb
+}
+
+function summarizeDirectoryBounded(dirPath, { maxEntries = 400, maxDepth = 2 } = {}) {
+  let itemCount = 0
+  let fileCount = 0
+  let estimatedBytes = 0
+  let hasLargeFiles = false
+  let truncatedScan = false
+  const sampleNames = []
+
+  function scan(current, depth) {
+    let entries
+    try { entries = readdirSync(current, { withFileTypes: true }) } catch { return }
+    for (const ent of entries) {
+      if (LEGACY_IGNORE_NAMES.has(ent.name)) continue
+      if (depth === 0) {
+        itemCount += 1
+        if (sampleNames.length < 6) sampleNames.push(ent.name)
+      }
+      if (fileCount >= maxEntries) {
+        truncatedScan = true
+        continue
+      }
+      const full = join(current, ent.name)
+      if (ent.isSymbolicLink()) continue
+      if (ent.isFile()) {
+        fileCount += 1
+        try {
+          const size = statSync(full).size
+          estimatedBytes += size
+          if (size >= 50 * 1024 * 1024) hasLargeFiles = true
+        } catch { /* ignore */ }
+      } else if (ent.isDirectory() && depth < maxDepth) {
+        scan(full, depth + 1)
+      }
+    }
+  }
+
+  scan(dirPath, 0)
+  return { itemCount, fileCount, estimatedBytes, hasLargeFiles, truncatedScan, sampleNames }
+}
+
+/**
+ * Detects legacy 0.10.x shared storage directories (e.g. `D:\LinxiqStorage` or `~/LinxiqStorage`)
+ * that are distinct from the active 1.0 `driveDir` so desktop UI can offer one-click unification
+ * instead of silently stranding the user in a split dual-drive workspace.
+ */
+export function detectLegacyStorageDirs({
+  driveDir,
+  dataDir,
+  home = homedir(),
+  platform = process.platform,
+  extraCandidates = [],
+} = {}) {
+  const settings = dataDir ? readJsonFile(join(dataDir, 'settings.json')) : null
+  const dismissed = new Set(
+    (Array.isArray(settings?.dismissedLegacyStorageDirs) ? settings.dismissedLegacyStorageDirs : [])
+      .map(p => (platform === 'win32' ? resolve(String(p)).toLowerCase() : resolve(String(p)))),
+  )
+
+  const rawCandidates = []
+  const pushCandidate = p => {
+    const clean = normalizePathValue(p)
+    if (clean) rawCandidates.push(resolve(clean))
+  }
+
+  // Recorded legacy settings pointers (0.10.x)
+  pushCandidate(settings?.storageDir)
+  pushCandidate(settings?.storage?.dir)
+  pushCandidate(settings?.workspaceDir)
+  if (dataDir) {
+    const legacyStorageJson = readJsonFile(join(dataDir, 'storage.json'))
+    pushCandidate(legacyStorageJson?.dir)
+    pushCandidate(legacyStorageJson?.root)
+  }
+
+  // Well-known default 0.10.x paths
+  pushCandidate(join(home, LEGACY_STORAGE_DIR_NAME))
+  if (platform === 'win32') {
+    for (const anchor of [driveDir, dataDir]) {
+      if (typeof anchor === 'string' && /^[A-Za-z]:[\\/]/.test(anchor)) {
+        pushCandidate(`${anchor.slice(0, 2)}\\${LEGACY_STORAGE_DIR_NAME}`)
+      }
+    }
+    pushCandidate(`D:\\${LEGACY_STORAGE_DIR_NAME}`)
+    pushCandidate(`C:\\${LEGACY_STORAGE_DIR_NAME}`)
+  }
+  for (const extra of extraCandidates ?? []) pushCandidate(extra)
+
+  const seen = new Set()
+  const found = []
+  for (const candidate of rawCandidates) {
+    const dedupeKey = platform === 'win32' ? candidate.toLowerCase() : candidate
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
+    if (driveDir && sameResolvedPath(candidate, driveDir, platform)) continue
+    if (dataDir && sameResolvedPath(candidate, dataDir, platform)) continue
+    if (dismissed.has(dedupeKey)) continue
+    try {
+      if (!existsSync(candidate)) continue
+      const st = lstatSync(candidate)
+      if (!st.isDirectory() || st.isSymbolicLink()) continue
+      const summary = summarizeDirectoryBounded(candidate)
+      if (summary.itemCount === 0 && summary.fileCount === 0) continue
+      found.push({ path: candidate, ...summary })
+    } catch { /* ignore unreadable path */ }
+  }
+  return found
+}
+
+export function dismissLegacyStorageDir({ dataDir, legacyPath, platform = process.platform } = {}) {
+  if (!dataDir || !legacyPath) return { ok: false }
+  const normalized = validateTargetDirectory(legacyPath, { platform })
+  const settingsPath = join(dataDir, 'settings.json')
+  const settings = readJsonFile(settingsPath) ?? {}
+  const prev = Array.isArray(settings.dismissedLegacyStorageDirs) ? settings.dismissedLegacyStorageDirs : []
+  const exists = prev.some(p => sameResolvedPath(p, normalized, platform))
+  if (!exists) {
+    settings.dismissedLegacyStorageDirs = [...prev, normalized]
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+    writeFileAtomic(settingsPath, JSON.stringify(settings, null, 2) + '\n', 0o600)
+  }
+  return { ok: true, dismissed: normalized }
+}
+
 /**
  * Writes the lightweight install pointer (registry on Windows + install.json mirror, or install.json on Unix).
  */
@@ -332,6 +464,7 @@ export function writeInstallPointer({
 export function migrateDirectory({
   target,
   newPath,
+  mode = 'copy',
   currentPaths = resolvePaths(),
   platform = process.platform,
   env = process.env,
@@ -343,10 +476,11 @@ export function migrateDirectory({
   if (!['dataDir', 'driveDir'].includes(target)) {
     throw Object.assign(new Error('迁移目标仅支持 dataDir 或 driveDir'), { code: 'INVALID_TARGET' })
   }
+  const migrateMode = mode === 'switch' ? 'switch' : 'copy'
   const destination = validateTargetDirectory(newPath, { platform })
   const source = currentPaths[target]
-  if (resolve(source) === resolve(destination)) {
-    return { ok: true, target, migratedFrom: source, migratedTo: destination, requiresRestart: false }
+  if (sameResolvedPath(source, destination, platform)) {
+    return { ok: true, target, mode: migrateMode, migratedFrom: source, migratedTo: destination, requiresRestart: false }
   }
   const sourceNorm = resolve(source)
   if (destination.startsWith(sourceNorm + (platform === 'win32' ? '\\' : '/'))) {
@@ -354,7 +488,7 @@ export function migrateDirectory({
   }
 
   mkdirSync(destination, { recursive: true, mode: 0o700 })
-  if (existsSync(sourceNorm)) {
+  if (migrateMode === 'copy' && existsSync(sourceNorm)) {
     cpSync(sourceNorm, destination, { recursive: true, force: false, errorOnExist: false })
   }
 
@@ -386,9 +520,10 @@ export function migrateDirectory({
   return {
     ok: true,
     target,
+    mode: migrateMode,
     migratedFrom: sourceNorm,
     migratedTo: destination,
-    requiresRestart: target === 'dataDir',
+    requiresRestart: true,
   }
 }
 

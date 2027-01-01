@@ -15,6 +15,7 @@ import {
   resolvePaths,
   migrateDirectory,
   validateTargetDirectory,
+  detectLegacyStorageDirs,
 } from './paths.js'
 import { getAutostart, setAutostart, requestCleanQuit } from './autostart.js'
 
@@ -524,7 +525,7 @@ export function createWebViewIpcDispatcher({
   writeVaultItem,
   onCleanQuit,
   fetchPluginPackage = globalThis.fetch,
-  pathsApi = { resolvePaths, migrateDirectory },
+  pathsApi = { resolvePaths, migrateDirectory, detectLegacyStorageDirs },
   autostartApi = { getAutostart, setAutostart, requestCleanQuit },
 } = {}) {
   let pairing = null
@@ -540,12 +541,19 @@ export function createWebViewIpcDispatcher({
     switch (command) {
       case 'paths.get': {
         const p = pathsApi.resolvePaths()
+        const activeDriveDir = settings?.driveDir || p.driveDir
+        const legacyStorageCandidates = typeof pathsApi.detectLegacyStorageDirs === 'function'
+          ? pathsApi.detectLegacyStorageDirs({ driveDir: activeDriveDir, dataDir: p.dataDir })
+          : []
         return {
           installDir: p.installDir,
           dataDir: p.dataDir,
-          driveDir: settings?.driveDir || p.driveDir,
+          driveDir: activeDriveDir,
           mode: p.mode,
           source: p.source,
+          pointerPath: p.pointerPath ?? null,
+          canMigrate: p.canMigrate !== false,
+          legacyStorageCandidates,
         }
       }
       case 'paths.migrate': {

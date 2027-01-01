@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { askOver, callDevice, LIVENESS, newRequestId, onlyReads, sayingWhy } from '../products/linxiq-computer/link-lost.js'
+import { askOver, callDevice, LIVENESS, RECONNECT, newRequestId, onlyReads, sayingWhy } from '../products/linxiq-computer/link-lost.js'
 import { createAgentLinks } from '../products/linxiq-computer/agent-links.js'
 import { ToolRequests } from '../products/linxiq-computer/computer/requests.js'
 import { executeCommand } from '../products/linxiq-computer/computer/operations.js'
@@ -235,4 +235,15 @@ test('what counts as only reading', () => {
     ['computer', { action: 'list_windows' }], ['computer', { action: 'control' }], ['files', { action: 'read' }], ['services', { action: 'list' }]]) assert.equal(onlyReads(name, args), true, `${name} ${args.action}`)
   for (const [name, args] of [['browser', { action: 'click' }], ['browser', { action: 'open' }], ['browser', { action: 'steps', steps: [] }], ['browser', { action: 'steps', steps: [{ action: 'text' }, { action: 'press' }] }], ['browser', { action: 'flow' }], ['browser', { action: 'evaluate' }],
     ['computer', { action: 'run_steps' }], ['computer', { action: 'launch_app' }], ['computer', {}], ['command', { command: 'ls' }], ['files', { action: 'write' }], ['services', { action: 'call' }], ['show_card', { id: 'a' }]]) assert.equal(onlyReads(name, args), false, `${name} ${args.action}`)
+})
+
+test('long link_browser session rides over a transient reconnect blip with backoff without double-running evaluate', async t => {
+  const prevDelays = RECONNECT.delaysMs
+  RECONNECT.delaysMs = [0, 15, 25]
+  t.after(() => { RECONNECT.delaysMs = prevDelays })
+  // First connect after drop fails with transient socket error, second succeeds on the same daemon boot.
+  const { ran, call } = network({ breaks: 1, reach: [socketFailed(), null] })
+  const res = await call('evaluate')
+  assert.equal(res.content[0].text, 'done')
+  assert.deepEqual(ran, ['evaluate'])
 })
