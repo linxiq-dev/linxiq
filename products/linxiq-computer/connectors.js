@@ -181,7 +181,7 @@ export function createConnectors({ exec = false, files = false, desktop: hasDesk
     screens, switches, toolEntries,
     toolsFor: grant => toolEntries(grant).map(entry => entry.name),
     /** Run one connector tool. `requestId` makes a retried call return its first result. */
-    async call(connector, name, args, { requestId = randomUUID().replaceAll('-', ''), signal, caller, grantId, grantKind } = {}) {
+    async call(connector, name, args, { requestId = randomUUID().replaceAll('-', ''), signal, caller, grantId, grantKind, retryOnly = false } = {}) {
       const entry = connectors.get(connector)?.tools.get(name) ?? (grantKind === 'assist' && connector === 'computer' ? optional.get(name) : undefined)
       // DivKit cards went with 0.10.23 (an Agent that still has the old list, DSH's assistant).
       if (!entry && name === 'show_card') throw new Error('show_card is gone: use link_canvas { device, card: "Markdown" | free: "HTML" | draw | text } to show something on this screen')
@@ -191,6 +191,14 @@ export function createConnectors({ exec = false, files = false, desktop: hasDesk
       if (!entry) throw new Error(`Unknown tool ${connector}/${name}`)
       // An Agent of an assistance draws here as a guest (canvas.js): under the rules for somebody else's screen.
       if (entry.own && grantId && !(grantKind === 'assist' && name === 'canvas')) throw new Error(`${name} is not available to this connection`)
+      // Recovery lookups must never invoke a path not protected by ToolRequests.
+      // In particular, canvas/notes, handoff/control and file-part operations
+      // have their own contracts, not this command result ledger.
+      if (retryOnly && (entry.own ||
+          (name === 'computer' && (args?.action === 'handoff' || args?.action === 'control')) ||
+          (name === 'files' && PART_ACTIONS.has(args?.action)))) {
+        throw Object.assign(new Error('The earlier request may have run; this operation has no retained recovery result. Verify before repeating.'), { code: 'REQUEST_RESULT_EXPIRED' })
+      }
       if (entry.own) return entry.own({ args: args ?? {}, options: { caller, signal, requestId } })
       if (name === 'computer' && !grantId && caller && (args?.action === 'handoff' || args?.action === 'control')) {
         const input = typeof args.args === 'string' ? JSON.parse(args.args) : args.args ?? {}
@@ -209,15 +217,18 @@ export function createConnectors({ exec = false, files = false, desktop: hasDesk
       if (DSH_ONLY.actions.includes(args?.action)) throw new Error(`${args.action} is not available on a linxiq computer`)
       if (Array.isArray(args?.steps) && args.steps.some(step => DSH_ONLY.stepFields.some(key => step && Object.hasOwn(step, key)))) throw new Error('Steps act by ref here; intents and visual clicks need a controller with a decision service')
       if (entry.tool === 'device_desktop' && desktopIntent(args)) throw new Error('Intents need a controller with a decision service; read the window and act by element_token or {role, name}')
-      // Someone from outside the account (an organization member, an assistance) may only retry its own request for
-      // this tool and grant: another's requestId reads nothing.
-      if (grantId) {
-        if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(requestId)) throw new Error('A requestId is required')
-        requestId = createHash('sha256').update(JSON.stringify([grantId, caller.deviceId, name, requestId])).digest('base64url')
+      // A receipt belongs to an authenticated controller (or a local caller)
+      // and grant, not to a physical transport connection. Bind ALL identities,
+      // including ordinary account peers. Tool and arguments are bound by the
+      // ledger, so reusing an ID for different input is an explicit conflict.
+      if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(requestId)) throw new Error('A requestId is required')
+      if ((caller || grantId) && (typeof caller?.deviceId !== 'string' || !caller.deviceId)) {
+        throw new Error('An authenticated caller identity is required')
       }
+      requestId = createHash('sha256').update(JSON.stringify([grantId ?? null, caller?.deviceId ?? null, requestId])).digest('base64url')
       const lifetime = entry.tool === 'device_desktop' ? screens.writeLifetime.signal : undefined
       const callSignal = lifetime && signal ? AbortSignal.any([signal, lifetime]) : lifetime ?? signal
-      return executor.run({ requestId, tool: entry.tool, arguments: args ?? {} }, callSignal)
+      return executor.run({ requestId, tool: entry.tool, arguments: args ?? {}, retryOnly }, callSignal)
     },
   }
 }

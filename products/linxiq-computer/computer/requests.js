@@ -5,7 +5,7 @@
  * inline with the result.
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { imageDimensions } from '../../../core/sdk/device/images.js'
 import { compactImage } from '../images.js'
 
@@ -15,6 +15,28 @@ const RESULT_TTL_MS = 120_000
 export const RESULT_LIMIT = 64
 /** A finished result is kept at least this long, even at capacity (a retry may still be on its way). */
 export const SETTLED_MIN_MS = 30_000
+/** A legacy caller may retry from a long recovery window. Remember that a
+ * result was accepted after evicting its bytes. Monotonic expiry is well beyond
+ * the automatic reconnect window. New callers use retryOnly, which never
+ * executes on a cache miss, even beyond this window. */
+export const REQUEST_HISTORY_MS = 30 * 60_000
+export const REQUEST_HISTORY_LIMIT = 65_536
+const fail = (code, message) => Object.assign(new Error(message), { code })
+const expired = () => fail('REQUEST_RESULT_EXPIRED',
+  'The earlier request may have run, but its result is unavailable. Verify what happened before deciding whether to run it again.')
+function fingerprint(tool, args) {
+  // JSON wire arguments may have differing object key order on retry.
+  // Sort keys, not array elements; no raw argument or hash is written to logs.
+  const canonical = (_key, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+      : value
+  return createHash('sha256').update(JSON.stringify([tool, args], canonical)).digest('hex')
+}
+function checkFingerprint(entry, signature) {
+  if (entry.signature !== signature) throw fail('REQUEST_ID_CONFLICT', 'A request ID was reused with a different tool or arguments.')
+}
+
 
 /** Capture one tool call's screenshots for an inline MCP response. */
 export function captureToolImages() {
@@ -38,35 +60,75 @@ export function captureToolImages() {
 }
 
 export class ToolRequests {
-  constructor() { this.definitions = new Map(); this.images = new AsyncLocalStorage(); this.results = new Map() }
+  constructor({ now = () => performance.now(), historyLimit = REQUEST_HISTORY_LIMIT } = {}) {
+    this.definitions = new Map()
+    this.images = new AsyncLocalStorage()
+    this.results = new Map()
+    this.expired = new Map()
+    this.now = now
+    this.historyLimit = Number.isSafeInteger(historyLimit) ? Math.max(1, Math.min(REQUEST_HISTORY_LIMIT, historyLimit)) : REQUEST_HISTORY_LIMIT
+  }
+
+  evict(id, entry, now) {
+    // Only completed results may be evicted. Reserve a tombstone instead of
+    // turning a missing result into permission to execute the old request.
+    this.results.delete(id)
+    this.expired.set(id, { signature: entry.signature, until: now + REQUEST_HISTORY_MS })
+  }
 
   /** The attachment service the tools see: the capture of the call being run. */
   attachments(fallback) { return this.images.getStore() ?? fallback }
 
   /** Run `tool` with `arguments` once for `requestId` → { text, images }. */
-  async run({ requestId, tool, arguments: args = {} }, signal) {
+  async run({ requestId, tool, arguments: args = {}, retryOnly = false }, signal) {
     if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(requestId)) throw new Error('A requestId is required')
     if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('arguments must be an object')
-    // In-flight requests never expire or get evicted: a duplicate would execute twice.
-    for (const [id, entry] of this.results) if (entry.settled && Date.now() - entry.at > RESULT_TTL_MS) this.results.delete(id)
+    const signature = fingerprint(tool, args), now = this.now()
+    // In-flight requests never expire or get evicted. Tombstones are ordered
+    // by insertion time, so sweeping old ones does not scan the full ledger.
+    for (const [id, entry] of this.expired) {
+      if (entry.until > now) break
+      this.expired.delete(id)
+    }
+    for (const [id, entry] of this.results) {
+      if (entry.settled && now - entry.at > RESULT_TTL_MS) this.evict(id, entry, now)
+    }
     const existing = this.results.get(requestId)
-    if (existing) return existing.promise
+    if (existing) {
+      checkFingerprint(existing, signature)
+      return existing.promise
+    }
+    const tombstone = this.expired.get(requestId)
+    if (tombstone) {
+      checkFingerprint(tombstone, signature)
+      throw expired()
+    }
+    // Negotiated recovery is lookup-only, not an implicit fresh submission.
+    if (retryOnly) throw expired()
     const definition = this.definitions.get(tool)
     if (!definition) throw new Error(`${tool} is not available on this computer`)
+    // The combined ledger is bounded. Never evict a live tombstone to admit a
+    // new operation; an expired result must not enable duplicate side effects.
+    if (this.results.size + this.expired.size >= this.historyLimit) {
+      throw fail('REQUEST_LEDGER_FULL', 'Too many recent requests; this new request was not started.')
+    }
     if (this.results.size >= RESULT_LIMIT) {
-      const old = [...this.results].filter(([, entry]) => entry.settled && Date.now() - entry.at >= SETTLED_MIN_MS).sort((a, b) => a[1].at - b[1].at)
-      for (const [id] of old) { if (this.results.size < RESULT_LIMIT) break; this.results.delete(id) }
+      const old = [...this.results].filter(([, entry]) => entry.settled && now - entry.at >= SETTLED_MIN_MS).sort((a, b) => a[1].at - b[1].at)
+      for (const [id, entry] of old) { if (this.results.size < RESULT_LIMIT) break; this.evict(id, entry, now) }
     }
     if (this.results.size >= RESULT_LIMIT) throw new Error('Too many requests are running or were just answered; this request was not started')
     const { images, attachments } = captureToolImages()
-    const entry = { at: Date.now(), settled: false, promise: null }
+    const entry = { at: now, settled: false, promise: null, signature }
     // Scheduled after registration, so even a synchronous throw stays deduplicated.
     entry.promise = Promise.resolve().then(() => {
+      if (signal?.aborted && (tool === 'device_exec' || tool === 'command')) {
+        throw Object.assign(fail('COMMAND_NOT_STARTED', 'The command was cancelled before execution started.'), { requestNotStarted: true })
+      }
       signal?.throwIfAborted()
       return this.images.run(attachments, () => definition.execute(args, { signal, callId: randomUUID() }))
     })
       .then(value => ({ text: value.text, images }))
-      .finally(() => { entry.settled = true; entry.at = Date.now() })
+      .finally(() => { entry.settled = true; entry.at = this.now() })
     this.results.set(requestId, entry)
     return entry.promise
   }
