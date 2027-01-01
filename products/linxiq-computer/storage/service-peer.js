@@ -8,15 +8,144 @@
  * - Live revocation: every host stream enters `service-gateway.js` via `gateway.peer()` so
  *   pausing, removing, or unsharing a service terminates active direct streams immediately.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createServer, request } from 'node:http'
 import { Duplex } from 'node:stream'
-import { createDirectTcpEndpoint, dialDirectTcpOffer } from '../direct-tcp.js'
+import { createDirectTcpEndpoint, DataChannelMuxSession, dialDirectTcpOffer, SKIP_VIRTUAL_IFACE } from '../direct-tcp.js'
+import { createNativeRtcWorkerPool } from '../native-rtc-worker.js'
 
 const P2P_CHUNK = 256 * 1024
+const P2P_DC_LABEL = 'linxiq-p2p'
+const P2P_DC_PROTOCOL = 'linxiq-mux-v2'
+const MAX_P2P_PEERS = 16
 const TCP_DIAL_TIMEOUT_MS = 280
+const PORT_FIRST = 18100, PORT_SPAN = 800
+const stablePortForHost = host => PORT_FIRST + (createHash('sha256').update(String(host).toLowerCase()).digest().readUInt32BE(0) % PORT_SPAN)
 const directMode = mode => mode === 'LAN' || mode === 'P2P'
 function denied() { throw Error('服务连接不再可用') }
+
+let weriftModPromise
+async function loadWerift() {
+  weriftModPromise ??= import('werift')
+  return weriftModPromise
+}
+
+function sanitizeStunUrls(raw) {
+  const list = typeof raw === 'function' ? raw() : raw
+  if (!Array.isArray(list)) return []
+  const out = []
+  for (const item of list) {
+    const s = String(item ?? '').trim()
+    if (/^stuns?:/i.test(s) && s.length <= 256 && !out.includes(s)) out.push(s)
+  }
+  return out
+}
+
+function wrapWeriftDc(rawDc) {
+  const listeners = { message: [], open: [], close: [] }
+  rawDc.onMessage?.subscribe?.(data => { for (const fn of listeners.message) fn(data) })
+  rawDc.stateChanged?.subscribe?.(st => {
+    const s = String(st)
+    if (s === 'open') for (const fn of listeners.open) fn()
+    if (s === 'closed' || s === 'closing') for (const fn of listeners.close) fn()
+  })
+  return {
+    label: rawDc.label,
+    protocol: rawDc.protocol,
+    get readyState() { return String(rawDc.readyState ?? 'open') },
+    get bufferedAmount() { return Number(rawDc.bufferedAmount ?? 0) },
+    send(payload) { rawDc.send(payload) },
+    close() { try { rawDc.close() } catch {} },
+    onMessage(fn) { listeners.message.push(fn) },
+    onOpen(fn) {
+      listeners.open.push(fn)
+      if (String(rawDc.readyState ?? '') === 'open') queueMicrotask(fn)
+    },
+    onClose(fn) { listeners.close.push(fn) },
+  }
+}
+
+async function createWeriftAnswerAdapter({ iceServers }) {
+  const { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate } = await loadWerift()
+  const pc = new RTCPeerConnection({ iceServers: iceServers.length ? [{ urls: iceServers }] : [], iceUseIpv4: true, iceUseIpv6: false })
+  return {
+    async acceptOfferAndCreateAnswer(sdp) {
+      await pc.setRemoteDescription(new RTCSessionDescription(sdp, 'offer'))
+      const ans = await pc.createAnswer()
+      await pc.setLocalDescription(ans)
+      return pc.localDescription?.sdp ?? ans.sdp
+    },
+    async addIceCandidate(candidate) {
+      if (!candidate) return
+      try { await pc.addIceCandidate(new RTCIceCandidate({ candidate, sdpMid: '0', sdpMLineIndex: 0 })) } catch {}
+    },
+    onIceCandidate(cb) { pc.onIceCandidate?.subscribe?.(c => { if (c?.candidate) cb(c.candidate) }) },
+    onConnectionStateChange(cb) {
+      pc.connectionStateChange?.subscribe?.(s => cb(String(s)))
+      pc.iceConnectionStateChange?.subscribe?.(s => { if (['failed', 'closed', 'disconnected'].includes(String(s))) cb(String(s)) })
+    },
+    onDataChannel(cb) { pc.onDataChannel?.subscribe?.(rawDc => cb(wrapWeriftDc(rawDc))) },
+    close() { try { pc.close() } catch {} },
+  }
+}
+
+async function createWeriftOfferAdapter({ iceServers, label, protocol }) {
+  const { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate } = await loadWerift()
+  const pc = new RTCPeerConnection({ iceServers: iceServers.length ? [{ urls: iceServers }] : [], iceUseIpv4: true, iceUseIpv6: false })
+  const dcListeners = []
+  const rawDc = pc.createDataChannel(label, { ordered: true, protocol })
+  const wrappedDc = wrapWeriftDc(rawDc)
+  wrappedDc.onOpen(() => { for (const fn of dcListeners) fn(wrappedDc) })
+  return {
+    async createOffer() {
+      const offer = await pc.createOffer()
+      await pc.setLocalDescription(offer)
+      return pc.localDescription?.sdp ?? offer.sdp
+    },
+    async setRemoteAnswer(sdp) {
+      await pc.setRemoteDescription(new RTCSessionDescription(sdp, 'answer'))
+    },
+    async addIceCandidate(candidate) {
+      if (!candidate) return
+      try { await pc.addIceCandidate(new RTCIceCandidate({ candidate, sdpMid: '0', sdpMLineIndex: 0 })) } catch {}
+    },
+    onIceCandidate(cb) { pc.onIceCandidate?.subscribe?.(c => { if (c?.candidate) cb(c.candidate) }) },
+    onConnectionStateChange(cb) {
+      pc.connectionStateChange?.subscribe?.(s => cb(String(s)))
+      pc.iceConnectionStateChange?.subscribe?.(s => { if (['failed', 'closed', 'disconnected'].includes(String(s))) cb(String(s)) })
+    },
+    onDataChannel(cb) {
+      dcListeners.push(cb)
+      if (wrappedDc.readyState === 'open') queueMicrotask(() => cb(wrappedDc))
+    },
+    close() { try { pc.close() } catch {} },
+  }
+}
+
+const isUsableP2pCandidate = raw => {
+  if (typeof raw !== 'string' || !raw || raw.length > 768) return false
+  const s = raw.replace(/^a=/, '')
+  if (!s.startsWith('candidate:')) return false
+  const fields = s.trim().split(/\s+/)
+  if (fields.length < 8 || fields[1] !== '1' || fields[2].toLowerCase() !== 'udp' || fields[6] !== 'typ') return false
+  const addr = fields[4]
+  if (addr === '127.0.0.1' || addr === '0.0.0.0' || addr.startsWith('169.254.') || addr.startsWith('198.18.')) return false
+  return true
+}
+
+/** Strict DNS Rebinding & public-web CSRF guard for loopback 127.0.0.1 service proxy entries. */
+export function isSafeLoopbackBrowserRequest(req, expectedPort) {
+  const allowedHosts = new Set([`127.0.0.1:${expectedPort}`, `localhost:${expectedPort}`])
+  const allowedOrigins = new Set([`http://127.0.0.1:${expectedPort}`, `http://localhost:${expectedPort}`])
+  const host = String(req.headers?.host ?? '').toLowerCase()
+  if (!allowedHosts.has(host)) return false
+  const sfs = String(req.headers?.['sec-fetch-site'] ?? '').toLowerCase()
+  if (sfs === 'cross-site' || sfs === 'same-site') return false
+  const origin = String(req.headers?.origin ?? '').toLowerCase()
+  if (origin && !allowedOrigins.has(origin)) return false
+  if (!req.url || !req.url.startsWith('/') || req.url.startsWith('//')) return false
+  return true
+}
 
 const waitReadable = socket => new Promise(resolve => {
   const done = () => { clearTimeout(timer); for (const event of ['readable', 'end', 'close']) socket.off(event, done); resolve() }
@@ -64,13 +193,102 @@ function attachPeerDuplex(meta, stream, { peer, user, lookup, open, device }) {
  *   - `direct_tcp_reverse`: host dials out to caller's ephemeral TCP offer (bypasses inbound Windows Firewall)
  *   - `probe` / `open` / `read` / `write` / `close`: P2P RPC stream fallback (256 KiB chunks)
  */
-export function servicePeerHost({ authorize, lookup, open, device, tcpEndpoint = createDirectTcpEndpoint(), allowLoopback = false }) {
+export function servicePeerHost({
+  authorize,
+  lookup,
+  open,
+  device,
+  tcpEndpoint = createDirectTcpEndpoint(),
+  iceServers = () => [],
+  useNativeWorker = true,
+  allowLoopback = false,
+}) {
   const sessions = new Map()
   const tcpSessions = new Set()
+  const p2pPeers = new Map()
+  const nativePool = useNativeWorker ? createNativeRtcWorkerPool() : null
+
+  const dropP2pPeer = id => {
+    const entry = p2pPeers.get(id)
+    if (!entry) return
+    p2pPeers.delete(id)
+    try { entry.mux?.close() } catch {}
+    try { entry.adapter?.close() } catch {}
+  }
 
   const handle = async function handle(data, peer) {
     if (peer.assist || peer.organization || peer.signal.aborted) denied()
     const op = data?.op
+
+    // Layer 2 WAN P2P Binary Multiplexed WebRTC DataChannel (replaces slow Base64 JSON RPC)
+    if (op === 'direct_p2p_offer') {
+      if (p2pPeers.size >= MAX_P2P_PEERS) denied()
+      const user = await authorize(peer, { directOnly: false })
+      const service = await lookup(String(data.host ?? '').toLowerCase())
+      const svcDevice = service?.device ?? service?.deviceId
+      if (!service || svcDevice !== device() || service.id !== data.service || !isAuthorizedUser(service, user) || peer.signal.aborted) denied()
+      if (typeof data.sdp !== 'string' || !data.sdp || data.sdp.length > 16_000) denied()
+
+      const stunUrls = sanitizeStunUrls(iceServers)
+      let adapter = null
+      if (nativePool?.available()) {
+        try { adapter = await nativePool.createPeerConnection({ iceServers: stunUrls }) } catch { adapter = null }
+      }
+      if (!adapter) adapter = await createWeriftAnswerAdapter({ iceServers: stunUrls })
+
+      const p2pId = randomUUID()
+      const entry = { id: p2pId, connection: peer.connectionId, adapter, mux: null }
+      p2pPeers.set(p2pId, entry)
+      const onAbort = () => dropP2pPeer(p2pId)
+      peer.signal.addEventListener('abort', onAbort, { once: true })
+
+      const gathered = []
+      adapter.onIceCandidate(cand => {
+        if (gathered.length < 16 && isUsableP2pCandidate(cand)) gathered.push(cand)
+      })
+      adapter.onConnectionStateChange(st => {
+        if (st === 'failed' || st === 'closed') {
+          peer.signal.removeEventListener('abort', onAbort)
+          dropP2pPeer(p2pId)
+        }
+      })
+      adapter.onDataChannel(dc => {
+        if (entry.mux || dc.label !== P2P_DC_LABEL || dc.protocol !== P2P_DC_PROTOCOL) {
+          try { dc.close() } catch {}
+          return
+        }
+        entry.mux = new DataChannelMuxSession(dc, {
+          role: 'server',
+          onStream: (meta, stream) => attachPeerDuplex(meta, stream, { peer, user, lookup, open, device }),
+          onClose: () => {
+            peer.signal.removeEventListener('abort', onAbort)
+            dropP2pPeer(p2pId)
+          },
+        })
+      })
+
+      try {
+        const answerSdp = await adapter.acceptOfferAndCreateAnswer(data.sdp)
+        for (const c of Array.isArray(data.candidates) ? data.candidates.slice(0, 16) : []) {
+          if (isUsableP2pCandidate(c)) await adapter.addIceCandidate(c)
+        }
+        await new Promise(resolve => { const t = setTimeout(resolve, 140); t.unref?.() })
+        return { id: p2pId, sdp: answerSdp, candidates: gathered }
+      } catch {
+        peer.signal.removeEventListener('abort', onAbort)
+        dropP2pPeer(p2pId)
+        denied()
+      }
+    }
+
+    if (op === 'direct_p2p_cand') {
+      const entry = p2pPeers.get(data.id)
+      if (!entry || entry.connection !== peer.connectionId) return {}
+      for (const c of Array.isArray(data.candidates) ? data.candidates.slice(0, 16) : []) {
+        if (isUsableP2pCandidate(c)) await entry.adapter.addIceCandidate(c)
+      }
+      return {}
+    }
 
     // LAN / Tailscale Encrypted TCP negotiation (allowed even while peer.mode is relay/LAN/P2P,
     // because two Tailscale/LAN hosts may negotiate TCP while their control WS is still on relay!).
@@ -166,6 +384,8 @@ export function servicePeerHost({ authorize, lookup, open, device, tcpEndpoint =
     sessions.clear()
     for (const s of [...tcpSessions]) s.close()
     tcpSessions.clear()
+    for (const id of [...p2pPeers.keys()]) dropP2pPeer(id)
+    try { nativePool?.close() } catch {}
     tcpEndpoint.close()
   }
   return handle
@@ -214,10 +434,121 @@ async function rpcP2pTunnel(client, service) {
  *   - `connectStream(service)` -> Duplex over LAN Encrypted TCP (forward or reverse-dial) or P2P, or null
  *   - `open(url)` -> local http://127.0.0.1:<port>/s/<id>/... direct browser proxy for desktop "打开服务"
  */
-export function directServices({ connect, lookup, enabled, device, tcpEndpoint = createDirectTcpEndpoint(), allowLoopback = false }) {
+export function directServices({
+  connect,
+  lookup,
+  enabled,
+  device,
+  tcpEndpoint = createDirectTcpEndpoint(),
+  iceServers = () => [],
+  useNativeWorker = true,
+  allowLoopback = false,
+}) {
   const entries = new Map()
   const tcpSessions = new Map() // deviceId -> { session, inflight }
+  const p2pSessions = new Map() // deviceId -> { session, adapter, inflight }
   const negativeTcpCache = new Map() // deviceId -> until ms (avoid re-probing unreachable WAN TCP every req)
+  const negativeP2pCache = new Map() // deviceId -> until ms
+  const nativePool = useNativeWorker ? createNativeRtcWorkerPool() : null
+
+  async function ensureP2pSession(deviceId, client, service) {
+    const existing = p2pSessions.get(deviceId)
+    if (existing?.session && !existing.session.closed) return existing.session
+    if (existing?.inflight) return existing.inflight
+    const negUntil = negativeP2pCache.get(deviceId) ?? 0
+    if (negUntil > Date.now()) return null
+
+    const inflight = (async () => {
+      let adapter = null
+      try {
+        const stunUrls = sanitizeStunUrls(iceServers)
+        if (nativePool?.available()) {
+          try {
+            adapter = await nativePool.createOfferPeerConnection({
+              iceServers: stunUrls,
+              label: P2P_DC_LABEL,
+              protocol: P2P_DC_PROTOCOL,
+            })
+          } catch { adapter = null }
+        }
+        if (!adapter) {
+          adapter = await createWeriftOfferAdapter({
+            iceServers: stunUrls,
+            label: P2P_DC_LABEL,
+            protocol: P2P_DC_PROTOCOL,
+          })
+        }
+
+        const localCands = []
+        let remotePeerId = null
+        let dcResolve, dcReject
+        const dcReady = new Promise((res, rej) => { dcResolve = res; dcReject = rej })
+        dcReady.catch(() => {})
+
+        adapter.onIceCandidate(cand => {
+          if (!isUsableP2pCandidate(cand)) return
+          if (remotePeerId) {
+            void client.rpc('service.direct', { op: 'direct_p2p_cand', id: remotePeerId, candidates: [cand] }, undefined, { timeoutMs: 2_000 }).catch(() => {})
+          } else if (localCands.length < 16) {
+            localCands.push(cand)
+          }
+        })
+        adapter.onConnectionStateChange(st => {
+          if (st === 'failed' || st === 'closed') {
+            dcReject(new Error('p2p connection failed'))
+            const cur = p2pSessions.get(deviceId)
+            if (cur?.adapter === adapter) p2pSessions.delete(deviceId)
+          }
+        })
+        adapter.onDataChannel(dc => {
+          if (dc.label === P2P_DC_LABEL) dcResolve(dc)
+        })
+
+        const offerSdp = await adapter.createOffer()
+        await new Promise(resolve => { const t = setTimeout(resolve, 180); t.unref?.() })
+
+        const reply = await client.rpc('service.direct', {
+          op: 'direct_p2p_offer',
+          service: service.id,
+          host: service.host,
+          sdp: offerSdp,
+          candidates: localCands,
+        }, undefined, { timeoutMs: 3_500 })
+        if (!reply?.sdp || !reply?.id) throw new Error('p2p offer rejected')
+        remotePeerId = reply.id
+        await adapter.setRemoteAnswer(reply.sdp)
+        for (const hc of Array.isArray(reply.candidates) ? reply.candidates : []) {
+          if (isUsableP2pCandidate(hc)) await adapter.addIceCandidate(hc)
+        }
+
+        let openTimer
+        const dc = await Promise.race([
+          dcReady,
+          new Promise((_, rej) => { openTimer = setTimeout(() => rej(new Error('p2p dc open timeout')), 3_000); openTimer.unref?.() }),
+        ]).finally(() => clearTimeout(openTimer))
+
+        const session = new DataChannelMuxSession(dc, {
+          role: 'client',
+          onClose: () => {
+            if (p2pSessions.get(deviceId)?.session === session) p2pSessions.delete(deviceId)
+            try { adapter?.close() } catch {}
+          },
+        })
+        p2pSessions.set(deviceId, { session, adapter })
+        return session
+      } catch {
+        try { adapter?.close() } catch {}
+        negativeP2pCache.set(deviceId, Date.now() + 25_000)
+        return null
+      } finally {
+        const cur = p2pSessions.get(deviceId)
+        if (cur?.inflight === inflight) p2pSessions.delete(deviceId)
+      }
+    })()
+
+    p2pSessions.set(deviceId, { inflight })
+    return inflight
+  }
 
   async function ensureTcpSession(deviceId, client, service) {
     const existing = tcpSessions.get(deviceId)
@@ -314,19 +645,31 @@ export function directServices({ connect, lookup, enabled, device, tcpEndpoint =
     const client = connected?.client
     if (!client) return null
 
-    // 1. Try LAN/Tailscale encrypted TCP fast-path (300–1000+ Mbps)
+    // 1. Try LAN/Tailscale encrypted TCP fast-path (300–1000+ Mbps, 0-RTT optimistic stream open)
     const tcpSess = await ensureTcpSession(targetDevice, client, service)
     if (tcpSess && !tcpSess.closed) {
       try {
-        const stream = await tcpSess.openStream({ service: service.id, host: service.host }, { timeoutMs: 2_500 })
+        const stream = await tcpSess.openStream({ service: service.id, host: service.host }, { timeoutMs: 2_500, optimistic: true })
         stream.setTimeout = () => stream
         return { stream, transport: 'lan-tcp', service }
       } catch {
-        // Fall through to P2P if stream open failed
+        // Fall through to WAN P2P if stream open failed
       }
     }
 
-    // 2. Try direct WAN P2P stream over AdaptiveTransport
+    // 2. Try dedicated WAN P2P binary multiplexed WebRTC DataChannel (30–100+ Mbps, zero Base64, 0-RTT open)
+    const p2pSess = await ensureP2pSession(targetDevice, client, service)
+    if (p2pSess && !p2pSess.closed) {
+      try {
+        const stream = await p2pSess.openStream({ service: service.id, host: service.host }, { timeoutMs: 2_500, optimistic: true })
+        stream.setTimeout = () => stream
+        return { stream, transport: 'p2p-rtc', service }
+      } catch {
+        // Fall through to legacy P2P RPC for older peer builds
+      }
+    }
+
+    // 3. Legacy fallback for older remote peers still on rpcP2pTunnel
     if (directMode(client.getStats().mode)) {
       try {
         const stream = await rpcP2pTunnel(client, service)
@@ -338,6 +681,26 @@ export function directServices({ connect, lookup, enabled, device, tcpEndpoint =
     return null
   }
 
+  /** Probes whether a direct Layer 2 path (LAN TCP or WAN P2P) is currently reachable to the target service. */
+  async function ensureConnected(serviceOrHost) {
+    if (!enabled()) return null
+    const service = typeof serviceOrHost === 'string'
+      ? await lookup(serviceOrHost.toLowerCase()).catch(() => null)
+      : (serviceOrHost?.id && (serviceOrHost.device || serviceOrHost.deviceId) ? serviceOrHost : await lookup(String(serviceOrHost?.host ?? '').toLowerCase()).catch(() => null))
+    const targetDevice = service?.device ?? service?.deviceId
+    if (!service || !targetDevice || targetDevice === device()) return null
+    if (service.status === 'paused' || service.status === 'paused_by_plan') return null
+    const connected = await connect(targetDevice).catch(() => null)
+    const client = connected?.client
+    if (!client) return null
+    const tcpSess = await ensureTcpSession(targetDevice, client, service)
+    if (tcpSess && !tcpSess.closed) return { transport: 'lan-tcp', service }
+    const p2pSess = await ensureP2pSession(targetDevice, client, service)
+    if (p2pSess && !p2pSess.closed) return { transport: 'p2p-rtc', service }
+    if (directMode(client.getStats().mode)) return { transport: 'p2p', service }
+    return null
+  }
+
   async function open(url) {
     const target = new URL(url)
     if (!enabled() || target.protocol !== 'https:') return
@@ -345,35 +708,33 @@ export function directServices({ connect, lookup, enabled, device, tcpEndpoint =
     const targetDevice = service?.device ?? service?.deviceId
     if (!service || !targetDevice || targetDevice === device()) return
 
-    // Probe whether direct path (LAN TCP or P2P) is actually reachable before launching local proxy
-    const probe = await connectStream(service)
+    // Probe whether direct path (LAN TCP or WAN P2P) is actually reachable before launching local proxy
+    const probe = await ensureConnected(service)
     if (!probe) return
-    probe.stream.destroy()
 
-    const prefix = '/s/' + encodeURIComponent(service.id)
     let entry = entries.get(service.id)
     if (!entry) {
       const sockets = new Set()
+      let boundPort = 0
       const forward = async (req, res, head) => {
         const upgrade = !!head
-        const fail = () => { if (upgrade || res.headersSent) res.destroy(); else { res.writeHead(502); res.end() } }
+        const fail = (status = 502) => {
+          if (upgrade || res.headersSent) res.destroy()
+          else { res.writeHead(status); res.end() }
+        }
         try {
-          if (!enabled() || req.headers.host !== new URL(entry.base).host ||
-              req.headers.origin && req.headers.origin !== entry.base ||
-              ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site']) ||
-              !req.url.startsWith('/') || req.url.startsWith('//') ||
-              req.url.startsWith('/s/') && !req.url.startsWith(prefix + '/')) return fail()
-          const path = req.url.startsWith(prefix + '/') ? req.url.slice(prefix.length) : req.url
+          if (!enabled() || !isSafeLoopbackBrowserRequest(req, boundPort)) return fail(403)
+          const path = req.url
           const directConn = await connectStream(service)
-          if (!directConn) return fail()
+          if (!directConn) return fail(502)
           const { stream } = directConn
-          if (res.destroyed || !enabled()) { stream.destroy(); return fail() }
+          if (res.destroyed || !enabled()) { stream.destroy(); return fail(502) }
           const headers = { ...req.headers, host: service.host, connection: upgrade ? 'Upgrade' : 'close' }
           for (const k of Object.keys(headers)) if (/^(linxiq-|cf-|proxy-|x-forwarded-|forwarded$|transfer-encoding$|keep-alive$)/i.test(k)) delete headers[k]
           if (headers.origin) headers.origin = 'https://' + service.host
           if (headers.referer) headers.referer = 'https://' + service.host + path
           const upstream = request({ method: req.method, path, headers, createConnection: () => stream }, answer => {
-            if (upgrade) { answer.destroy(); return fail() }
+            if (upgrade) { answer.destroy(); return fail(502) }
             const reply = { ...answer.headers }
             delete reply.connection
             const location = reply.location
@@ -390,31 +751,56 @@ export function directServices({ connect, lookup, enabled, device, tcpEndpoint =
             other.on('close', () => res.destroy())
             res.pipe(other); other.pipe(res)
           })
-          upstream.on('error', fail)
+          upstream.on('error', () => fail(502))
           res.on('close', () => { stream.destroy(); upstream.destroy() })
           res.on('error', () => stream.destroy())
           req.pipe(upstream)
-        } catch { fail() }
+        } catch { fail(502) }
       }
       const server = createServer((req, res) => forward(req, res))
+      server.requestTimeout = 0
+      server.headersTimeout = 0
       server.on('upgrade', forward)
       server.on('connection', s => { try { s.setNoDelay(true) } catch {}; sockets.add(s); s.on('close', () => sockets.delete(s)) })
-      await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
-      entry = { base: 'http://127.0.0.1:' + server.address().port, close() { server.close(); for (const s of sockets) s.destroy() } }
+      // Deterministic dedicated port per service for stable bookmarks/cookies & strict Origin isolation (fallback to ephemeral if busy).
+      const preferredPort = stablePortForHost(service.host)
+      await new Promise((resolve, reject) => {
+        const tryListen = port => {
+          server.once('error', err => {
+            if (port !== 0 && ['EADDRINUSE', 'EACCES'].includes(err.code)) tryListen(0)
+            else reject(err)
+          })
+          server.listen(port, '127.0.0.1', () => {
+            server.removeAllListeners('error')
+            resolve()
+          })
+        }
+        tryListen(preferredPort)
+      })
+      boundPort = server.address().port
+      entry = { base: 'http://127.0.0.1:' + boundPort, close() { server.close(); for (const s of sockets) s.destroy() } }
       entries.set(service.id, entry)
     }
-    return entry.base + prefix + target.pathname + target.search + target.hash
+    return entry.base + target.pathname + target.search + target.hash
   }
 
   return {
     open,
     connectStream,
+    ensureConnected,
     close() {
       for (const e of entries.values()) e.close()
       entries.clear()
       for (const item of tcpSessions.values()) item.session?.close()
       tcpSessions.clear()
+      for (const item of p2pSessions.values()) {
+        try { item.session?.close() } catch {}
+        try { item.adapter?.close() } catch {}
+      }
+      p2pSessions.clear()
+      try { nativePool?.close() } catch {}
       negativeTcpCache.clear()
+      negativeP2pCache.clear()
       tcpEndpoint.close()
     },
   }

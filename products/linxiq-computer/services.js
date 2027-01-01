@@ -143,7 +143,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
         const found = remote.get(item.key)
         if (!found || (found.id !== id && item.id !== id)) continue
         return { id: found.id ?? id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), target: new URL(item.target), host: found.host, version: found.version,
-          directMode: found.directMode ?? 'opt_in', directPaths: found.directPaths ?? [],
+          directMode: found.directMode ?? 'auto_sw', directPaths: found.directPaths ?? [],
           active: found.status === 'active' && (found.localPort === undefined || item.localPort === undefined || found.localPort === item.localPort) }
       }
       if (!remote.size && items.some(item => item.id === id)) void syncFromServer()
@@ -232,7 +232,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
         localPort: item.localPort,
         url: item.url,
         version: item.version ?? 1,
-        directMode: 'opt_in',
+        directMode: 'auto_sw',
         directPaths: [],
         status: item.paused ? 'paused' : 'active',
         paused: Boolean(item.paused),
@@ -614,6 +614,39 @@ export function createServices({ home, direct, server, account, token, deviceId:
       if (!accountHosts.hosts.has(address.host.toLowerCase())) return undefined
       const local = direct && await direct(address.href).catch(()=>undefined)
       return local ?? this.openLink(address.href)
+    },
+    /** Self-hosted STUN servers learned from GET /api/v1/site for Layer 2 WAN P2P & Layer 3 browser direct. */
+    stunServers() {
+      load()
+      return Array.isArray(publisher?.stunServers) ? publisher.stunServers : []
+    },
+    /** Public service subdomain suffix (e.g. `.dev-app.linxiq.com`). */
+    hostSuffix() {
+      load()
+      return publisher?.hostSuffix
+    },
+    /** Resolves an active service published by THIS computer by its public host (for 0ms loopback fast-path). */
+    resolveLocal(host) {
+      load()
+      const wanted = String(host ?? '').toLowerCase()
+      if (!wanted) return undefined
+      for (const item of items) {
+        const found = remote.get(item.key)
+        const itemHost = String(found?.host ?? item.host ?? '').toLowerCase()
+        if (!itemHost || itemHost !== wanted) continue
+        const active = found ? found.status === 'active' : !item.paused
+        return {
+          id: found?.id ?? item.id,
+          name: item.name,
+          host: itemHost,
+          target: item.target,
+          localPort: found?.localPort ?? item.localPort,
+          version: found?.version ?? item.version ?? 1,
+          hasAuthorization: Boolean(item.authorization),
+          active,
+        }
+      }
+      return undefined
     },
     list() {
       load()

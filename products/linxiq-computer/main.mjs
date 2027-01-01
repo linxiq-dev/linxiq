@@ -2034,7 +2034,7 @@ async function start() {
       return !peerGrant(peer) && !agentScopes.limited(peer.deviceId) &&
         agentScopes.allows(peer.deviceId,ability)
     },
-    open: url => openInBrowser(url), service: services.peer,
+    open: url => openInBrowser(url), service: services.peer, iceServers: () => services.stunServers(),
     openFolder: path => openInBrowser(pathToFileURL(path).href),
   })
   control.storage = async params => {
@@ -2234,7 +2234,10 @@ async function start() {
     getMcpPort: () => mcpGateway?.port ?? null,
     getPluginHost: () => plugins,
     getDriveEngine: () => storage,
-    openExternalUrl: async url => { openInBrowser(url) },
+    openExternalUrl: async url => {
+      const fast = await serviceAccess?.openSmart?.(url, { localServices: services }).catch(() => null)
+      openInBrowser(fast || url)
+    },
     apiRequest: async ({ method, path, body }) => {
       const scope = vaultScope()
       scope.check()

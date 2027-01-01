@@ -14,7 +14,7 @@ import { directServices, servicePeerHost } from './service-peer.js'
 import { createDirectFileHost } from '../file-copy.js'
 import { startProvider } from './native.js'
 
-export function sharedStorage({home,server,token,enabled,online=()=>true,files,controller,device,check,open,openFolder,service,system=false}) {
+export function sharedStorage({home,server,token,enabled,online=()=>true,files,controller,device,check,open,openFolder,service,iceServers=()=>[],system=false}) {
   let session,opening,lifetime
   const listeners=new Set()
   const emitUpdate=()=>{ for (const fn of listeners) try { fn() } catch {} }
@@ -64,7 +64,7 @@ export function sharedStorage({home,server,token,enabled,online=()=>true,files,c
     }
     return api('service', { host: wanted })
   }
-  const direct=directServices({connect,lookup,device,enabled})
+  const direct=directServices({connect,lookup,device,enabled,iceServers})
   const trusted=new Map()
   async function authorize(peer,ability,{directOnly=true}={}) {
     if (!enabled() || (directOnly && !['LAN','P2P'].includes(peer.mode)) || peer.organization || peer.assist || peer.signal.aborted ||
@@ -94,7 +94,7 @@ export function sharedStorage({home,server,token,enabled,online=()=>true,files,c
     }
     return verified.user
   }
-  const handleService=servicePeerHost({lookup,device,open:service,authorize:(peer,opts)=>authorize(peer,'services',opts)})
+  const handleService=servicePeerHost({lookup,device,open:service,iceServers,authorize:(peer,opts)=>authorize(peer,'services',opts)})
   const handleDirectFile=createDirectFileHost({ allowed: peer => enabled() && files() && !peer.assist && !peer.organization && check(peer, 'files') })
   async function subscribe(engine,signal) {
     while(!signal.aborted) {

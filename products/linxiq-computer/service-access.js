@@ -21,6 +21,7 @@ import { request as httpsRequest } from 'node:https'
 import { connect as tlsConnect } from 'node:tls'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
+import { isSafeLoopbackBrowserRequest } from './storage/service-peer.js'
 
 const LIST_TTL_MS = 60_000
 const MAX_CALL_BODY_BYTES = 65_536
@@ -372,31 +373,63 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
     return out
   }
 
-  /** One local entry: http://127.0.0.1:<port> → https://<host>, the DeviceToken added by this linxiq. */
-  function listen(entry) {
-    const failed = (res, error) => {
+  /** One local entry: http://127.0.0.1:<port> → direct (local/LAN TCP/WAN P2P) or https://<host>, strictly guarded against DNS Rebinding & CSRF. */
+  function listen(entry, { localServices } = {}) {
+    let boundPort = entry.port || 0
+    const failed = (res, error, status = 502) => {
       if (res.headersSent) { res.destroy(); return }
-      res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ error: { code: error.code ?? 'SERVICE_UNREACHABLE', message: error.message } }))
+    }
+    const rewriteOriginHeaders = (headers, reqPath) => {
+      const localOrigin = `http://127.0.0.1:${boundPort}`
+      const remoteOrigin = `https://${entry.host}`
+      if (headers.origin && String(headers.origin).toLowerCase() === localOrigin) headers.origin = remoteOrigin
+      if (typeof headers.referer === 'string' && headers.referer.toLowerCase().startsWith(localOrigin + '/')) {
+        headers.referer = remoteOrigin + headers.referer.slice(localOrigin.length)
+      }
+      return headers
+    }
+    const rewriteReplyLocation = replyHeaders => {
+      const loc = replyHeaders.location
+      if (typeof loc === 'string' && loc.startsWith(`https://${entry.host}/`)) {
+        replyHeaders.location = loc.slice(`https://${entry.host}`.length)
+      }
+      return replyHeaders
+    }
+    const openLocalDirectStream = () => {
+      if (!localServices?.resolveLocal || !localServices?.peer) return null
+      const local = localServices.resolveLocal(entry.host)
+      if (!local?.active || !local.id) return null
+      try {
+        const stream = localServices.peer({ id: local.id, host: local.host, version: local.version, user: account() || 'local-owner' }, 'local')
+        stream.setTimeout = () => stream
+        return { stream, transport: 'local' }
+      } catch { return null }
     }
     async function route(req) {
       const access = (await tokenFor(entry.host, entry.actor)).token
       const parsed = new URL('https://' + entry.host)
       const port = Number(parsed.port || 443)
-      return { address: { host: parsed.hostname, port, servername: parsed.hostname }, headers: outgoing(req.headers, parsed.host, access), path: req.url }
+      return { address: { host: parsed.hostname, port, servername: parsed.hostname }, headers: rewriteOriginHeaders(outgoing(req.headers, parsed.host, access), req.url), path: req.url }
     }
     const proxy = createServer(async (req, res) => {
-      // Layer 2: try direct LAN Encrypted TCP / P2P stream BEFORE forwarding request body
-      // (never replays non-idempotent writes across transports once a path is chosen).
-      const directConn = await tryDirectStream(entry.host)
+      if (!isSafeLoopbackBrowserRequest(req, boundPort)) {
+        failed(res, { code: 'FORBIDDEN', message: 'Rejected non-loopback Host/Origin/cross-site request.' }, 403)
+        return
+      }
+      // Path 1: Same-machine loopback gateway fast-path (<0.5ms); Path 2: LAN Encrypted TCP / WAN P2P binary stream.
+      // Route is locked BEFORE forwarding request body (never replays non-idempotent writes across transports).
+      const directConn = openLocalDirectStream() ?? await tryDirectStream(entry.host)
       if (directConn?.stream) {
         const { stream } = directConn
-        const headers = outgoing(req.headers, entry.host, null)
+        const headers = rewriteOriginHeaders(outgoing(req.headers, entry.host, null), req.url)
         headers.connection = 'close'
         const out = localRequest({ method: req.method, path: req.url, headers, createConnection: () => stream }, answer => {
           const replyHeaders = { ...answer.headers }
           delete replyHeaders.connection; delete replyHeaders['keep-alive']; delete replyHeaders['transfer-encoding']
-          res.writeHead(answer.statusCode ?? 502, replyHeaders)
+          res.writeHead(answer.statusCode ?? 502, rewriteReplyLocation(replyHeaders))
+          if (answer.headers['content-length'] === undefined) res.flushHeaders()
           answer.pipe(res)
         })
         out.on('error', error => { stream.destroy(); failed(res, error) })
@@ -409,18 +442,26 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
       const out = upstream.request({ ...via.address, method: req.method, path: via.path, headers: via.headers }, answer => {
         const headers = { ...answer.headers }
         delete headers.connection; delete headers['keep-alive']; delete headers['transfer-encoding']
-        res.writeHead(answer.statusCode ?? 502, headers)
+        res.writeHead(answer.statusCode ?? 502, rewriteReplyLocation(headers))
+        if (answer.headers['content-length'] === undefined) res.flushHeaders()
         answer.pipe(res)
       })
       out.on('error', error => failed(res, error))
       res.on('close', () => out.destroy())
       req.pipe(out)
     })
+    proxy.requestTimeout = 0
+    proxy.headersTimeout = 0
+    proxy.on('connection', s => { try { s.setNoDelay(true) } catch {} })
     proxy.on('upgrade', async (req, socket, head) => {
-      const directConn = await tryDirectStream(entry.host)
+      if (!isSafeLoopbackBrowserRequest(req, boundPort)) {
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+        return
+      }
+      const directConn = openLocalDirectStream() ?? await tryDirectStream(entry.host)
       if (directConn?.stream) {
         const remote = directConn.stream
-        const headers = { ...outgoing(req.headers, entry.host, null), connection: 'Upgrade', upgrade: req.headers.upgrade }
+        const headers = { ...rewriteOriginHeaders(outgoing(req.headers, entry.host, null), req.url), connection: 'Upgrade', upgrade: req.headers.upgrade }
         remote.write(`${req.method} ${req.url} HTTP/1.1\r\n${Object.entries(headers).map(([name, value]) => `${name}: ${value}`).join('\r\n')}\r\n\r\n`)
         if (head?.length) remote.write(head)
         remote.pipe(socket); socket.pipe(remote)
@@ -442,7 +483,12 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
     })
     return new Promise((resolve, reject) => {
       proxy.once('error', reject)
-      proxy.listen(entry.port, '127.0.0.1', () => { proxy.off('error', reject); proxy.on('error', error => log(`service entry ${entry.host}: ${error.message}`)); resolve(proxy) })
+      proxy.listen(entry.port, '127.0.0.1', () => {
+        boundPort = proxy.address().port
+        proxy.off('error', reject)
+        proxy.on('error', error => log(`service entry ${entry.host}: ${error.message}`))
+        resolve(proxy)
+      })
     })
   }
 
@@ -456,6 +502,78 @@ export function createServiceAccess({ home, direct, server, account, token, fetc
   return {
     resolve,
     invalidate() { catalog = undefined },
+    /**
+     * Transparent fastest-path opener for desktop "打开" clicks:
+     *   1. Service hosted by THIS computer -> 0ms direct http://127.0.0.1:<localPort> (or local gateway loopback if it has private authorization)
+     *   2. Service hosted by another computer reachable via LAN Encrypted TCP or WAN P2P -> stable http://127.0.0.1:<stablePort> (zero /s/<id> prefix, strict Host/Origin/CSRF guard)
+     *   3. Non-service URL or strict WAN relay-only -> returns null (caller opens the original https:// URL seamlessly)
+     */
+    async openSmart(targetUrl, { localServices } = {}) {
+      let parsed
+      try { parsed = new URL(String(targetUrl)) } catch { return null }
+      if (parsed.protocol !== 'https:' || !parsed.host) return null
+      const host = parsed.host.toLowerCase()
+      const suffix = `${parsed.pathname || '/'}${parsed.search || ''}${parsed.hash || ''}`
+
+      // Fast-reject URLs that obviously don't match our service subdomain suffix (0.01ms).
+      const hostSuffix = localServices?.hostSuffix?.()
+      if (hostSuffix && !host.endsWith(String(hostSuffix).toLowerCase())) {
+        if (!localServices?.resolveLocal?.(host)) return null
+      }
+
+      // 1. Same-machine loopback short-circuit (<0.5ms, physical 127.0.0.1 speed).
+      const local = localServices?.resolveLocal?.(host)
+      if (local?.active && local.target) {
+        try {
+          const target = new URL(local.target)
+          const isLoopback = /^(?:127\.|localhost$|\[::1\]$)/i.test(target.hostname)
+          if (!local.hasAuthorization && isLoopback && target.protocol === 'http:') {
+            return `${target.origin}${suffix}`
+          }
+          // Service has local secret authorization or non-loopback target: expose via stable local gateway loopback.
+          let item = ephemeral.get(host)
+          if (!item) {
+            const preferred = stablePort(host)
+            const proxy = await listen({ host, port: preferred, name: local.name }, { localServices })
+              .catch(() => listen({ host, port: 0, name: local.name }, { localServices }))
+            const port = proxy.address()?.port ?? 0
+            if (!port) { proxy.close(); return null }
+            item = { proxy, port, timer: null }
+            ephemeral.set(host, item)
+          }
+          return `http://127.0.0.1:${item.port}${suffix}`
+        } catch { /* fall through */ }
+      }
+
+      // 2. Remote account/team device: probe Layer 2 LAN Encrypted TCP / WAN P2P Binary Mux.
+      const list = await services().catch(() => [])
+      const found = list.find(item => item.host === host && item.status === 'active')
+      if (!found) return null
+
+      // If user already has a persistent local entry open, reuse it immediately.
+      load()
+      const saved = entries.find(item => item.host === host)
+      if (saved && listening.has(host)) return `http://127.0.0.1:${saved.port}${suffix}`
+
+      const probeFn = direct?.ensureConnected
+      if (typeof probeFn !== 'function') return null
+      const ready = await probeFn(found).catch(() => null)
+      if (!ready) return null
+
+      let item = ephemeral.get(host)
+      if (!item) {
+        const preferred = stablePort(host)
+        const proxy = await listen({ host, port: preferred, name: found.name })
+          .catch(() => listen({ host, port: 0, name: found.name }))
+        const port = proxy.address()?.port ?? 0
+        if (!port) { proxy.close(); return null }
+        item = { proxy, port, timer: null }
+        ephemeral.set(host, item)
+        log(`service smart-direct (${ready.transport}): http://127.0.0.1:${port} → https://${host}`)
+      }
+      if (item.timer) { clearTimeout(item.timer); item.timer = null }
+      return `http://127.0.0.1:${item.port}${suffix}`
+    },
     /**
      * Ephemeral loopback HTTP entry for `link_browser` opening an account service URL without
      * hitting `/app/service-enter` (which is blocked by LINXIQ_OWN_UI). Not persisted to disk.

@@ -56,7 +56,15 @@ privateV4.addSubnet('100.64.0.0', 10) // Tailscale / WireGuard CGNAT overlay
 const privateV6 = new BlockList()
 privateV6.addSubnet('fc00::', 7, 'ipv6')
 
-const SKIP_VIRTUAL_IFACE = /(?:^lo\d*$|vethernet|hyper-v|wsl|vmware|vbox|virtualbox|docker|br-|veth|clash|mihomo|npcap|teredo|isatap|bluetooth|蓝牙|awdl|llw)/i
+export const SKIP_VIRTUAL_IFACE = /(?:^lo\d*$|vethernet|hyper-v|wsl|vmware|vbox|virtualbox|docker|br-|veth|clash|mihomo|npcap|teredo|isatap|bluetooth|蓝牙|awdl|llw)/i
+
+/** Strip IPv4-mapped IPv6 prefix (`::ffff:192.168.1.10`) and zone id (`%eth0`) from a socket remoteAddress. */
+export function normalizeRemoteIp(raw) {
+  if (typeof raw !== 'string') return ''
+  let s = raw.trim().split('%', 1)[0]
+  if (s.startsWith('::ffff:') || s.startsWith('::FFFF:')) s = s.slice(7)
+  return s
+}
 
 /** Enumerate eligible private LAN & Tailscale IP addresses for direct TCP binding/advertising. */
 export function privateDirectAddresses(interfaces = networkInterfaces(), { includeLoopback = false } = {}) {
@@ -277,6 +285,8 @@ export class DirectMuxSession {
     }
     const duplex = new Duplex({
       highWaterMark: DIRECT_TCP_WINDOW,
+      allowHalfOpen: true,
+      autoDestroy: false,
       read() {
         if (state.pendingAck > 0 && !state.closed) {
           self.flushAck(state, true)
@@ -481,8 +491,12 @@ export class DirectMuxSession {
     }
   }
 
-  /** Open a new multiplexed encrypted binary stream carrying small JSON metadata. */
-  openStream(meta, { timeoutMs = 5_000 } = {}) {
+  /**
+   * Open a new multiplexed encrypted binary stream carrying small JSON metadata.
+   * When `optimistic: true` (default), returns the Duplex immediately after sending FRAME_OPEN
+   * (0-RTT pipelining over ordered TCP) instead of waiting 1 RTT for FRAME_OPEN_OK.
+   */
+  openStream(meta, { timeoutMs = 5_000, optimistic = true } = {}) {
     if (this.closed || this.socket.destroyed) return Promise.reject(new Error('Direct TCP session closed'))
     if (this.streams.size >= MAX_STREAMS) return Promise.reject(new Error('Direct TCP stream limit reached'))
     const rawMeta = Buffer.from(JSON.stringify(meta ?? {}), 'utf8')
@@ -490,6 +504,13 @@ export class DirectMuxSession {
     const id = this.nextId
     this.nextId += 2
     const state = this.createStreamEntry(id)
+    if (optimistic) {
+      if (!this.sendRawFrame(FRAME_OPEN, id, 0, rawMeta)) {
+        this.teardownStream(state, false)
+        return Promise.reject(new Error('Direct TCP write failed'))
+      }
+      return Promise.resolve(state.duplex)
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingOpen.delete(id)
@@ -557,6 +578,13 @@ export function createDirectTcpEndpoint({ addresses = opts => privateDirectAddre
   }
 
   function handleIncoming(socket) {
+    // Defense-in-depth: strictly reject any inbound TCP peer outside RFC1918 / Tailscale / ULA (or loopback in tests)
+    // BEFORE touching handshake buffers or unauthenticated connection slots.
+    const remoteIp = normalizeRemoteIp(socket.remoteAddress)
+    if (!isAllowedDirectAddress(remoteIp, { allowLoopback })) {
+      try { socket.destroy() } catch {}
+      return
+    }
     if (unauthCount >= MAX_UNAUTH_CONNS) {
       socket.destroy()
       return
@@ -748,4 +776,355 @@ export async function dialDirectTcpOffer(offer, { timeoutMs = 300, allowLoopback
     }
   })
   return settled
+}
+
+export const DIRECT_DC_CHUNK = 60 * 1024
+const DC_MUX_HIGH_WATER = 1024 * 1024
+
+/**
+ * Multiplexed sliding-window binary stream session over an already DTLS-encrypted, ordered
+ * WebRTC DataChannel (Layer 2 WAN P2P — replaces legacy Base64 JSON RPC with zero Base64,
+ * 2 MiB window, 60 KiB binary frames, coalesced ACKs, and 0-RTT optimistic stream open).
+ */
+export class DataChannelMuxSession {
+  constructor(dc, { role, onStream = null, onClose = null }) {
+    this.dc = dc
+    this.role = role // 'client' | 'server'
+    this.onStream = onStream
+    this.onClose = onClose
+    this.closed = false
+    this.nextId = role === 'client' ? 1 : 2
+    this.streams = new Map()
+    this.pendingOpen = new Map()
+    this.rrCursor = 0
+    this.flushTimer = null
+    this.lastActivity = Date.now()
+
+    dc.onMessage(raw => {
+      if (this.closed) return
+      let buf
+      if (Buffer.isBuffer(raw)) buf = raw
+      else if (raw instanceof ArrayBuffer) buf = Buffer.from(raw)
+      else if (ArrayBuffer.isView(raw)) buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
+      else return
+      if (buf.length < FRAME_HEADER_LEN) return
+      const payloadLen = buf.readUInt32BE(6)
+      if (payloadLen > DIRECT_DC_CHUNK || buf.length !== FRAME_HEADER_LEN + payloadLen) return
+      this.lastActivity = Date.now()
+      const type = buf[0]
+      const streamId = buf.readUInt32BE(1)
+      const payload = buf.subarray(FRAME_HEADER_LEN)
+      this.handleFrame(type, streamId, payload)
+    })
+    dc.onClose(() => this.close())
+  }
+
+  get activeStreams() {
+    return this.streams.size
+  }
+
+  sendRawFrame(type, streamId, flags, payload) {
+    if (this.closed || !this.dc || this.dc.readyState !== 'open') return false
+    const data = payload ? (Buffer.isBuffer(payload) ? payload : Buffer.from(payload)) : Buffer.alloc(0)
+    if (data.length > DIRECT_DC_CHUNK) return false
+    const wire = Buffer.allocUnsafe(FRAME_HEADER_LEN + data.length)
+    wire[0] = type
+    wire.writeUInt32BE(streamId >>> 0, 1)
+    wire[5] = flags & 0xff
+    wire.writeUInt32BE(data.length, 6)
+    if (data.length) data.copy(wire, FRAME_HEADER_LEN)
+    try {
+      this.dc.send(wire)
+      this.lastActivity = Date.now()
+      return true
+    } catch {
+      this.close()
+      return false
+    }
+  }
+
+  createStreamEntry(id) {
+    const self = this
+    const state = {
+      id,
+      sendCredit: DIRECT_TCP_WINDOW,
+      recvInFlight: 0,
+      pendingAck: 0,
+      outQueue: [],
+      outBytes: 0,
+      writeCb: null,
+      finalCb: null,
+      endedTx: false,
+      sentEnd: false,
+      endedRx: false,
+      closed: false,
+      duplex: null,
+    }
+    const duplex = new Duplex({
+      highWaterMark: DIRECT_TCP_WINDOW,
+      allowHalfOpen: true,
+      autoDestroy: false,
+      read() {
+        if (state.pendingAck > 0 && !state.closed) {
+          self.flushAck(state, true)
+        }
+      },
+      write(chunk, _enc, cb) {
+        if (state.closed || self.closed) return cb(new Error('P2P stream closed'))
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        if (!buf.length) return cb()
+        state.outQueue.push(buf)
+        state.outBytes += buf.length
+        self.flushAll()
+        if (state.outBytes >= DIRECT_TCP_WINDOW) {
+          state.writeCb = cb
+        } else {
+          cb()
+        }
+      },
+      final(cb) {
+        if (state.closed || self.closed) return cb()
+        state.endedTx = true
+        state.finalCb = cb
+        self.flushAll()
+      },
+      destroy(err, cb) {
+        const had = !state.closed
+        const cleanFinish = state.sentEnd && state.endedRx
+        self.teardownStream(state, had && !cleanFinish && !state.sentEnd)
+        cb(err)
+      },
+    })
+    state.duplex = duplex
+    this.streams.set(id, state)
+    return state
+  }
+
+  flushAck(state, force = false) {
+    if (state.closed || this.closed || state.pendingAck <= 0) return
+    if (!force && state.pendingAck < ACK_COALESCE_BYTES) return
+    const grant = state.pendingAck
+    state.pendingAck = 0
+    const buf = Buffer.allocUnsafe(4)
+    buf.writeUInt32BE(grant, 0)
+    this.sendRawFrame(FRAME_ACK, state.id, 0, buf)
+  }
+
+  teardownStream(state, notifyCancel) {
+    if (state.closed) return
+    state.closed = true
+    this.streams.delete(state.id)
+    const cb = state.writeCb
+    state.writeCb = null
+    if (cb) try { cb(new Error('P2P stream closed')) } catch {}
+    const fcb = state.finalCb
+    state.finalCb = null
+    if (fcb) try { fcb() } catch {}
+    state.outQueue.length = 0
+    state.outBytes = 0
+    if (notifyCancel && !this.closed) {
+      this.sendRawFrame(FRAME_CANCEL, state.id, 0, null)
+    }
+    if (!state.duplex.destroyed) {
+      state.duplex.destroy()
+    }
+  }
+
+  scheduleFlushRetry() {
+    if (this.flushTimer || this.closed) return
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null
+      this.flushAll()
+    }, 8)
+    this.flushTimer.unref?.()
+  }
+
+  flushAll() {
+    if (this.closed || !this.dc || this.dc.readyState !== 'open') return
+    const active = [...this.streams.values()].filter(s => !s.closed && (s.outQueue.length > 0 || s.endedTx))
+    if (!active.length) return
+
+    let progressed = true
+    while (progressed && !this.closed) {
+      progressed = false
+      if ((this.dc.bufferedAmount ?? 0) > DC_MUX_HIGH_WATER) {
+        this.scheduleFlushRetry()
+        return
+      }
+      const count = active.length
+      for (let i = 0; i < count; i++) {
+        const state = active[(this.rrCursor + i) % count]
+        if (state.closed) continue
+        if (state.outQueue.length > 0 && state.sendCredit > 0) {
+          const head = state.outQueue[0]
+          const take = Math.min(DIRECT_DC_CHUNK, state.sendCredit, head.length)
+          const slice = take === head.length ? state.outQueue.shift() : head.subarray(0, take)
+          if (take < head.length) state.outQueue[0] = head.subarray(take)
+          state.outBytes -= take
+          state.sendCredit -= take
+          if (!this.sendRawFrame(FRAME_DATA, state.id, 0, slice)) return
+          if (state.writeCb && state.outBytes < DIRECT_TCP_WINDOW / 2) {
+            const cb = state.writeCb
+            state.writeCb = null
+            cb()
+          }
+          this.rrCursor = (this.rrCursor + i + 1) % count
+          progressed = true
+          break
+        }
+        if (state.endedTx && !state.sentEnd && state.outQueue.length === 0) {
+          state.sentEnd = true
+          this.sendRawFrame(FRAME_END, state.id, 0, null)
+          const fcb = state.finalCb
+          state.finalCb = null
+          if (fcb) fcb()
+          if (state.endedRx) {
+            state.closed = true
+            this.streams.delete(state.id)
+          }
+        }
+      }
+    }
+  }
+
+  handleFrame(type, streamId, payload) {
+    if (type === FRAME_PING) {
+      this.sendRawFrame(FRAME_PONG, 0, 0, payload)
+      return
+    }
+    if (type === FRAME_PONG) return
+
+    if (type === FRAME_OPEN) {
+      if (!this.onStream || this.streams.size >= MAX_STREAMS || this.streams.has(streamId) || payload.length > MAX_META_BYTES) {
+        this.sendRawFrame(FRAME_CANCEL, streamId, 0, null)
+        return
+      }
+      let meta
+      try { meta = JSON.parse(payload.toString('utf8')) } catch {
+        this.sendRawFrame(FRAME_CANCEL, streamId, 0, null)
+        return
+      }
+      const state = this.createStreamEntry(streamId)
+      Promise.resolve(this.onStream(meta, state.duplex)).then(accepted => {
+        if (accepted === false || state.closed) {
+          this.teardownStream(state, true)
+          return
+        }
+        this.sendRawFrame(FRAME_OPEN_OK, streamId, 0, null)
+      }, () => {
+        this.teardownStream(state, true)
+      })
+      return
+    }
+
+    if (type === FRAME_OPEN_OK) {
+      const waiter = this.pendingOpen.get(streamId)
+      if (waiter) {
+        this.pendingOpen.delete(streamId)
+        clearTimeout(waiter.timer)
+        waiter.resolve(waiter.state.duplex)
+      }
+      return
+    }
+
+    const state = this.streams.get(streamId)
+    if (!state) {
+      const waiter = this.pendingOpen.get(streamId)
+      if (waiter && type === FRAME_CANCEL) {
+        this.pendingOpen.delete(streamId)
+        clearTimeout(waiter.timer)
+        waiter.reject(new Error('P2P stream rejected'))
+      }
+      return
+    }
+
+    if (type === FRAME_DATA) {
+      if (state.endedRx || state.recvInFlight + payload.length > DIRECT_TCP_WINDOW) {
+        this.teardownStream(state, true)
+        return
+      }
+      state.recvInFlight += payload.length
+      const wantMore = state.duplex.push(payload)
+      state.recvInFlight -= payload.length
+      state.pendingAck += payload.length
+      this.flushAck(state, wantMore && payload.length < DIRECT_DC_CHUNK)
+      return
+    }
+
+    if (type === FRAME_ACK) {
+      if (payload.length !== 4) { this.close(); return }
+      const grant = payload.readUInt32BE(0)
+      if (grant < 1 || state.sendCredit + grant > DIRECT_TCP_WINDOW) {
+        this.teardownStream(state, true)
+        return
+      }
+      state.sendCredit += grant
+      this.flushAll()
+      return
+    }
+
+    if (type === FRAME_END) {
+      state.endedRx = true
+      state.duplex.push(null)
+      return
+    }
+
+    if (type === FRAME_CANCEL) {
+      const waiter = this.pendingOpen.get(streamId)
+      if (waiter) {
+        this.pendingOpen.delete(streamId)
+        clearTimeout(waiter.timer)
+        waiter.reject(new Error('P2P stream cancelled'))
+      }
+      this.teardownStream(state, false)
+    }
+  }
+
+  openStream(meta, { timeoutMs = 5_000, optimistic = true } = {}) {
+    if (this.closed || !this.dc || this.dc.readyState !== 'open') return Promise.reject(new Error('P2P mux session closed'))
+    if (this.streams.size >= MAX_STREAMS) return Promise.reject(new Error('P2P stream limit reached'))
+    const rawMeta = Buffer.from(JSON.stringify(meta ?? {}), 'utf8')
+    if (rawMeta.length > MAX_META_BYTES) return Promise.reject(new Error('P2P stream metadata too large'))
+    const id = this.nextId
+    this.nextId += 2
+    const state = this.createStreamEntry(id)
+    if (optimistic) {
+      if (!this.sendRawFrame(FRAME_OPEN, id, 0, rawMeta)) {
+        this.teardownStream(state, false)
+        return Promise.reject(new Error('P2P send failed'))
+      }
+      return Promise.resolve(state.duplex)
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingOpen.delete(id)
+        this.teardownStream(state, true)
+        reject(new Error('P2P stream open timed out'))
+      }, timeoutMs)
+      timer.unref?.()
+      this.pendingOpen.set(id, { resolve, reject, timer, state })
+      if (!this.sendRawFrame(FRAME_OPEN, id, 0, rawMeta)) {
+        this.pendingOpen.delete(id)
+        clearTimeout(timer)
+        this.teardownStream(state, false)
+        reject(new Error('P2P send failed'))
+      }
+    })
+  }
+
+  close() {
+    if (this.closed) return
+    this.closed = true
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null }
+    for (const [id, waiter] of this.pendingOpen) {
+      clearTimeout(waiter.timer)
+      waiter.reject(new Error('P2P mux session closed'))
+      this.pendingOpen.delete(id)
+    }
+    for (const state of [...this.streams.values()]) {
+      this.teardownStream(state, false)
+    }
+    try { this.dc?.close() } catch {}
+    try { this.onClose?.() } catch {}
+  }
 }

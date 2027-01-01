@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
+use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::data_channel::RTCDataChannel;
@@ -24,6 +25,36 @@ const FRAME_BIN: u8 = 0x02;
 const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 const DC_LOW_WATER: usize = 256 * 1024;
 
+fn is_allowed_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == "lo" || (lower.starts_with("lo") && lower[2..].chars().all(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    const BLOCKED: &[&str] = &[
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "vmware",
+        "vbox",
+        "virtualbox",
+        "docker",
+        "br-",
+        "veth",
+        "clash",
+        "mihomo",
+        "npcap",
+        "teredo",
+        "isatap",
+        "bluetooth",
+        "awdl",
+        "llw",
+    ];
+    if BLOCKED.iter().any(|pat| lower.contains(pat)) || name.contains("蓝牙") {
+        return false;
+    }
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "t")]
 enum InMsg {
@@ -36,6 +67,22 @@ enum InMsg {
         #[serde(default, rename = "iceServers")]
         ice_servers: Vec<String>,
         offer: String,
+    },
+    #[serde(rename = "create_offer")]
+    CreateOffer {
+        req: u64,
+        peer: String,
+        #[serde(default, rename = "iceServers")]
+        ice_servers: Vec<String>,
+        label: String,
+        #[serde(default)]
+        protocol: String,
+    },
+    #[serde(rename = "set_answer")]
+    SetAnswer {
+        req: u64,
+        peer: String,
+        answer: String,
     },
     #[serde(rename = "cand")]
     Candidate { peer: String, candidate: String },
@@ -56,6 +103,10 @@ enum OutMsg {
     Pong { req: u64, version: u32 },
     #[serde(rename = "answer")]
     Answer { req: u64, peer: String, sdp: String },
+    #[serde(rename = "offer")]
+    Offer { req: u64, peer: String, sdp: String },
+    #[serde(rename = "ack")]
+    Ack { req: u64 },
     #[serde(rename = "ice")]
     Ice { peer: String, candidate: String },
     #[serde(rename = "state")]
@@ -190,15 +241,152 @@ async fn dc_write_loop(
     state.dc_txs.lock().await.remove(&dc_id);
 }
 
-async fn handle_create(
-    state: Arc<WorkerState>,
-    req: u64,
-    peer_id: String,
-    ice_servers: Vec<String>,
-    offer_sdp: String,
-) {
+async fn attach_dc_handlers(state: Arc<WorkerState>, pid: String, dc: Arc<RTCDataChannel>) {
+    let dc_id = state.next_dc.fetch_add(1, Ordering::Relaxed);
+    let label = dc.label().to_string();
+    let protocol = dc.protocol().to_string();
+    dc.set_buffered_amount_low_threshold(DC_LOW_WATER).await;
+
+    // Dedicated per-DataChannel FIFO writer preserves strict head -> chunks -> end ordering.
+    let (dc_tx, dc_rx) = mpsc::channel::<DcWriteCmd>(256);
+    state.dc_txs.lock().await.insert(dc_id, dc_tx);
+    if let Some(slot) = state.peers.lock().await.get_mut(&pid) {
+        slot.dc_ids.push(dc_id);
+    }
+    tokio::spawn(dc_write_loop(
+        state.clone(),
+        pid.clone(),
+        dc_id,
+        dc.clone(),
+        dc_rx,
+    ));
+
+    let opened_emitted = Arc::new(AtomicBool::new(false));
+    {
+        let st2 = state.clone();
+        let pid2 = pid.clone();
+        let label2 = label.clone();
+        let proto2 = protocol.clone();
+        let emitted = opened_emitted.clone();
+        dc.on_open(Box::new(move || {
+            let st2 = st2.clone();
+            let pid2 = pid2.clone();
+            let label2 = label2.clone();
+            let proto2 = proto2.clone();
+            let emitted = emitted.clone();
+            Box::pin(async move {
+                if !emitted.swap(true, Ordering::SeqCst) {
+                    st2.send_json_async(OutMsg::DcOpen {
+                        peer: pid2,
+                        dc: dc_id,
+                        label: label2,
+                        protocol: proto2,
+                    })
+                    .await;
+                }
+            })
+        }));
+    }
+
+    {
+        let st2 = state.clone();
+        let pid2 = pid.clone();
+        let label2 = label.clone();
+        let proto2 = protocol.clone();
+        let emitted = opened_emitted.clone();
+        dc.on_message(Box::new(move |msg: DataChannelMessage| {
+            let st2 = st2.clone();
+            let pid2 = pid2.clone();
+            let label2 = label2.clone();
+            let proto2 = proto2.clone();
+            let emitted = emitted.clone();
+            Box::pin(async move {
+                if !emitted.swap(true, Ordering::SeqCst) {
+                    st2.send_json_async(OutMsg::DcOpen {
+                        peer: pid2.clone(),
+                        dc: dc_id,
+                        label: label2,
+                        protocol: proto2,
+                    })
+                    .await;
+                }
+                if msg.is_string {
+                    if let Ok(text) = String::from_utf8(msg.data.to_vec()) {
+                        st2.send_json_async(OutMsg::DcText {
+                            peer: pid2,
+                            dc: dc_id,
+                            text,
+                        })
+                        .await;
+                    }
+                } else {
+                    let _ = st2
+                        .out_tx
+                        .send(OutFrame::Bin {
+                            dc: dc_id,
+                            data: msg.data,
+                        })
+                        .await;
+                }
+            })
+        }));
+    }
+
+    // Incoming DCEP DataChannels are frequently already Open when on_data_channel fires!
+    if dc.ready_state() == RTCDataChannelState::Open && !opened_emitted.swap(true, Ordering::SeqCst) {
+        state
+            .send_json_async(OutMsg::DcOpen {
+                peer: pid.clone(),
+                dc: dc_id,
+                label: label.clone(),
+                protocol: protocol.clone(),
+            })
+            .await;
+    }
+
+    {
+        let st2 = state.clone();
+        let pid2 = pid.clone();
+        let dc_ref = dc.clone();
+        dc.on_buffered_amount_low(Box::new(move || {
+            let st2 = st2.clone();
+            let pid2 = pid2.clone();
+            let dc_ref = dc_ref.clone();
+            Box::pin(async move {
+                let amount = dc_ref.buffered_amount().await;
+                st2.send_json_async(OutMsg::DcBuffered {
+                    peer: pid2,
+                    dc: dc_id,
+                    amount,
+                })
+                .await;
+            })
+        }))
+        .await;
+    }
+
+    {
+        let st2 = state.clone();
+        let pid2 = pid.clone();
+        dc.on_close(Box::new(move || {
+            let st2 = st2.clone();
+            let pid2 = pid2.clone();
+            Box::pin(async move {
+                st2.dc_txs.lock().await.remove(&dc_id);
+                st2.send_json_async(OutMsg::DcClose {
+                    peer: pid2,
+                    dc: dc_id,
+                })
+                .await;
+            })
+        }));
+    }
+}
+
+async fn new_configured_pc(ice_servers: Vec<String>) -> Result<Arc<RTCPeerConnection>, webrtc::Error> {
     let mut setting = SettingEngine::default();
     setting.set_network_types(vec![NetworkType::Udp4]);
+    setting.set_interface_filter(Box::new(|name| is_allowed_interface(&name)));
     let api = APIBuilder::new().with_setting_engine(setting).build();
 
     let mut cfg = RTCConfiguration::default();
@@ -208,9 +396,18 @@ async fn handle_create(
             ..Default::default()
         }];
     }
+    Ok(Arc::new(api.new_peer_connection(cfg).await?))
+}
 
-    let pc = match api.new_peer_connection(cfg).await {
-        Ok(pc) => Arc::new(pc),
+async fn handle_create(
+    state: Arc<WorkerState>,
+    req: u64,
+    peer_id: String,
+    ice_servers: Vec<String>,
+    offer_sdp: String,
+) {
+    let pc = match new_configured_pc(ice_servers).await {
+        Ok(pc) => pc,
         Err(err) => {
             state
                 .send_json_async(OutMsg::Err {
@@ -284,143 +481,7 @@ async fn handle_create(
             let st = st.clone();
             let pid = pid.clone();
             Box::pin(async move {
-                let dc_id = st.next_dc.fetch_add(1, Ordering::Relaxed);
-                let label = dc.label().to_string();
-                let protocol = dc.protocol().to_string();
-                dc.set_buffered_amount_low_threshold(DC_LOW_WATER).await;
-
-                // Dedicated per-DataChannel FIFO writer preserves strict head -> chunks -> end ordering.
-                let (dc_tx, dc_rx) = mpsc::channel::<DcWriteCmd>(256);
-                st.dc_txs.lock().await.insert(dc_id, dc_tx);
-                if let Some(slot) = st.peers.lock().await.get_mut(&pid) {
-                    slot.dc_ids.push(dc_id);
-                }
-                tokio::spawn(dc_write_loop(
-                    st.clone(),
-                    pid.clone(),
-                    dc_id,
-                    dc.clone(),
-                    dc_rx,
-                ));
-
-                let opened_emitted = Arc::new(AtomicBool::new(false));
-                {
-                    let st2 = st.clone();
-                    let pid2 = pid.clone();
-                    let label2 = label.clone();
-                    let proto2 = protocol.clone();
-                    let emitted = opened_emitted.clone();
-                    dc.on_open(Box::new(move || {
-                        let st2 = st2.clone();
-                        let pid2 = pid2.clone();
-                        let label2 = label2.clone();
-                        let proto2 = proto2.clone();
-                        let emitted = emitted.clone();
-                        Box::pin(async move {
-                            if !emitted.swap(true, Ordering::SeqCst) {
-                                st2.send_json_async(OutMsg::DcOpen {
-                                    peer: pid2,
-                                    dc: dc_id,
-                                    label: label2,
-                                    protocol: proto2,
-                                })
-                                .await;
-                            }
-                        })
-                    }));
-                }
-
-                {
-                    let st2 = st.clone();
-                    let pid2 = pid.clone();
-                    let label2 = label.clone();
-                    let proto2 = protocol.clone();
-                    let emitted = opened_emitted.clone();
-                    dc.on_message(Box::new(move |msg: DataChannelMessage| {
-                        let st2 = st2.clone();
-                        let pid2 = pid2.clone();
-                        let label2 = label2.clone();
-                        let proto2 = proto2.clone();
-                        let emitted = emitted.clone();
-                        Box::pin(async move {
-                            if !emitted.swap(true, Ordering::SeqCst) {
-                                st2.send_json_async(OutMsg::DcOpen {
-                                    peer: pid2.clone(),
-                                    dc: dc_id,
-                                    label: label2,
-                                    protocol: proto2,
-                                })
-                                .await;
-                            }
-                            if msg.is_string {
-                                if let Ok(text) = String::from_utf8(msg.data.to_vec()) {
-                                    st2.send_json_async(OutMsg::DcText {
-                                        peer: pid2,
-                                        dc: dc_id,
-                                        text,
-                                    })
-                                    .await;
-                                }
-                            } else {
-                                let _ = st2
-                                    .out_tx
-                                    .send(OutFrame::Bin {
-                                        dc: dc_id,
-                                        data: msg.data,
-                                    })
-                                    .await;
-                            }
-                        })
-                    }));
-                }
-
-                // Incoming DCEP DataChannels are frequently already Open when on_data_channel fires!
-                if dc.ready_state() == RTCDataChannelState::Open && !opened_emitted.swap(true, Ordering::SeqCst) {
-                    st.send_json_async(OutMsg::DcOpen {
-                        peer: pid.clone(),
-                        dc: dc_id,
-                        label: label.clone(),
-                        protocol: protocol.clone(),
-                    })
-                    .await;
-                }
-
-                {
-                    let st2 = st.clone();
-                    let pid2 = pid.clone();
-                    let dc_ref = dc.clone();
-                    dc.on_buffered_amount_low(Box::new(move || {
-                        let st2 = st2.clone();
-                        let pid2 = pid2.clone();
-                        let dc_ref = dc_ref.clone();
-                        Box::pin(async move {
-                            let amount = dc_ref.buffered_amount().await;
-                            st2.send_json_async(OutMsg::DcBuffered {
-                                peer: pid2,
-                                dc: dc_id,
-                                amount,
-                            })
-                            .await;
-                        })
-                    })).await;
-                }
-
-                {
-                    let st2 = st.clone();
-                    let pid2 = pid.clone();
-                    dc.on_close(Box::new(move || {
-                        let st2 = st2.clone();
-                        let pid2 = pid2.clone();
-                        Box::pin(async move {
-                            st2.dc_txs.lock().await.remove(&dc_id);
-                            st2.send_json_async(OutMsg::DcClose {
-                                peer: pid2,
-                                dc: dc_id,
-                            })
-                            .await;
-                        })
-                    }));
-                }
+                attach_dc_handlers(st, pid, dc).await;
             })
         }));
     }
@@ -489,6 +550,181 @@ async fn handle_create(
             sdp: final_sdp,
         })
         .await;
+}
+
+async fn handle_create_offer(
+    state: Arc<WorkerState>,
+    req: u64,
+    peer_id: String,
+    ice_servers: Vec<String>,
+    label: String,
+    protocol: String,
+) {
+    let pc = match new_configured_pc(ice_servers).await {
+        Ok(pc) => pc,
+        Err(err) => {
+            state
+                .send_json_async(OutMsg::Err {
+                    req: Some(req),
+                    peer: Some(peer_id),
+                    message: format!("new_peer_connection: {err}"),
+                })
+                .await;
+            return;
+        }
+    };
+
+    state.close_peer(&peer_id).await;
+    state.peers.lock().await.insert(
+        peer_id.clone(),
+        PeerSlot {
+            pc: pc.clone(),
+            dc_ids: Vec::new(),
+        },
+    );
+
+    {
+        let st = state.clone();
+        let pid = peer_id.clone();
+        pc.on_ice_candidate(Box::new(move |cand| {
+            let st = st.clone();
+            let pid = pid.clone();
+            Box::pin(async move {
+                if let Some(c) = cand {
+                    if let Ok(init) = c.to_json() {
+                        if !init.candidate.is_empty() {
+                            st.send_json_async(OutMsg::Ice {
+                                peer: pid,
+                                candidate: init.candidate,
+                            })
+                            .await;
+                        }
+                    }
+                }
+            })
+        }));
+    }
+
+    {
+        let st = state.clone();
+        let pid = peer_id.clone();
+        pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
+            let st = st.clone();
+            let pid = pid.clone();
+            Box::pin(async move {
+                let st_label = state_label(s).to_string();
+                st.send_json_async(OutMsg::State {
+                    peer: pid.clone(),
+                    state: st_label,
+                })
+                .await;
+                if matches!(
+                    s,
+                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+                ) {
+                    st.close_peer(&pid).await;
+                }
+            })
+        }));
+    }
+
+    let dc_init = RTCDataChannelInit {
+        ordered: Some(true),
+        protocol: if protocol.is_empty() {
+            None
+        } else {
+            Some(protocol)
+        },
+        ..Default::default()
+    };
+    let dc = match pc.create_data_channel(&label, Some(dc_init)).await {
+        Ok(dc) => dc,
+        Err(err) => {
+            state.close_peer(&peer_id).await;
+            state
+                .send_json_async(OutMsg::Err {
+                    req: Some(req),
+                    peer: Some(peer_id),
+                    message: format!("create_data_channel: {err}"),
+                })
+                .await;
+            return;
+        }
+    };
+    attach_dc_handlers(state.clone(), peer_id.clone(), dc).await;
+
+    let offer = match pc.create_offer(None).await {
+        Ok(o) => o,
+        Err(err) => {
+            state.close_peer(&peer_id).await;
+            state
+                .send_json_async(OutMsg::Err {
+                    req: Some(req),
+                    peer: Some(peer_id),
+                    message: format!("create_offer: {err}"),
+                })
+                .await;
+            return;
+        }
+    };
+    let sdp = offer.sdp.clone();
+    if let Err(err) = pc.set_local_description(offer).await {
+        state.close_peer(&peer_id).await;
+        state
+            .send_json_async(OutMsg::Err {
+                req: Some(req),
+                peer: Some(peer_id),
+                message: format!("set_local_description: {err}"),
+            })
+            .await;
+        return;
+    }
+    let final_sdp = pc.local_description().await.map(|d| d.sdp).unwrap_or(sdp);
+    state
+        .send_json_async(OutMsg::Offer {
+            req,
+            peer: peer_id,
+            sdp: final_sdp,
+        })
+        .await;
+}
+
+async fn handle_set_answer(state: Arc<WorkerState>, req: u64, peer_id: String, answer_sdp: String) {
+    let pc = state.peers.lock().await.get(&peer_id).map(|s| s.pc.clone());
+    let Some(pc) = pc else {
+        state
+            .send_json_async(OutMsg::Err {
+                req: Some(req),
+                peer: Some(peer_id),
+                message: "peer not found".to_string(),
+            })
+            .await;
+        return;
+    };
+    let answer = match RTCSessionDescription::answer(answer_sdp) {
+        Ok(a) => a,
+        Err(err) => {
+            state
+                .send_json_async(OutMsg::Err {
+                    req: Some(req),
+                    peer: Some(peer_id),
+                    message: format!("invalid answer: {err}"),
+                })
+                .await;
+            return;
+        }
+    };
+    if let Err(err) = pc.set_remote_description(answer).await {
+        state
+            .send_json_async(OutMsg::Err {
+                req: Some(req),
+                peer: Some(peer_id),
+                message: format!("set_remote_description: {err}"),
+            })
+            .await;
+        return;
+    }
+    state.send_json_async(OutMsg::Ack { req }).await;
 }
 
 async fn write_loop(mut rx: mpsc::Receiver<OutFrame>) {
@@ -588,6 +824,24 @@ async fn main() {
                         let st = state.clone();
                         tokio::spawn(async move {
                             handle_create(st, req, peer, ice_servers, offer).await;
+                        });
+                    }
+                    InMsg::CreateOffer {
+                        req,
+                        peer,
+                        ice_servers,
+                        label,
+                        protocol,
+                    } => {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            handle_create_offer(st, req, peer, ice_servers, label, protocol).await;
+                        });
+                    }
+                    InMsg::SetAnswer { req, peer, answer } => {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            handle_set_answer(st, req, peer, answer).await;
                         });
                     }
                     InMsg::Candidate { peer, candidate } => {

@@ -21,7 +21,7 @@ const HEADER_VALUE_RE = /^[^\x00-\x08\x0a-\x1f\x7f]{1,1024}$/
 
 export function normalizeDirectMode(raw) {
   const v = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
-  return DIRECT_MODES.has(v) ? v : 'opt_in'
+  return DIRECT_MODES.has(v) ? v : 'auto_sw'
 }
 
 export function normalizeDirectPaths(raw) {

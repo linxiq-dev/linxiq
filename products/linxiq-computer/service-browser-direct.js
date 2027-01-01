@@ -11,6 +11,7 @@
  *   2. Automatic fallback to pure-JS `werift` (`RTCPeerConnection`)
  */
 import { networkInterfaces } from 'node:os'
+import { SKIP_VIRTUAL_IFACE } from './direct-tcp.js'
 import { createNativeRtcWorkerPool } from './native-rtc-worker.js'
 import { encodeWorkbenchData } from './service-workbench-channel.js'
 
@@ -20,7 +21,7 @@ export const DIRECT_RTC_WINDOW = 2 * 1024 * 1024
 export const DIRECT_RTC_CHUNK = 60 * 1024
 const DC_HIGH_WATER = 1024 * 1024
 const MAX_PEERS = 16
-const MAX_STREAMS_PER_PEER = 8
+const MAX_STREAMS_PER_PEER = 64
 const MAX_PEER_LIFETIME_MS = 15 * 60_000
 
 let weriftPromise
@@ -29,11 +30,12 @@ async function loadWerift() {
   return weriftPromise
 }
 
-/** Private LAN & Tailscale IPv4 addresses on this computer for direct browser ICE host candidates. */
+/** Private LAN & Tailscale IPv4 addresses on this computer for direct browser ICE host candidates (excludes virtual NICs). */
 export function browserLanAddresses(interfaces = networkInterfaces()) {
   const out = []
   const seen = new Set()
-  for (const list of Object.values(interfaces ?? {})) {
+  for (const [name, list] of Object.entries(interfaces ?? {})) {
+    if (SKIP_VIRTUAL_IFACE.test(name)) continue
     for (const entry of list ?? []) {
       if (!entry || entry.internal) continue
       const family = entry.family === 'IPv4' || entry.family === 4 ? 4 : 0
@@ -50,6 +52,29 @@ export function browserLanAddresses(interfaces = networkInterfaces()) {
     }
   }
   return out
+}
+
+function virtualInterfaceIps(interfaces = networkInterfaces()) {
+  const blocked = new Set()
+  for (const [name, list] of Object.entries(interfaces ?? {})) {
+    if (!SKIP_VIRTUAL_IFACE.test(name)) continue
+    for (const entry of list ?? []) {
+      if (entry?.address) blocked.add(String(entry.address).split('%', 1)[0])
+    }
+  }
+  return blocked
+}
+
+function isCleanHostCandidate(cand, blockedIps) {
+  if (typeof cand !== 'string' || !cand) return false
+  const s = cand.replace(/^a=/, '').trim()
+  if (!s.startsWith('candidate:')) return false
+  const fields = s.split(/\s+/)
+  if (fields.length < 8 || fields[2]?.toLowerCase() !== 'udp' || fields[6] !== 'typ') return false
+  const ip = fields[4]
+  if (!ip || ip === '127.0.0.1' || ip === '0.0.0.0' || ip.startsWith('169.254.') || ip.startsWith('198.18.')) return false
+  if (fields[7]?.toLowerCase() === 'host' && blockedIps.has(ip)) return false
+  return true
 }
 
 function defaultRtcFactory() {
@@ -365,8 +390,9 @@ export function createBrowserDirectBridge({
         peer.adapter = adapter
         let answered = false
         const initialCands = []
+        const blockedIps = virtualInterfaceIps()
         adapter.onIceCandidate(cand => {
-          if (peer.closed || !cand) return
+          if (peer.closed || !cand || !isCleanHostCandidate(cand, blockedIps)) return
           if (!answered) {
             if (initialCands.length < 12) initialCands.push(cand)
           } else {

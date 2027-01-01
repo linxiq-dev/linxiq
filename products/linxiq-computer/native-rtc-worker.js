@@ -91,7 +91,7 @@ export function createNativeRtcWorkerPool({ binary = rtcWorkerBinary, log = () =
     try { msg = JSON.parse(payload.toString('utf8')) } catch { return }
     if (!msg || typeof msg !== 'object') return
 
-    if (msg.t === 'pong' || msg.t === 'answer') {
+    if (msg.t === 'pong' || msg.t === 'answer' || msg.t === 'offer' || msg.t === 'ack') {
       const req = pendingReqs.get(msg.req)
       if (req) {
         clearTimeout(req.timer)
@@ -293,6 +293,39 @@ export function createNativeRtcWorkerPool({ binary = rtcWorkerBinary, log = () =
         async acceptOfferAndCreateAnswer(sdp) {
           const ans = await callWorker(proc, { t: 'create', peer: peerId, iceServers, offer: sdp })
           return ans.sdp
+        },
+        async addIceCandidate(candidate) {
+          if (!candidate || !proc.stdin?.writable) return
+          proc.stdin.write(encodeJsonFrame({ t: 'cand', peer: peerId, candidate }))
+        },
+        onIceCandidate(cb) { slot.onIce.push(cb) },
+        onConnectionStateChange(cb) { slot.onState.push(cb) },
+        onDataChannel(cb) { slot.onDc.push(cb) },
+        close() {
+          peers.delete(peerId)
+          for (const [dcId, dc] of [...dcs]) {
+            if (dc.peerId === peerId) {
+              dc.readyState = 'closed'
+              dcs.delete(dcId)
+            }
+          }
+          if (proc.stdin?.writable) proc.stdin.write(encodeJsonFrame({ t: 'close', peer: peerId }))
+        },
+      }
+    },
+    async createOfferPeerConnection({ iceServers = [], label = 'linxiq-p2p', protocol = 'linxiq-mux-v2' } = {}) {
+      const proc = await ensureRunning()
+      if (!proc) return null
+      const peerId = randomBytes(12).toString('base64url')
+      const slot = { id: peerId, onIce: [], onState: [], onDc: [] }
+      peers.set(peerId, slot)
+      return {
+        async createOffer() {
+          const res = await callWorker(proc, { t: 'create_offer', peer: peerId, iceServers, label, protocol })
+          return res.sdp
+        },
+        async setRemoteAnswer(sdp) {
+          await callWorker(proc, { t: 'set_answer', peer: peerId, answer: sdp })
         },
         async addIceCandidate(candidate) {
           if (!candidate || !proc.stdin?.writable) return

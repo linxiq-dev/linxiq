@@ -29,7 +29,7 @@ export const WORKBENCH_V2_MAX_WINDOW = 2 * 1024 * 1024
 export const WORKBENCH_V2_QUEUE = 32 * 1024 * 1024
 const WORKBENCH_CONTROL_MAX = 64 * 1024
 const WS_HIGH_WATER_BYTES = 512 * 1024
-export const WORKBENCH_LIMITS = Object.freeze({ streams: 24, service: 6, visitor: 4, publishers: 8 })
+export const WORKBENCH_LIMITS = Object.freeze({ streams: 48, service: 48, visitor: 48, publishers: 8 })
 
 const RETRY_MS = [500, 1500, 5000, 15_000, 30_000]
 const DEFAULT_PING_MS = 20_000
