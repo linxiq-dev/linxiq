@@ -196,6 +196,9 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     if (server) return port
     for (const candidate of [...ports, 0]) {
       const next = createServer(handle)
+      // Disable Node.js default 5-minute requestTimeout so long-running LLM SSE / API streams stay alive.
+      next.requestTimeout = 0
+      next.headersTimeout = 0
       next.on('upgrade', upgrade)
       next.on('clientError', (_error, socket) => socket.destroy())
       try {
@@ -210,6 +213,8 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
   }
 
   const internal = createServer(handle)
+  internal.requestTimeout = 0
+  internal.headersTimeout = 0
   internal.on('upgrade',upgrade)
   internal.on('clientError',(_error,socket)=>socket.destroy())
 
