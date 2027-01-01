@@ -4125,6 +4125,16 @@ async function start() {
       .catch(error => { throw new Error(String(error?.message ?? error).replace(/pass overwrite: true/g, 'pass --overwrite')) })
     return { ...copied, deviceName: target.name }
   }
+  // This daemon and the standalone desktop controller have distinct registered identities.
+  // Use only the authenticated, online, current host identity for read-only local discovery.
+  // Actual MCP tool operations still travel through the existing authorized controller path.
+  const currentLocalDiscoveryId = () => {
+    const status = runtime?.hostStatus()
+    if (!hostId || !runtime || !settings.server || settings.pendingLogout || guest ||
+        !status?.online || status.accountRequired || !(settings.account ?? status.account) ||
+        stopping || control.paused) return undefined
+    try { return runtime.currentIdentity().deviceId === hostId ? hostId : undefined } catch { return undefined }
+  }
   const describeLocalSelf = async () => {
     const result = describe(settings, connectors, null, browsers, agentBrowsers, {
       agents: !!agentRuntime,
@@ -4165,17 +4175,16 @@ async function start() {
         }
         // Keep the full describeTimeoutMs budget for peer describes instead of letting a slow
         // WAN GET /api/v1/devices round-trip starve describe & plugin:wechat tools/list.
-        const rows = await link.devices(options)
-        if (!options?.describe || !hostId) return rows
-        return Promise.all(rows.map(async row => {
-          if (row.deviceId !== hostId || row.describe || row.online === false) return row
-          try {
-            const localDesc = await describeLocalSelf()
-            const enriched = { ...row, describe: localDesc, describeError: undefined }
-            try { options.onDescribed?.(enriched) } catch {}
-            return enriched
-          } catch { return row }
-        }))
+        const localDeviceId = options?.describe ? currentLocalDiscoveryId() : undefined
+        return link.devices({
+          ...options,
+          ...(localDeviceId ? { localDeviceId, describeLocal: async row => {
+            if (row.deviceId !== currentLocalDiscoveryId()) throw new Error('Local host discovery changed')
+            const result = await describeLocalSelf()
+            if (row.deviceId !== currentLocalDiscoveryId()) throw new Error('Local host discovery changed')
+            return result
+          } } : {}),
+        })
       }),
       dropAll: () => { if (desktopLink) void desktopLink.then(link => link.dropAll?.()).catch(() => {}) },
       allowedRoots: () => [
@@ -4186,8 +4195,25 @@ async function start() {
       ].map(p => String(p ?? '').trim()).filter(Boolean),
       resolve: withAccountLink((link, name) => link.resolve(name, { selfDeviceId: hostId })),
       resolveBrowser: withAccountLink((link, name) => link.resolveBrowser(name)),
-      tools: withAccountLink((link, deviceId, connector, options) => link.tools(deviceId, connector, options)),
-      describe: withAccountLink((link, deviceId) => link.describe(deviceId, { quiet: true })),
+      tools: async (deviceId, connector, options) => {
+        // Reuse the existing ordinary-account computer tools/list handler, including live
+        // exec/files switches. Plugin/browser connectors retain their own authorization path.
+        if (connector === 'computer' && deviceId && deviceId === currentLocalDiscoveryId()) {
+          const reply = await servers.get('computer')({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/list' })
+          if (deviceId !== currentLocalDiscoveryId()) throw new Error('Local host discovery changed')
+          if (reply?.error) throw new Error(reply.error.message)
+          return reply.result
+        }
+        return (await desktopController()).tools(deviceId, connector, options)
+      },
+      describe: async deviceId => {
+        if (deviceId && deviceId === currentLocalDiscoveryId()) {
+          const result = await describeLocalSelf()
+          if (deviceId !== currentLocalDiscoveryId()) throw new Error('Local host discovery changed')
+          return result
+        }
+        return (await desktopController()).describe(deviceId, { quiet: true })
+      },
       resources: withAccountLink((link, deviceId, connector, method, params, options) => askPlugin(link, deviceId, connector, method, params, options)),
       subscribeResource: (sessionId, deviceId, connector, uri, options) => gatewaySubscriptions.subscribe(sessionId, deviceId, connector, uri, options),
       unsubscribeResource: (sessionId, deviceId, connector, uri, options) => gatewaySubscriptions.unsubscribe(sessionId, deviceId, connector, uri, options),
