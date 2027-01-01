@@ -197,7 +197,8 @@ export async function installFromMarket({
   token,
   directory,
   pluginId,
-  channel = 'prod',
+  // With no explicit channel, let the authenticated server select its environment default.
+  channel,
   enable = true,
   publisherPublicKeyPem,
   trustedPublisherKeys,
@@ -209,7 +210,7 @@ export async function installFromMarket({
   const catalog = await fetchMarketCatalog({ server, token, channel, fetchImpl })
   const entry = catalog.find(item => item.id === pluginId)
   if (!entry || !entry.activeVersion) {
-    throw fail('PLUGIN_NOT_FOUND', `插件市场（${channel}）未找到已审核上架的插件：${pluginId}`)
+    throw fail('PLUGIN_NOT_FOUND', `插件市场（${channel ?? '默认频道'}）未找到已审核上架的插件：${pluginId}`)
   }
   const active = entry.activeVersion
   const siteKeys = (!leasePublicKey || !trustedPublisherKeys)

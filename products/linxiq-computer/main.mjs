@@ -3969,7 +3969,7 @@ async function start() {
         token,
         directory: marketDir(),
         pluginId: p.id,
-        channel: p.channel || 'prod',
+        channel: p.channel,
         enable: p.enable !== false,
         publisherPublicKeyPem: p.publisherPublicKeyPem,
         leasePublicKey: leaseKey,

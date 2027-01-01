@@ -286,6 +286,28 @@ test('Plugin Market client + bindPluginHostToMcpGateway: Ed25519 signature, 24h 
     assert.equal(siteInstall.ok, true)
     assert.equal(siteTrustCalls[0].action, 'trust')
     assert.equal(siteTrustCalls[0].params.keyId, 'wechat-pub-1')
+
+    // The dev site chooses its own default channel when the caller omits it.
+    // Explicit prod points at a historical package in this fixture; the
+    // install must consume the same default catalog as listing.
+    const requested = []
+    const defaultInstall = await installFromMarket({
+      host: { admin: async () => ({ ok: true }) },
+      server: 'https://dev.example.invalid', token: 'tok-1', directory: join(dir, 'market-default'),
+      pluginId: 'wechat', userId: 'u-1', deviceId: 'dev-1',
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input))
+        if (url.pathname === '/api/v1/plugins') {
+          requested.push(url.searchParams.get('channel'))
+          if (url.searchParams.get('channel') === 'prod') return Response.json({ items: [] })
+        }
+        return fakeFetch(input, init)
+      },
+    })
+    assert.deepEqual(requested, [null])
+    assert.equal(defaultInstall.channel, 'dev')
+    assert.equal(defaultInstall.version, '1.8.0')
+
     assert.equal(siteTrustCalls[0].params.publicKey, pubPem)
 
     await assert.rejects(
