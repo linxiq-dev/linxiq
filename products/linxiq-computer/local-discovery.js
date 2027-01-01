@@ -10,6 +10,7 @@ export function localDiscoveryId({ hostId, settings, runtime, link, control, bus
     if (!host.online || host.authorized !== true || host.accountRequired ||
         host.deviceId !== hostId || host.endpointId !== hostId || runtime.currentIdentity().deviceId !== hostId ||
         !host.account || !controller?.signedIn || !controller.identityReady || !controller.deviceId ||
+        !controller.serverUrl || new URL(controller.serverUrl).href !== new URL(settings.server).href ||
         typeof control?.check !== 'function') return undefined
     // During account changes, do not trust an old controller/host or a stale settings identity.
     if (settings.account && String(settings.account).trim().toLowerCase() !== String(host.account).trim().toLowerCase()) return undefined

@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { localDiscoveryId } from '../products/linxiq-computer/local-discovery.js'
 test('local schema discovery requires exact approved owner and actual controller identity', () => {
   const host={deviceId:'host',endpointId:'host',account:'qa@example.test',authorized:true,online:true}
-  const client={deviceId:'controller',identityReady:true,signedIn:true}
+  const client={deviceId:'controller',identityReady:true,signedIn:true,serverUrl:'https://local.test'}
   const checked=[]
-  const options={hostId:'host',settings:{server:'local',account:'QA@example.test'},runtime:{
+  const options={hostId:'host',settings:{server:'https://local.test/',account:'QA@example.test'},runtime:{
     hostStatus:()=>host,currentIdentity:()=>({deviceId:'host'}),
   },link:{status:()=>client},control:{paused:false,check:peer=>checked.push(peer.deviceId)}}
   assert.equal(localDiscoveryId(options),'host')
@@ -13,7 +13,7 @@ test('local schema discovery requires exact approved owner and actual controller
   for(const [key,value] of [['authorized',false],['online',false],['accountRequired',true],['deviceId','other'],['endpointId','other'],['account','other@example.test']]){
     const previous=host[key];host[key]=value;assert.equal(localDiscoveryId(options),undefined,key);host[key]=previous
   }
-  for(const [key,value] of [['signedIn',false],['identityReady',false],['deviceId',undefined],['account','other@example.test']]){
+  for(const [key,value] of [['signedIn',false],['identityReady',false],['deviceId',undefined],['account','other@example.test'],['serverUrl','https://other.test']]){
     const previous=client[key];client[key]=value;assert.equal(localDiscoveryId(options),undefined,key);client[key]=previous
   }
   assert.equal(localDiscoveryId({...options,busy:true}),undefined)
