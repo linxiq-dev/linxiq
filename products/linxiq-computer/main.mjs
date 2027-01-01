@@ -79,7 +79,7 @@ import { localCapabilities } from './computer/capabilities.js'
 import { closeOperations } from './computer/operations.js'
 import { setScreenAddresses } from './computer/screen-engine.js'
 import { createIceAddresses } from './ice-addresses.js'
-import { mcpServer, MCP_PROTOCOL_VERSION } from './mcp.js'
+import { mcpServer, MCP_PROTOCOL_VERSION, TOOL_RETRY_ONLY_CAPABILITY } from './mcp.js'
 import { LinkController } from '../../core/sdk/remote-controller/index.js'
 import { createUpdater, createAutoUpdate, defaultRun as defaultUpdateRun } from './update.js'
 import { relaunchPlan, startDetached } from './self-update.js'
@@ -381,17 +381,30 @@ const controlError = reply => Object.assign(new Error(reply.error), ['string', '
  */
 function pipeCall(method, params, signal, at = baseHome) {
   return new Promise((resolve, reject) => {
-    let done = false
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : Object.assign(new Error('The call was cancelled'), { code: 'CANCELLED' }))
+      return
+    }
+    let done = false, sent = false
     const finish = (error, value) => { if (done) return; done = true; signal?.removeEventListener('abort', abort); socket.destroy(); error ? reject(error) : resolve(value) }
     const socket = connectSocket(announcedPipe(at))
     const abort = () => finish(signal.reason instanceof Error ? signal.reason : Object.assign(new Error('The call was cancelled'), { code: 'CANCELLED' }))
-    if (signal?.aborted) { abort(); return }
     signal?.addEventListener('abort', abort, { once: true })
-    socket.once('error', error => finish(['ENOENT', 'ECONNREFUSED', 'EPIPE'].includes(error.code)
-      ? Object.assign(new Error('linxiq on this computer is not running'), { code: 'LINXIQ_HERE_GONE' }) : error))
+    socket.once('error', error => finish(['ENOENT', 'ECONNREFUSED', 'EPIPE', 'ECONNRESET'].includes(error.code)
+      ? Object.assign(new Error('linxiq on this computer is not running'), { code: 'LINXIQ_HERE_GONE', sent }) : error))
     // It went after the request was written: it may have been passed on (link-lost.js).
-    socket.once('close', () => finish(Object.assign(new Error('linxiq on this computer closed the request'), { code: 'LINXIQ_HERE_GONE', sent: true })))
-    socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
+    socket.once('close', () => finish(Object.assign(new Error('linxiq on this computer closed the request'), { code: 'LINXIQ_HERE_GONE', sent })))
+    socket.once('connect', () => {
+      if (done) return
+      try {
+        const bytes = JSON.stringify({ id: 1, method, params }) + '\n'
+        // Once write is attempted, a partial/local-buffered request may have
+        // reached the daemon. Never call that an undispatched operation.
+        sent = true
+        socket.write(bytes)
+      } catch (error) { finish(error) }
+    })
+    if (signal?.aborted) abort()
     eachLine(socket, line => {
       try {
         const reply = JSON.parse(line)
@@ -2707,6 +2720,16 @@ async function start() {
         'link.mcp': async (params, peer) => {
           const connector = params?.connector
           let message = params?.message
+          if (message?.method === 'tools/call') {
+            const retryFlag = message.params?._meta?.['linxiq.com/retryOnly']
+            if (retryFlag !== undefined && typeof retryFlag !== 'boolean') throw new RpcError('INVALID_ARGUMENT', 'Invalid retryOnly flag')
+            // Only the computer connector has the in-process receipt ledger.
+            // Browser and plugin handlers must not execute a retrieval request.
+            // Plugin durable recovery is its original separate protocol.
+            if (retryFlag === true && connector !== 'computer') {
+              throw new RpcError('MAY_HAVE_RUN', 'The earlier operation may have run; this connector cannot retrieve its result by this protocol. Inspect the target before a new operation.')
+            }
+          }
           const trace = message?.method === 'tools/call'
             ? peerToolTrace(message.params?.name, message.params?._meta?.['linxiq.com/requestId'], 'receiver')
             : () => {}
@@ -3219,7 +3242,7 @@ async function start() {
          * that waits for a handback here (docs/device-connectors.md 7.2, issue #41).
          */
         // `keeps`: whose requests this linxiq knows again by their ID also after a restart (link-lost.js; plugins/writes.js).
-        'link.events': async params => ({ ...await connectors.screens.events({ after: params?.after, boot: params?.boot, waitMs: params?.waitMs }), keeps: ['plugins'] }),
+        'link.events': async params => ({ ...await connectors.screens.events({ after: params?.after, boot: params?.boot, waitMs: params?.waitMs }), keeps: ['plugins', TOOL_RETRY_ONLY_CAPABILITY] }),
         /**
          * Say something aloud on this computer (the Agent's `say` naming it): `{ text, audioBase64 }`, a WAV recording the
          * home synthesized. Refused while the owner paused remote control; it goes into the local record like a tool call.

@@ -21,13 +21,22 @@ export function executeCommand({ command, cwd, timeoutMs = 30_000, shell = 'defa
   const args = win ? ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')] : ['-c', script]
   return new Promise((done, reject) => {
     // The person's environment, not linxiq's own (person-env.js); in a service install the session host makes it there.
-    signal?.throwIfAborted(); const child = desktopSpawn(exe, args, { cwd, windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'], env: { ...commandEnvironment(), ...(env ?? {}) }, person: true })
+    if (signal?.aborted) {
+      reject(Object.assign(new Error('The command was cancelled before starting.'), { code: 'COMMAND_NOT_STARTED', requestNotStarted: true }))
+      return
+    }
+    const child = desktopSpawn(exe, args, { cwd, windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'], env: { ...commandEnvironment(), ...(env ?? {}) }, person: true })
     const output = { stdout: [], stderr: [] }; let bytes = 0, truncated = false, reason = null
-    const cancel = value => { reason ||= value; try { if (win) child.kill(); else process.kill(-child.pid, 'SIGTERM') } catch {} }
+    const cancel = value => {
+      // A confirmed process exit wins over a later cancellation while its output
+      // drains. If exit is not confirmed, preserve the interruption semantics.
+      if (child.exitCode != null || child.signalCode != null) return
+      reason ||= value; try { if (win) child.kill(); else process.kill(-child.pid, 'SIGTERM') } catch {} }
     const timer = setTimeout(() => cancel('timeout'), timeoutMs), abort = () => cancel(signal.reason?.code === 'CONNECTION_BROKE' ? 'connection-broke' : 'cancelled')
     signal?.addEventListener('abort', abort, { once: true }); const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort) }
     for (const name of ['stdout', 'stderr']) child[name].on('data', data => { const n = Math.min(data.length, Math.max(0, 1_048_576 - bytes)); if (n < data.length) truncated = true; bytes += n; output[name].push(data.subarray(0, n)) })
     child.once('error', e => { cleanup(); reject(e) }); child.once('close', (exitCode, signal) => { cleanup(); done({ exitCode, signal, reason, truncated, stdout: Buffer.concat(output.stdout).toString('utf8'), stderr: Buffer.concat(output.stderr).toString('utf8') }) })
+    if (signal?.aborted) abort()
   })
 }
 /** A file operation with the person's rights: in their session in a service install (the runtime there is SYSTEM). */
