@@ -930,7 +930,7 @@ pub fn validate_api_path(raw: &str) -> Result<String, IpcError> {
         }
     }
     let query = &raw[pathname.len()..];
-    if !query.is_empty() && !query.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'?' | b'_' | b'.' | b'/' | b'=' | b'&' | b'%' | b':' | b'+' | b',' | b';' | b'-')) {
+    if !query.is_empty() && !query.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'?' | b'_' | b'.' | b'/' | b'=' | b'&' | b'%' | b':' | b'+' | b',' | b';' | b'-' | b'~' | b'!' | b'\'' | b'(' | b')' | b'*')) {
         return Err(IpcError::new("INVALID_PAYLOAD", "API query contains an unsafe character"));
     }
     percent_decode_api(query)?;

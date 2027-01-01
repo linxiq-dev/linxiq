@@ -152,7 +152,7 @@ export function validateApiPath(raw) {
       if (!decoded || decoded === '.' || decoded === '..' || /[/\\:\x00-\x1f\x7f]/.test(decoded)) throw new Error('unsafe segment')
     }
     const query = raw.slice(pathname.length)
-    if (query && !/^\?[A-Za-z0-9_./?=&%:+,;-]*$/.test(query)) throw new Error('unsafe query')
+    if (query && !/^\?[A-Za-z0-9_./?=&%:+,;~!'()*-]*$/.test(query)) throw new Error('unsafe query')
     decodeURIComponent(query.replace(/[=&+]/g, ' '))
     return raw
   } catch {

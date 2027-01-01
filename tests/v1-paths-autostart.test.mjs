@@ -204,6 +204,21 @@ test('M3.7 §3.5 webview-bridge.js enforces 34-command allowlist & hardened payl
     validateIpcCommandPayload('plugins.action', { id: 'wechat', action: 'install', packageUrl: 'https://linxiq.com/plugins/wechat.lxp' }).packageUrl,
     'https://linxiq.com/plugins/wechat.lxp',
   )
+  // Cloud drive storage download & content queries (including parentheses, tilde, UTF-8) pass api.request validation
+  assert.equal(
+    validateIpcCommandPayload('api.request', {
+      method: 'GET',
+      path: '/api/v1/storage/content?path=handoff%2F%E7%81%B5%E6%A0%96%20(v1)~1.md&rev=2',
+    }).path,
+    '/api/v1/storage/content?path=handoff%2F%E7%81%B5%E6%A0%96%20(v1)~1.md&rev=2',
+  )
+  assert.equal(
+    validateIpcCommandPayload('api.request', {
+      method: 'GET',
+      path: '/api/v1/storage/download?path=handoff%2F%E7%81%B5%E6%A0%96%20%28v1%29.md&rev=2&download=1',
+    }).path,
+    '/api/v1/storage/download?path=handoff%2F%E7%81%B5%E6%A0%96%20%28v1%29.md&rev=2&download=1',
+  )
   assert.deepEqual(validateIpcCommandPayload('system.openPrivacySettings', { pane: 'screen-recording' }), { pane: 'screen-recording' })
   assert.throws(() => validateIpcCommandPayload('system.openPrivacySettings', { pane: 'other' }), { code: 'INVALID_PAYLOAD' })
   assert.throws(() => validateIpcCommandPayload('system.openPrivacySettings', { pane: 'accessibility', url: 'file:///etc/passwd' }), { code: 'INVALID_PAYLOAD' })

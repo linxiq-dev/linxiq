@@ -2109,7 +2109,15 @@ async function start() {
   startServicesSoon(10_000)
   /** A web page in the person's default browser (in their session, also from the Windows service). */
   const openInBrowser = url => {
-    const [app, args] = process.platform === 'win32' ? [join(process.env.SystemRoot, 'System32', 'rundll32.exe'), ['url.dll,FileProtocolHandler', url]]
+    if (typeof url !== 'string' || !url || /[\x00-\x1f\x7f]/.test(url)) return
+    const [app, args] = process.platform === 'win32'
+      ? [
+          join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+          [
+            '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand',
+            Buffer.from(`Start-Process -FilePath '${url.replace(/'/g, "''")}'`, 'utf16le').toString('base64'),
+          ],
+        ]
       : process.platform === 'darwin' ? ['/usr/bin/open', [url]] : ['xdg-open', [url]]
     desktopSpawn(app, args, { stdio: 'ignore', windowsHide: true }).on('error', error => console.warn(`services: could not open the page: ${error.message}`))
   }
@@ -2251,7 +2259,7 @@ async function start() {
     openFolder: async target => {
       const paths = resolvePaths()
       const folder = target === 'driveDir' ? settings.driveDir || paths.driveDir : home
-      openInBrowser(pathToFileURL(folder).href)
+      openInBrowser(process.platform === 'win32' ? folder : pathToFileURL(folder).href)
     },
     openPrivacySettings: async pane => {
       if (process.platform !== 'darwin') throw new Error('macOS 隐私设置只在 Mac 客户端可用')
