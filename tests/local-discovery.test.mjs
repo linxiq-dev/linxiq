@@ -1,0 +1,25 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { localDiscoveryId } from '../products/linxiq-computer/local-discovery.js'
+test('local schema discovery requires exact approved owner and actual controller identity', () => {
+  const host={deviceId:'host',endpointId:'host',account:'qa@example.test',authorized:true,online:true}
+  const client={deviceId:'controller',identityReady:true,signedIn:true}
+  const checked=[]
+  const options={hostId:'host',settings:{server:'local',account:'QA@example.test'},runtime:{
+    hostStatus:()=>host,currentIdentity:()=>({deviceId:'host'}),
+  },link:{status:()=>client},control:{paused:false,check:peer=>checked.push(peer.deviceId)}}
+  assert.equal(localDiscoveryId(options),'host')
+  assert.deepEqual(checked,['controller'])
+  for(const [key,value] of [['authorized',false],['online',false],['accountRequired',true],['deviceId','other'],['endpointId','other'],['account','other@example.test']]){
+    const previous=host[key];host[key]=value;assert.equal(localDiscoveryId(options),undefined,key);host[key]=previous
+  }
+  for(const [key,value] of [['signedIn',false],['identityReady',false],['deviceId',undefined],['account','other@example.test']]){
+    const previous=client[key];client[key]=value;assert.equal(localDiscoveryId(options),undefined,key);client[key]=previous
+  }
+  assert.equal(localDiscoveryId({...options,busy:true}),undefined)
+  assert.equal(localDiscoveryId({...options,guest:true}),undefined)
+  assert.equal(localDiscoveryId({...options,control:{paused:true,check:()=>{throw Error('must not call')}}}),undefined)
+  assert.equal(localDiscoveryId({...options,control:{check:peer=>{assert.equal(peer.deviceId,'controller');throw Error('owner blocked')}}}),undefined)
+  assert.equal(localDiscoveryId({...options,hostId:'other'}),undefined)
+  assert.equal(localDiscoveryId({...options,settings:{...options.settings,pendingLogout:true}}),undefined)
+})
