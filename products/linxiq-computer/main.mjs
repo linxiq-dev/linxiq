@@ -2163,6 +2163,7 @@ async function start() {
   }
   // The service workbench (services.js): 1.0 HTTP/WS shared services via Go data plane publisher tunnel.
   services = createServices({
+    onDirectoryChanged: () => serviceAccess?.invalidate(),
     direct: async url => (await serviceAccess?.agentLoopback?.(url).catch(() => undefined)) ?? storage.direct(url),
     deviceId: () => hostId,
     onCall: (name, claims) => serviceCalls.count(name, claims), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
@@ -3972,9 +3973,14 @@ async function start() {
     await ensureHostIdentityLoaded()
     const api = vaultScope().api
     if (op === 'list') return api('GET', '/api/v1/services')
-    if (op === 'create') return api('POST', '/api/v1/services', { deviceId: p.deviceId || hostId, slug: p.slug, name: p.name, localPort: Number(p.localPort), ...(p.entry ? { entry: p.entry } : {}) })
-    if (op === 'patch') return api('PATCH', `/api/v1/services/${encodeURIComponent(p.id)}`, p.patch ?? {})
-    if (op === 'delete') return api('DELETE', `/api/v1/services/${encodeURIComponent(p.id)}`)
+    const mutate = async (...args) => {
+      const result = await api(...args)
+      serviceAccess?.invalidate()
+      return result
+    }
+    if (op === 'create') return mutate('POST', '/api/v1/services', { deviceId: p.deviceId || hostId, slug: p.slug, name: p.name, localPort: Number(p.localPort), ...(p.entry ? { entry: p.entry } : {}) })
+    if (op === 'patch') return mutate('PATCH', `/api/v1/services/${encodeURIComponent(p.id)}`, p.patch ?? {})
+    if (op === 'delete') return mutate('DELETE', `/api/v1/services/${encodeURIComponent(p.id)}`)
     throw new Error(`未知的 1.0 共享服务操作: ${op}`)
   }
   let cachedLeasePublicKey = null

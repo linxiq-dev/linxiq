@@ -355,7 +355,7 @@ test('Agent 的服务工具：发布本机应用、支持 localPort、暂停恢�
   const StubExtra = class extends StubPublisherSocket {}
   const home = await mkdtemp(join(tmpdir(), 'linxiq-services-tool-'))
   const { fetch, db, calls } = makeApiMock()
-  let baseListCalls = 0
+  let baseListCalls = 0, directoryChanges = 0
   const baseFetch = async (input, init) => {
     const pathname = new URL(String(input)).pathname
     if (pathname === '/api/v1/services' && (init?.method ?? 'GET') === 'GET') {
@@ -365,13 +365,14 @@ test('Agent 的服务工具：发布本机应用、支持 localPort、暂停恢�
     return fetch(input, init)
   }
   let extraHosts = null
-  const services = createServices({ home, deviceId: () => 'dev-mac-1', server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => DEV_TOKEN, fetch: baseFetch, WebSocketImpl: StubExtra, timing: { sync: 60_000 } })
+  const services = createServices({ home, deviceId: () => 'dev-mac-1', server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => DEV_TOKEN, fetch: baseFetch, onDirectoryChanged: () => directoryChanges++, WebSocketImpl: StubExtra, timing: { sync: 60_000 } })
   t.after(async () => { services.close(); await rm(home, { recursive: true, force: true }) })
   const tool = createServicesTool({ services: () => services })
   const run = (args, caller = { name: 'MacBook-claude-code', assistant: 'Claude Code' }) => tool({ args, options: { caller } }).then(result => JSON.parse(result.text))
 
   assert.equal(agentName({ name: 'MacBook-codex' }), 'MacBook-codex')
   const published = await run({ action: 'publish', name: 'web', url: 'http://127.0.0.1:3000', slug: 'myweb' })
+  assert.equal(directoryChanges, 1)
   assert.deepEqual(published.by, { kind: 'agent', name: 'Claude Code' })
   assert.equal(published.url, 'https://myweb.app.linxiq.com/')
   const createCall = calls.find(([method, path]) => method === 'POST' && path === '/api/v1/services')
@@ -379,8 +380,10 @@ test('Agent 的服务工具：发布本机应用、支持 localPort、暂停恢�
   assert.equal(createCall[2].target, undefined)
   await assert.rejects(run({ action: 'publish', name: 'badstdio', command: 'npx -y foo' }), /stdio|url/)
   await assert.rejects(run({ action: 'publish', name: 'router', url: 'http://192.168.1.1' }), /本机|127\.0\.0\.1|localhost/)
+  assert.equal(directoryChanges, 1, 'failed publications must not flush a working directory')
   assert.equal((await run({ action: 'pause', name: 'web' })).status, 'paused')
   assert.equal((await run({ action: 'resume', key: 'web' })).status, 'online')
+  assert.equal(directoryChanges, 3)
   assert.equal(services.list().items[0].status, 'online')
   await assert.rejects(run({ action: 'pause' }), /key 或 name/)
   await assert.rejects(run({ action: 'share', name: 'web' }), /action/)
@@ -388,6 +391,7 @@ test('Agent 的服务工具：发布本机应用、支持 localPort、暂停恢�
   await assert.rejects(run({ action: 'publish', name: 'app10', url: 'http://127.0.0.1:3010' }), error => error.code === 'SERVICE_DEVICE_LIMIT_REACHED')
   const webId = [...db.values()].find(s => s.slug === 'myweb').id
   assert.deepEqual(await run({ action: 'remove', name: 'web' }), { removed: 'web' })
+  assert.equal(directoryChanges, 13, 'only committed publish / pause / resume / remove invalidate')
   assert.ok(calls.some(([m, p]) => m === 'DELETE' && p === `/api/v1/services/${webId}`))
   await assert.rejects(createServicesTool({ services: () => undefined })({ args: { action: 'list' } }), /没有登录/)
 
@@ -398,7 +402,12 @@ test('Agent 的服务工具：发布本机应用、支持 localPort、暂停恢�
   assert.equal(await services.agentOpenLink('https://friend.app.linxiq.com/page'), 'https://friend.app.linxiq.com/page')
   assert.equal(await services.agentOpenLink('https://example.com/'), undefined)
   assert.equal(await services.agentOpenLink('http://friend.app.linxiq.com/'), undefined)
-  assert.equal(baseListCalls, beforeLists + 1, 'the hostnames are kept a minute')
+  assert.equal(baseListCalls, beforeLists + 1, 'normal links do not force a directory read')
+  extraHosts = [{ ...extraHosts[0], host: 'second.app.linxiq.com' }]
+  assert.equal(await services.agentOpenLink('https://second.app.linxiq.com/'), 'https://second.app.linxiq.com/')
+  assert.equal(baseListCalls, beforeLists + 2, 'newly published service domain refreshed before TTL')
+  assert.equal(await services.agentOpenLink('https://second.app.linxiq.com/'), 'https://second.app.linxiq.com/')
+  assert.equal(baseListCalls, beforeLists + 2)
 })
 
 test('服务自己的 Authorization：存在这台电脑上，列表只说“有”；本地网关替每个访客补上；不发到服务器；给空值就去掉', async t => {

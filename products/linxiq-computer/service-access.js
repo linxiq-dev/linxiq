@@ -25,6 +25,7 @@ import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { isServiceDirectDenial } from './storage/service-directory.js'
 import { isSafeLoopbackBrowserRequest } from './storage/service-peer.js'
 
+import { createServiceCatalogCache } from './service-catalog-cache.js'
 import { checkServiceDeadline, inheritServiceDeadline, markServiceCommitted, normalizeCallTimeout, waitFor, withServiceDeadline } from './service-call-deadline.js'
 
 const LIST_TTL_MS = 60_000
@@ -363,7 +364,7 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
   upstream = { request: httpsRequest, connect: tlsConnect } }) {
   const listening = new Map()
   const ephemeral = new Map() // host -> { proxy, port, timer }
-  let catalog, catalogGeneration = 0, entries = [], loadedFrom
+  let entries = [], loadedFrom
 
   async function tryDirectStream(serviceInfo, signal, trace) {
     if (!direct) return null
@@ -374,27 +375,26 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
     } catch (error) { checkServiceDeadline(signal); if (isServiceDirectDenial(error)) throw error; return null }
   }
 
-  async function api(method, path, body, signal) {
+  async function api(method, path, body, signal, checkIdentity) {
     const base = server()
     if (!base) throw fail('这台电脑还没有登录灵栖账号', 'SERVICE_UNSUPPORTED')
     const stageSignal = inheritServiceDeadline(signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000), signal)
     const credential = await waitFor(stageSignal, token)
+    checkIdentity()
     const response = await waitFor(stageSignal, () => request(new URL(path, base), {
       method, headers: { authorization: `Bearer ${credential}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: stageSignal,
     }), discardResponse)
     const data = await waitFor(stageSignal, () => response.json().catch(() => ({})))
-    if (!response.ok) throw fail(`灵栖服务器拒绝了请求（${data?.error?.code ?? response.status}）`, data?.error?.code)
+    if (!response.ok) throw Object.assign(fail(`灵栖服务器拒绝了请求（${data?.error?.code ?? response.status}）`, data?.error?.code), { httpStatus: response.status })
     return data
   }
 
-  /** The account's services by hostname: its own and those shared with it via teams (GET /api/v1/services, once a minute). */
-  async function services(signal) {
-    const scope = JSON.stringify([server(), account()])
-    if (!catalog || catalog.scope !== scope || Date.now() - catalog.at > LIST_TTL_MS) {
-      const generation = catalogGeneration
-      const list = await api('GET', '/api/v1/services', undefined, signal)
-      const found = (list.items ?? []).flatMap(item => {
+  const catalog = createServiceCatalogCache({
+    scope: () => JSON.stringify([server(), account()]), ttlMs: LIST_TTL_MS,
+    async load(signal, checkIdentity) {
+      const list = await api('GET', '/api/v1/services', undefined, signal, checkIdentity)
+      return (list.items ?? []).flatMap(item => {
         try {
           const rawUrl = item.url ?? (item.host ? `https://${item.host}/` : undefined)
           if (!rawUrl) return []
@@ -416,11 +416,13 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
           }]
         } catch { return [] }
       })
-      checkServiceDeadline(signal)
-      if (scope !== JSON.stringify([server(), account()]) || generation !== catalogGeneration) throw fail('服务目录已变化，请重新调用', 'SERVICE_DIRECTORY_CHANGED')
-      catalog = { scope, at: Date.now(), found }
-    }
-    return catalog.found
+    },
+  })
+  const services = catalog.list
+
+  function unique(matches) {
+    if (matches.length > 1) throw fail('有多个匹配的服务，请使用唯一的 https 地址或 serviceId', 'SERVICE_TARGET_AMBIGUOUS')
+    return matches[0]
   }
 
   /** A target → { host, hostname, port, name, path }: an https address of a service, or a name, slug, serviceId or host from the list. */
@@ -429,19 +431,14 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
     if (!text) throw fail('要指明是哪个服务：它的 https 地址、slug、serviceId 或名称', 'SERVICE_TARGET_UNKNOWN')
     let address
     try { address = new URL(text) } catch { address = undefined }
-    const list = await services(signal)
-    if (address) {
-      if (address.protocol !== 'https:') throw fail('服务地址要是 https://…', 'SERVICE_TARGET_UNKNOWN')
-      const wanted = address.host.toLowerCase()
-      const found = list.find(item => item.host === wanted)
-      if (!found) throw fail(MESSAGES.SERVICE_TARGET_UNKNOWN, 'SERVICE_TARGET_UNKNOWN')
-      return { ...found, path: address.pathname + address.search }
-    }
+    if (address && address.protocol !== 'https:') throw fail('服务地址要是 https://…', 'SERVICE_TARGET_UNKNOWN')
     const lower = text.toLowerCase()
-    const found = list.find(item => item.host === lower || item.hostname === lower || item.id === text || item.slug === lower)
-      ?? list.find(item => item.name === text)
+    const found = await catalog.find(list => address
+      ? unique(list.filter(item => item.host === address.host.toLowerCase()))
+      : (unique(list.filter(item => item.host === lower || item.hostname === lower || item.id === text || item.slug === lower))
+        ?? unique(list.filter(item => item.name === text))), signal)
     if (!found) throw fail(MESSAGES.SERVICE_TARGET_UNKNOWN, 'SERVICE_TARGET_UNKNOWN')
-    return { ...found, path: '/' }
+    return { ...found, path: address ? address.pathname + address.search : '/' }
   }
 
   /**
@@ -619,8 +616,9 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
 
   return {
     resolve,
+    findForCall: catalog.find,
     catalogForCall: services,
-    invalidate() { catalogGeneration++; catalog = undefined },
+    invalidate: catalog.invalidate,
     /**
      * Transparent fastest-path opener for desktop "打开" clicks:
      *   1. Service hosted by THIS computer -> 0ms direct http://127.0.0.1:<localPort> (or local gateway loopback if it has private authorization)
@@ -665,9 +663,10 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
       }
 
       // 2. Remote account/team device: probe Layer 2 LAN Encrypted TCP / WAN P2P Binary Mux.
-      const list = await services().catch(() => [])
-      const found = list.find(item => item.host === host && item.status === 'active')
-      if (!found) return null
+      const select = items => items.find(item => item.host === host)
+      // Do not force a directory refresh for arbitrary non-service links without a known host suffix.
+      const found = hostSuffix ? await catalog.find(select).catch(() => undefined) : select(await services().catch(() => []))
+      if (!found || found.status !== 'active') return null
 
       // If user already has a persistent local entry open, reuse it immediately.
       load()
@@ -942,6 +941,7 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
       for (const entry of entries) await open(entry).catch(error => log(`service entry ${entry.host}: ${error.message}`))
     },
     close() {
+      catalog.invalidate()
       for (const proxy of listening.values()) { proxy.close(); proxy.closeAllConnections?.() }
       listening.clear()
       for (const item of ephemeral.values()) {

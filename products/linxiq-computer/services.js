@@ -17,6 +17,7 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
+import { createServiceCatalogCache } from './service-catalog-cache.js'
 import { createGateway } from './service-gateway.js'
 import { createBrowserDirectBridge } from './service-browser-direct.js'
 import { normalizeDirectMode, normalizeDirectPaths } from './service-direct-resource.js'
@@ -116,7 +117,7 @@ function dtoUrl(dto) {
 }
 
 export function createServices({ home, direct, server, account, token, deviceId: deviceIdOf, log = () => {}, fetch: request = globalThis.fetch,
-  WebSocketImpl, timing = {},
+  WebSocketImpl, timing = {}, onDirectoryChanged = () => {},
   /** Each visitor's request let in: the service's name and who called (the assertion), for the activity. */
   onCall = () => {},
   /** A service went down (two looks in a row) or is back: { id, name, target?, state, since, at, error?, told, asked }. */
@@ -126,8 +127,18 @@ export function createServices({ home, direct, server, account, token, deviceId:
   let items = [], publisher, loadedFrom, remote = new Map(), polling = false, beat, syncTimer, closed = false, starting, publishing = false
   /** Server-known services missing from one sync so far (a single missed snapshot never deletes local state). */
   const missingSince = new Map()
-  /** The account's service hosts (agentOpenLink): { at, hosts }. */
-  let accountHosts
+  const accountHosts = createServiceCatalogCache({
+    scope: () => files().list, ttlMs: HOSTS_TTL_MS,
+    async load(signal, checkIdentity) {
+      const list = await call('GET', '/api/v1/services', undefined, { signal, checkIdentity })
+      return new Set((list.items ?? []).flatMap(item => {
+        if (item.status !== undefined && item.status !== 'active') return []
+        if (item.host) return [String(item.host).toLowerCase()]
+        try { return [new URL(item.url).host.toLowerCase()] } catch { return [] }
+      }))
+    },
+  })
+  function directoryChanged() { accountHosts.invalidate(); onDirectoryChanged() }
   const health = new Map()
   /** Services that did not answer just now, by key: how often in a row, since when. And those whose turn is being told, or could not be. */
   const silent = new Map(), telling = new Set(), untold = new Set()
@@ -180,10 +191,11 @@ export function createServices({ home, direct, server, account, token, deviceId:
     writeFileAtomic(list, JSON.stringify({ items, ...(publisher ? { publisher } : {}) }, null, 2) + '\n', 0o600)
   }
 
-  async function call(method, path, body, { wait, signal } = {}) {
+  async function call(method, path, body, { wait, signal, checkIdentity } = {}) {
     const base = server()
     if (!base) throw fail(notReady(), 'SERVICE_UNSUPPORTED')
     const access = await token()
+    checkIdentity?.()
     let response
     try {
       response = await request(new URL(path, base), {
@@ -194,7 +206,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
     const data = await response.json().catch(() => ({}))
     if (!response.ok) {
       const code = data?.error?.code ?? (response.status === 404 ? 'SERVICE_NOT_FOUND' : `HTTP_${response.status}`)
-      throw fail(MESSAGES[code] ?? `灵栖服务器拒绝了请求（${data?.error?.message ? `${data.error.message} ` : ''}${code}）`, code)
+      throw Object.assign(fail(MESSAGES[code] ?? `灵栖服务器拒绝了请求（${data?.error?.message ? `${data.error.message} ` : ''}${code}）`, code), { httpStatus: response.status })
     }
     return data
   }
@@ -509,6 +521,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
       if (by) item.by = by
       if (!items.includes(item)) items.push(item)
       remote.set(item.key, toRemote(dto, item.key))
+      directoryChanged()
       save()
       startLoops()
       void heartbeat()
@@ -538,6 +551,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
     }
     if (item.id) { gateway.revoke(item.id, Infinity); browserDirect.revoke(item.id, Infinity) }
     items = items.filter(entry => entry !== item); remote.delete(item.key); health.delete(item.key)
+    directoryChanged()
     save()
     if (!items.length) stopAll()
     return { removed: item.name }
@@ -554,6 +568,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
     item.paused = paused
     remote.set(item.key, entry)
     if (paused) { gateway.revoke(item.id, Infinity); browserDirect.revoke(item.id, Infinity) }
+    directoryChanged()
     save()
     return view(item)
   }
@@ -597,21 +612,19 @@ export function createServices({ home, direct, server, account, token, deviceId:
     },
     /**
      * An Agent's browser here opening `url`: the service's https address when it belongs to the account (its own or
-     * shared with it via a team; hosts read from GET /api/v1/services at most once a minute), else undefined.
+     * shared with it via a team; one scoped directory read per minute for hits; a known service-domain miss refreshes once), else undefined.
      */
     async agentOpenLink(url) {
       let address
       try { address = new URL(String(url)) } catch { return undefined }
       if (address.protocol !== 'https:') return undefined
-      if (!accountHosts || Date.now() - accountHosts.at > HOSTS_TTL_MS) {
-        const list = await call('GET', '/api/v1/services')
-        const hosts = (list.items ?? []).flatMap(item => {
-          if (item.host) return [String(item.host).toLowerCase()]
-          try { return [new URL(item.url).host.toLowerCase()] } catch { return [] }
-        })
-        accountHosts = { at: Date.now(), hosts: new Set(hosts) }
-      }
-      if (!accountHosts.hosts.has(address.host.toLowerCase())) return undefined
+      load()
+      const host = address.host.toLowerCase()
+      const suffix = publisher?.hostSuffix?.replace(/^\./, '').toLowerCase()
+      const hasHost = hosts => hosts.has(host)
+      const found = suffix && address.hostname.endsWith('.' + suffix)
+        ? await accountHosts.find(hasHost) : hasHost(await accountHosts.list())
+      if (!found) return undefined
       const local = direct && await direct(address.href).catch(()=>undefined)
       return local ?? this.openLink(address.href)
     },
@@ -665,7 +678,7 @@ export function createServices({ home, direct, server, account, token, deviceId:
       load()
       return items.filter(item => item.url).map(item => ({ name: item.name, url: item.url, status: view(item).status }))
     },
-    close() { closed = true; stopAll() },
+    close() { closed = true; accountHosts.invalidate(); stopAll() },
     /** Forgets this account's local service list (the Server's services are unchanged). */
     forget() { stopAll(); const { list, legacyTunnel } = files(); rmSync(list, { force: true }); rmSync(legacyTunnel, { force: true }); loadedFrom = undefined; load() },
     exists: () => existsSync(files().list),

@@ -245,13 +245,14 @@ export function createLinkServicesCoreTool(deps) {
     return Array.isArray(res?.items) ? res.items : []
   }
 
-  function matchItem(items, args) {
+  function matchItem(items, args, { unique = false } = {}) {
     const pick = list => {
-      if (args.serviceId) return list.find(s => s.id === args.serviceId)
-      if (args.slug) return list.find(s => s.slug === args.slug)
-      if (args.target) return list.find(s => s.host === args.target || s.url === args.target || s.slug === args.target || s.name === args.target)
-      if (args.name) return list.find(s => s.name === args.name)
-      return undefined
+      const matches = args.serviceId ? list.filter(s => s.id === args.serviceId)
+        : args.slug ? list.filter(s => s.slug === args.slug)
+        : args.target ? list.filter(s => s.host === args.target || s.url === args.target || s.slug === args.target || s.name === args.target)
+        : args.name ? list.filter(s => s.name === args.name) : []
+      if (unique && matches.length > 1) throw Object.assign(new Error('有多个匹配的服务，请用唯一的 serviceId 或完整地址'), { code: 'SERVICE_TARGET_AMBIGUOUS' })
+      return matches[0]
     }
     const localFirst = args.device && deps.isLocalDevice(args.device) ? items.filter(s => deps.isLocalDevice(s.deviceId)) : items
     return pick(localFirst) ?? pick(items)
@@ -303,7 +304,6 @@ export function createLinkServicesCoreTool(deps) {
           ...(args.slug !== undefined ? { slug: args.slug } : {}),
           ...(args.entry !== undefined ? { entry: args.entry } : {}),
         }, { localOnly: true, by: { kind: 'agent', name: agentLabel || deps.selfLabel?.() || 'Agent' } })
-        deps.serviceAccess?.()?.invalidate?.()
         return textResult(normalizeDto({ ...published, status: published.status ?? 'active', deviceId: published.deviceId }, published))
       }
 
@@ -322,20 +322,16 @@ export function createLinkServicesCoreTool(deps) {
           const which = localItem.key ?? localItem.id
           if (action === 'pause' || action === 'resume') {
             const view = await workbench.setPaused(which, action === 'pause')
-            deps.serviceAccess?.()?.invalidate?.()
             return textResult(normalizeDto({ ...item, ...view, deviceId: item.deviceId }, view))
           }
           await workbench.remove(which)
-          deps.serviceAccess?.()?.invalidate?.()
           return textResult({ removed: id })
         }
         if (action === 'pause' || action === 'resume') {
           const out = await deps.servicesV1({ op: 'patch', id, patch: { status: action === 'pause' ? 'paused' : 'active' } })
-          deps.serviceAccess?.()?.invalidate?.()
           return textResult(normalizeDto(out?.service ?? out))
         }
         await deps.servicesV1({ op: 'delete', id })
-        deps.serviceAccess?.()?.invalidate?.()
         return textResult({ removed: id })
       }
 
@@ -349,11 +345,14 @@ export function createLinkServicesCoreTool(deps) {
           if (!access) throw new Error('这台电脑还没有登录灵栖账号，不能调用共享服务')
           let target = args.target ?? args.url
           if (!target && (args.serviceId || args.slug || args.name)) {
-            // Reuse the authenticated service directory instead of fetching a second, unbounded registry.
-            const items = access.catalogForCall ? await access.catalogForCall(callSignal) : await registryItems()
+            // Look up the typed selector in the authenticated directory. Refresh a cached miss once,
+            // on the original budget, without reissuing the subsequent business request.
+            const pick = items => matchItem(items, args, { unique: true })
+            const item = access.findForCall ? await access.findForCall(pick, callSignal)
+              : pick(access.catalogForCall ? await access.catalogForCall(callSignal) : await registryItems())
             checkServiceDeadline(callSignal)
-            const item = matchItem(items, args)
-            target = item?.host ? `https://${item.host}` : (item?.slug ?? args.serviceId ?? args.slug ?? args.name)
+            if (!item) throw Object.assign(new Error('账号里没有这个服务'), { code: 'SERVICE_TARGET_UNKNOWN' })
+            target = item.host ? `https://${item.host}` : (item.slug ?? args.serviceId ?? args.slug ?? args.name)
           }
           if (!target) throw Object.assign(new Error('调用服务需要 serviceId、slug 或 target（https 地址/服务名）'), { code: 'INVALID_REQUEST' })
           const out = await access.call({
