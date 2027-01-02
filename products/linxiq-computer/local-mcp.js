@@ -905,7 +905,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const asked = controller.tools(device.deviceId, route, options)
       const { tools: offered } = await Promise.race([asked, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), TOOLS_TIMEOUT_MS).unref?.())])
       return { device, connector, route, offered: Array.isArray(offered) ? offered : null }
-    } catch { return { device, connector, route, offered: null } }
+    } catch (error) { return { device, connector, route, offered: null, ...(error?.code === 'LOCAL_SCHEMA_UNAVAILABLE' ? { localSchemaUnavailable: true } : {}) } }
   }))
 
   /** The catalog from the devices and the tool lists in so far; a device without its lists keeps the tools it had. */
@@ -984,7 +984,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         return offered.length || (isPlugin(route) && connector.resources) ? [{ ...connector, tools: offered }] : []
       }) } }))
     const settling = invalidated.size > 0 || hasPendingPlugins || pendingDescribes.size > 0 || pendingTools > 0 || pendingBehind
-    const unreachableList = unreachable ? [...unreachable.values()] : []
+    // Keep the local schema outage visible and retryable. Never claim discovery completed on an unverified local schema.
+    const unavailable = new Map(unreachable ?? [])
+    for (const device of devices) if (results.get(device.name)?.some(entry => entry.localSchemaUnavailable)) {
+      unavailable.set(device.deviceId, { deviceId: device.deviceId, name: device.name, platform: device.platform, reason: 'Local schema temporarily unavailable; refresh discovery.' })
+    }
+    const unreachableList = [...unavailable.values()]
     const now = Date.now()
     if (described.length > 0 || tools.size > 0) lastCatalogAt = now
     catalog = { at: (settling || unreachableList.length > 0) ? 0 : now, devices: described, tools, rejected: plugins.rejected, unreachable: unreachableList }

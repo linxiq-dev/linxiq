@@ -287,3 +287,33 @@ test('explicit directory refresh can recheck an online schema; offline cached pl
   assert.deepEqual(called,[['pc',false]])
   assert.ok(!(await request('tools/list',{})).result.tools.some(t=>t.name==='link_notes_read'))
 })
+
+
+test('unverified local schema is incomplete while a healthy peer is still usable', async t => {
+  const input = new PassThrough(), output = new PassThrough(), calls = []
+  const here = {deviceId:'local', name:'LOCAL', online:true, describe:describe('command')}
+  const peer = {deviceId:'peer', name:'PEER', online:true, describe:describe('command')}
+  let unavailable=true, now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const served=serveLocalMcp({version:'test',input,output,controller:{
+    devices:async()=>[here,peer],
+    tools:async id=>{
+      if (id==='local' && unavailable) throw Object.assign(Error('unverified local schema'),{code:'LOCAL_SCHEMA_UNAVAILABLE'})
+      return {tools:[tool('command')]}
+    },
+    resolve:async name=>name==='PEER'?peer:here,
+    call:async id=>{calls.push(id);return {content:[{type:'text',text:'ok'}]}},
+  }})
+  t.after(()=>{input.end();return served})
+  const {request}=client(input,output)
+  await request('initialize',{clientInfo:{name:'test',version:'1'}})
+  const listing=(await request('tools/list',{})).result
+  assert.equal(listing._meta['linxiq.com/discovery'].complete,false)
+  assert.ok(listing._meta['linxiq.com/discovery'].unreachableDevices.some(d=>d.deviceId==='local'))
+  assert.equal((await request('tools/call',{name:'link_command',arguments:{device:'PEER',command:'echo ok',task:'test'}})).result.content[0].text,'ok')
+  assert.deepEqual(calls,['peer'])
+  now+=2_000; unavailable=false
+  await request('tools/call',{name:'link_devices',arguments:{refresh:true}})
+  const refreshed=(await request('tools/list',{})).result
+  assert.equal(refreshed._meta?.['linxiq.com/discovery']?.complete??true,true)
+})
