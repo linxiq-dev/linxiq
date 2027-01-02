@@ -183,6 +183,9 @@ export class OwnerControl {
       proxy: process.env.NODE_USE_ENV_PROXY === '1' && Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy),
       takesProxy: typeof process.send === 'function', ...(process.env.INVOCATION_ID ? { supervisor: 'systemd' } : {}),
       online: host?.online === true, reconnecting: host?.reconnecting === true, accountRequired: host?.accountRequired === true, error: host?.error,
+      ...(host?.errorAt === undefined ? {} : { errorAt: host.errorAt, errorScope: host.errorScope }),
+      ...(host?.lastError === undefined ? {} : { lastError: host.lastError, lastErrorAt: host.lastErrorAt,
+        lastErrorScope: host.lastErrorScope, ...(host.lastErrorRecoveredAt === undefined ? {} : { lastErrorRecoveredAt: host.lastErrorRecoveredAt }) }),
       configured: !!this.settings.server, ...(this.guest?.() ? { guest: true } : {}), ...(this.assist ? { assist: this.assist.status() } : {}), paused: this.paused, switches: { exec: this.settings.connectors?.computer?.exec === true, files: this.settings.connectors?.computer?.files === true, ...(this.secureDesktop ? { secureDesktop: this.secureDesktop.allowed() } : {}), ...(process.platform === 'win32' ? { lockAfterRemote: this.settings.lockAfterRemote === true } : {}) },
       controllers, active: controllers.some(controller => controller.active), hudEndVersion: this.hudEndVersion, hud: hudLook(this.settings), terminals: this.terminals?.list().length ?? 0,
       // What the person here has to fix (problems.js): the tray marks it and offers the fix.

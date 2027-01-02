@@ -37,6 +37,7 @@ import { importPlaywrightFlow } from './flow-import.js'
 import { exportFlow } from './flow-export.js'
 import { hostStartsFlowBrowser, withFlowStartupTime } from './browser-target.js'
 import { newRequestId } from './link-lost.js'
+import { mcpDiagnostic } from './mcp-diagnostics.js'
 import { eachLine } from './lines.js'
 import { ENDED, refusedForGood, RESOURCES_CHANGED, TOOLS_CHANGED, UPDATED } from './resource-watch.js'
 import { whereToTurnOnAt } from './where-to.js'
@@ -452,7 +453,7 @@ function writeCatalog(file, catalog) {
   } catch {}
 }
 
-export function serveLocalMcp({ controller, version, preview, jev, caller, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, masterName, masterId, masterDeviceId, authorizeDevice, sharedCache = null, registerCatalogRefresh, input = process.stdin, output = process.stdout }) {
+export function serveLocalMcp({ controller, version, preview, jev, caller, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, masterName, masterId, masterDeviceId, authorizeDevice, sharedCache = null, registerCatalogRefresh, input = process.stdin, output = process.stdout, diagnostic = note => console.error('link.mcp.phase ' + JSON.stringify(note)) }) {
   const write = message => output.write(JSON.stringify(message) + '\n')
   const ownDeviceId = () => typeof masterDeviceId === 'function' ? masterDeviceId() : masterDeviceId
   const cacheFile = controller.home ? join(controller.home, 'mcp-catalog.json') : null
@@ -1074,7 +1075,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   }
 
   /** A device by name or ID; a browser by its "<computer>/<browser>" name (or a computer's browser ID after the slash). */
-  async function resolveDevice(name) {
+  async function resolveDevice(name, options) {
     if (String(name).includes('/')) {
       const wanted = name.toLowerCase()
       const find = rows => rows.find(row => row.browser && [row.name, `${row.computer}/${row.browser}`, ...(row.agent && row.profileName ? [`${row.computer}/${row.profileName}`] : [])].some(text => text.toLowerCase() === wanted))
@@ -1086,7 +1087,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         describe: { product: 'linxiq-browser', connectors: [{ type: 'browser', connector: browser.connector, tools: browser.tools ?? ['browser'] }] } }
       throw new Error(`No browser "${name}" is connected now (link_devices lists the browsers as <computer>/<browser>)`)
     }
-    return controller.resolve(name)
+    return controller.resolve(name, options)
   }
 
   /** A computer with what it says of itself (whether it has a desktop), where the list has it. */
@@ -1560,7 +1561,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     } catch (error) { giveBack({ deviceId, items }); throw error }
   }
 
-  async function callTool(name, args = {}, signal, context, progress, callId) {
+  async function callTool(name, args = {}, signal, context, progress, callId, trace) {
     signal.throwIfAborted()
     const confirming = handed.size || read.size ? confirmEvents() : undefined
     const declaredTool = listTools().find(t => t.name === name)
@@ -1849,10 +1850,21 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     if (toolName === 'files' && rest.action === 'write' && typeof rest.data === 'string' && writeBytes(rest.data, rest.encoding) > FILE_PIECE_BYTES) {
       return { content: [{ type: 'text', text: `This write is ${writeBytes(rest.data, rest.encoding)} bytes, more than the 1 MiB (1048576 bytes) one request takes: write the file in pieces of at most 1 MiB, append: true after the first. Nothing was sent.` }], isError: true }
     }
-    const target = toolName === 'services' && HERE.has(device.trim().toLowerCase()) && controller.here ? await hereDevice(signal) : await resolveDevice(device)
+    const here = toolName === 'services' && HERE.has(device.trim().toLowerCase()) && controller.here
+    // Ordinary account directory resolution cannot dispatch the requested tool.
+    // hereDevice / browser resolution can have their own preliminary calls; do
+    // not promise sent:false on those composite paths.
+    const ordinary = !here && !device.includes('/')
+    const resolve = () => here ? hereDevice(signal) : resolveDevice(device, { requestTag: trace?.requestTag, signal })
+    const target = trace ? await trace.step('directory-resolve', resolve, ordinary) : await resolve()
     signal.throwIfAborted()
-    await authorizeDevice?.(target.browser ? (catalog.devices.find(d => !d.browser && d.deviceId === target.deviceId) ?? target) : target, signal)
+    const authorize = () => authorizeDevice?.(target.browser ? (catalog.devices.find(d => !d.browser && d.deviceId === target.deviceId) ?? target) : target, signal)
+    if (trace) await trace.step('authorize', authorize, ordinary)
+    else await authorize()
     signal.throwIfAborted()
+    trace?.setPhase('prepare')
+    const requestId = () => trace?.nextRequestId(newRequestId) ?? newRequestId()
+    const invokeConnector = (...args) => trace ? trace.step('invoke', () => controller.call(...args)) : controller.call(...args)
     if (!entry || entry.routes) {
       const current = catalog.tools.get(toolName)
       const connector = !target.browser && target.online !== false && current?.routes?.get(target.deviceId)
@@ -1862,7 +1874,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (!isDeepStrictEqual(entry.tool.inputSchema, current.tool.inputSchema)) throw new Error(`The input schema for ${toolName} changed. List the tools again before calling it.`)
       signal.throwIfAborted()
       // One ID through every repeat of this call: a write of a plugin runs once there (plugins/writes.js).
-      return controller.call(target.deviceId, connector, toolName, rest, { signal, requestId: newRequestId() })
+      return invokeConnector(target.deviceId, connector, toolName, rest, { signal, requestId: requestId() })
     }
     if (Boolean(target.browser) !== (entry.connector === 'browser')) throw new Error(`${target.name ?? device} does not offer ${toolName}.`)
     // A tool the device does not offer (commands and files are off until its owner switches them on there).
@@ -1942,7 +1954,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           : signal
         // One ID through every repeat of this call, so that it runs once there whatever the link does (link-lost.js).
         callSignal?.throwIfAborted()
-        try { return await controller.call(target.deviceId, connector, toolName, input, { signal: callSignal, meta, requestId: newRequestId() }) }
+        try { return await invokeConnector(target.deviceId, connector, toolName, input, { signal: callSignal, meta, requestId: requestId() }) }
         catch (error) {
           if (reqTimeoutMs > 0 && (error?.name === 'TimeoutError' || callSignal?.aborted && !signal?.aborted)) {
             throw Object.assign(new Error(`link_browser ${input?.action ?? 'call'} timed out after ${Math.round(reqTimeoutMs / 1000)}s`), { code: 'BROWSER_TIMEOUT' })
@@ -1952,11 +1964,11 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           restarted = true
           await start()
           callSignal?.throwIfAborted()
-          return controller.call(target.deviceId, connector, toolName, input, { signal: callSignal, meta, requestId: newRequestId() })
+          return invokeConnector(target.deviceId, connector, toolName, input, { signal: callSignal, meta, requestId: requestId() })
         }
       }
       if (toolName === 'files' && COPY_ACTIONS.has(rest.action)) {
-        const call = (request, signal) => { signal?.throwIfAborted(); return controller.call(target.deviceId, connector, toolName, request, { signal, meta, requestId: newRequestId() }) }
+        const call = (request, signal) => { signal?.throwIfAborted(); return invokeConnector(target.deviceId, connector, toolName, request, { signal, meta, requestId: requestId() }) }
         return await copyFile(rest, { target, call, signal, progress })
       }
       // Notify the master before waiting: the person there may answer this very call.
@@ -2208,10 +2220,11 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (method === 'tools/call') {
         const cancel = new AbortController()
         calls.set(id, cancel)
+        const trace = mcpDiagnostic(newRequestId(), params.name, diagnostic)
         const token = params._meta?.progressToken
         const progress = token === undefined ? undefined : state => write({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, ...state } })
         try {
-          const result = await callTool(params.name, params.arguments ?? {}, cancel.signal, params._meta?.['linxiq.com/conversation'], progress, id)
+          const result = await callTool(params.name, params.arguments ?? {}, cancel.signal, params._meta?.['linxiq.com/conversation'], progress, id, trace)
           const answered = Array.isArray(result?.content) ? await fromScreens(params.arguments).catch(() => undefined) : undefined
           if (answered) result.content.push({ type: 'text', text: answered })
           write({ jsonrpc: '2.0', id, result })
@@ -2225,7 +2238,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           const text = cancel.signal.aborted ? `Cancelled: ${cancel.signal.reason?.message ?? ''}`
             : error?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp ? await controller.signInHelp().catch(() => String(error.message))
             : String(error?.message ?? error)
-          return write({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }], isError: true } })
+          return write({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }], isError: true, structuredContent: trace.failure(error) } })
         }
         finally { calls.delete(id) }
       }

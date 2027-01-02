@@ -4228,7 +4228,7 @@ async function start() {
           ? process.env.LINXIQ_MCP_ROOTS.split(delimiter)
           : []),
       ].map(p => String(p ?? '').trim()).filter(Boolean),
-      resolve: withAccountLink((link, name) => link.resolve(name, { selfDeviceId: hostId })),
+      resolve: withAccountLink((link, name, options) => link.resolve(name, { selfDeviceId: hostId, requestTag: options?.requestTag, signal: options?.signal })),
       resolveBrowser: withAccountLink((link, name) => link.resolveBrowser(name)),
       tools: async (deviceId, connector, options) => {
         const link = await desktopController()

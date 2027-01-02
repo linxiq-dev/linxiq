@@ -28,6 +28,7 @@ import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { gatewayFile, resolvePaths } from './paths.js'
 import { linesOf } from './lines.js'
 import { retiredToolMessage, validateToolArguments } from './mcp-validate.js'
+import { mcpErrorDetails } from './mcp-diagnostics.js'
 
 export const MCP_PROTOCOL_VERSION = '2025-06-18'
 export const CONTEXT_URI = 'linxiq://context'
@@ -600,7 +601,8 @@ export async function createLocalMcpGateway({
           return {
             jsonrpc: '2.0',
             id,
-            result: { isError: true, content: [{ type: 'text', text: `${err?.code ? `[${err.code}] ` : ''}${err?.message ?? String(err)}` }] },
+            result: { isError: true, content: [{ type: 'text', text: `${err?.code ? `[${err.code}] ` : ''}${err?.message ?? String(err)}` }],
+            structuredContent: details },
           }
         }
       }
@@ -640,7 +642,8 @@ export async function createLocalMcpGateway({
         return { jsonrpc: '2.0', id, result }
       } catch (err) {
         const outcome = err?.code === 'LINXIQ_OWN_UI' || err?.code === 'PERMISSION_DENIED' ? 'denied' : 'error'
-        audit({ agentLabel, tool: toolName, target: String(args?.device ?? 'local'), outcome, detail: { code: err?.code } })
+        const details = mcpErrorDetails(err, { phase: 'gateway' })
+        audit({ agentLabel, tool: toolName, target: String(args?.device ?? 'local'), outcome, detail: { code: details.code } })
         return {
           jsonrpc: '2.0',
           id,
