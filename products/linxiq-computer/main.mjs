@@ -4191,7 +4191,7 @@ async function start() {
   const currentLocalDiscoveryId = link => localDiscoveryId({ hostId, settings, runtime, link, control,
     busy: accountBusy || stopping || replacing, guest: Boolean(guest) })
   const localSchemaEligible = (link, deviceId, options) => admitLocalSchema({
-    deviceId, current: () => currentLocalDiscoveryId(link), listed: () => link.listed(), endpointId: hostId,
+    deviceId, current: () => currentLocalDiscoveryId(link), listed: () => link.listed(), endpointId: hostId, currentEndpoint: () => hostId,
     background: options?.background === true,
   })
   const describeLocalSelf = async () => {
@@ -4235,12 +4235,13 @@ async function start() {
         // Keep the full describeTimeoutMs budget for peer describes instead of letting a slow
         // WAN GET /api/v1/devices round-trip starve describe & plugin:wechat tools/list.
         const localDeviceId = options?.describe ? currentLocalDiscoveryId(link) : undefined
+        const localEndpointId = hostId
         return link.devices({
           ...options,
           ...(localDeviceId ? { localDeviceId, describeLocal: async row => {
-            if (row.deviceId !== currentLocalDiscoveryId(link) || !hasLocalDirectoryRow([row], row.deviceId, hostId)) throw new Error('Local host discovery changed')
+            if (row.deviceId !== currentLocalDiscoveryId(link) || hostId !== localEndpointId || !hasLocalDirectoryRow([row], row.deviceId, localEndpointId)) throw new Error('Local host discovery changed')
             const result = await describeLocalSelf()
-            if (row.deviceId !== currentLocalDiscoveryId(link)) throw new Error('Local host discovery changed')
+            if (row.deviceId !== currentLocalDiscoveryId(link) || hostId !== localEndpointId) throw new Error('Local host discovery changed')
             return result
           } } : {}),
         })
@@ -4258,9 +4259,10 @@ async function start() {
         const link = await desktopController()
         // Reuse the existing ordinary-account computer tools/list handler, including live
         // exec/files switches. Plugin/browser connectors retain their own authorization path.
+        const localEndpointId = hostId
         if (connector === 'computer' && await localSchemaEligible(link, deviceId, options)) {
           const reply = await servers.get('computer')({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/list' })
-          if (deviceId !== currentLocalDiscoveryId(link)) throw new Error('Local host discovery changed')
+          if (deviceId !== currentLocalDiscoveryId(link) || hostId !== localEndpointId) throw new Error('Local host discovery changed')
           if (reply?.error) throw new Error(reply.error.message)
           return reply.result
         }
@@ -4268,9 +4270,10 @@ async function start() {
       },
       describe: async (deviceId, options) => {
         const link = await desktopController()
+        const localEndpointId = hostId
         if (await localSchemaEligible(link, deviceId, options)) {
           const result = await describeLocalSelf()
-          if (deviceId !== currentLocalDiscoveryId(link)) throw new Error('Local host discovery changed')
+          if (deviceId !== currentLocalDiscoveryId(link) || hostId !== localEndpointId) throw new Error('Local host discovery changed')
           return result
         }
         return link.describe(deviceId, { quiet: true, background: options?.background === true })

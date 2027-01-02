@@ -32,6 +32,7 @@ test('local schema direct path must be present in controller directory; grants a
     assert.equal(hasLocalDirectoryRow([{...row,...value}],'host'),false)
   }
   assert.equal(hasLocalDirectoryRow(null,'host'),false)
+  assert.equal(hasLocalDirectoryRow([{...row,endpointId:'other'}],'host'),false)
 })
 
 
@@ -62,5 +63,6 @@ test('background self schema lookup fails closed instead of consuming a self cha
   await classify({...request,background:false})
   assert.equal(remote,2,'foreground still uses authoritative remote fallback')
   assert.equal(await admitLocalSchema({...request,listed:async()=>[{deviceId:'host',online:true}]}),true)
+  await assert.rejects(admitLocalSchema({...request,currentEndpoint:()=> 'replaced-endpoint',listed:async()=>[{deviceId:'host',online:true}]}),{code:'LOCAL_SCHEMA_UNAVAILABLE'})
   await assert.rejects(admitLocalSchema({...request,listed:async()=>{current='new-host';return [{deviceId:'host',online:true}]}}),{code:'LOCAL_SCHEMA_UNAVAILABLE'})
 })
