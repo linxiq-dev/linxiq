@@ -1850,12 +1850,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     if (toolName === 'files' && rest.action === 'write' && typeof rest.data === 'string' && writeBytes(rest.data, rest.encoding) > FILE_PIECE_BYTES) {
       return { content: [{ type: 'text', text: `This write is ${writeBytes(rest.data, rest.encoding)} bytes, more than the 1 MiB (1048576 bytes) one request takes: write the file in pieces of at most 1 MiB, append: true after the first. Nothing was sent.` }], isError: true }
     }
-    const here = toolName === 'services' && HERE.has(device.trim().toLowerCase()) && controller.here
+    const resolvingHereService = toolName === 'services' && HERE.has(device.trim().toLowerCase()) && controller.here
     // Ordinary account directory resolution cannot dispatch the requested tool.
     // hereDevice / browser resolution can have their own preliminary calls; do
     // not promise sent:false on those composite paths.
-    const ordinary = !here && !device.includes('/')
-    const resolve = () => here ? hereDevice(signal) : resolveDevice(device, { requestTag: trace?.requestTag, signal })
+    const ordinary = !resolvingHereService && !device.includes('/')
+    const resolve = () => resolvingHereService ? hereDevice(signal) : resolveDevice(device, { requestTag: trace?.requestTag, signal })
     const target = trace ? await trace.step('directory-resolve', resolve, ordinary) : await resolve()
     signal.throwIfAborted()
     const authorize = () => authorizeDevice?.(target.browser ? (catalog.devices.find(d => !d.browser && d.deviceId === target.deviceId) ?? target) : target, signal)
@@ -1863,7 +1863,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     else await authorize()
     signal.throwIfAborted()
     trace?.setPhase('prepare')
-    const requestId = () => trace?.nextRequestId(newRequestId) ?? newRequestId()
+    const nextConnectorRequestId = () => trace?.nextRequestId(newRequestId) ?? newRequestId()
     const invokeConnector = (...args) => trace ? trace.step('invoke', () => controller.call(...args)) : controller.call(...args)
     if (!entry || entry.routes) {
       const current = catalog.tools.get(toolName)
@@ -1874,7 +1874,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (!isDeepStrictEqual(entry.tool.inputSchema, current.tool.inputSchema)) throw new Error(`The input schema for ${toolName} changed. List the tools again before calling it.`)
       signal.throwIfAborted()
       // One ID through every repeat of this call: a write of a plugin runs once there (plugins/writes.js).
-      return invokeConnector(target.deviceId, connector, toolName, rest, { signal, requestId: requestId() })
+      return invokeConnector(target.deviceId, connector, toolName, rest, { signal, requestId: nextConnectorRequestId() })
     }
     if (Boolean(target.browser) !== (entry.connector === 'browser')) throw new Error(`${target.name ?? device} does not offer ${toolName}.`)
     // A tool the device does not offer (commands and files are off until its owner switches them on there).
@@ -1954,7 +1954,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           : signal
         // One ID through every repeat of this call, so that it runs once there whatever the link does (link-lost.js).
         callSignal?.throwIfAborted()
-        try { return await invokeConnector(target.deviceId, connector, toolName, input, { signal: callSignal, meta, requestId: requestId() }) }
+        try { return await invokeConnector(target.deviceId, connector, toolName, input, { signal: callSignal, meta, requestId: nextConnectorRequestId() }) }
         catch (error) {
           if (reqTimeoutMs > 0 && (error?.name === 'TimeoutError' || callSignal?.aborted && !signal?.aborted)) {
             throw Object.assign(new Error(`link_browser ${input?.action ?? 'call'} timed out after ${Math.round(reqTimeoutMs / 1000)}s`), { code: 'BROWSER_TIMEOUT' })
@@ -1964,11 +1964,11 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           restarted = true
           await start()
           callSignal?.throwIfAborted()
-          return invokeConnector(target.deviceId, connector, toolName, input, { signal: callSignal, meta, requestId: requestId() })
+          return invokeConnector(target.deviceId, connector, toolName, input, { signal: callSignal, meta, requestId: nextConnectorRequestId() })
         }
       }
       if (toolName === 'files' && COPY_ACTIONS.has(rest.action)) {
-        const call = (request, signal) => { signal?.throwIfAborted(); return invokeConnector(target.deviceId, connector, toolName, request, { signal, meta, requestId: requestId() }) }
+        const call = (request, signal) => { signal?.throwIfAborted(); return invokeConnector(target.deviceId, connector, toolName, request, { signal, meta, requestId: nextConnectorRequestId() }) }
         return await copyFile(rest, { target, call, signal, progress })
       }
       // Notify the master before waiting: the person there may answer this very call.

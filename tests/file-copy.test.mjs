@@ -196,7 +196,7 @@ test('hundreds of pieces go through the files tool of a computer, and leave a li
 })
 
 test('link_files send and fetch: inside the folders the app opened, progress told; elsewhere the command for the Agent\'s own shell', async t => {
-  const { base, here, there } = computers(t), { call } = createConnectors({ files: true }), done = []
+  const { base, here, there } = computers(t), { call } = createConnectors({ files: true }), done = [], diagnostics = []
   const pc = { deviceId: 'pc', name: 'TOWER-PC', platform: 'win32', online: true, describe: { product: 'linxiq', appVersion: '1', connectors: [{ type: 'computer', tools: ['files'] }] } }
   const input = new PassThrough(), output = new PassThrough(), waiting = new Map(), told = []
   let roots = [here], asked = 0
@@ -206,7 +206,7 @@ test('link_files send and fetch: inside the folders the app opened, progress tol
     else if (message.method === 'notifications/progress') told.push(message.params)
     else waiting.get(message.id)?.(message)
   })
-  const served = serveLocalMcp({ version: 'test', input, output, controller: { agentName: 'codex', command: 'linxiq', devices: async () => [pc], resolve: async () => pc,
+  const served = serveLocalMcp({ version: 'test', input, output, diagnostic: note => diagnostics.push(note), controller: { agentName: 'codex', command: 'linxiq', devices: async () => [pc], resolve: async () => pc,
     tools: async () => ({ tools: [{ name: 'files', description: 'Files.', inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['read', 'write'] }, path: { type: 'string' } }, required: ['action', 'path'] } }] }),
     call: async (deviceId, connector, name, args, options) => { done.push([args.action, options.requestId]); return { content: [{ type: 'text', text: (await call(connector, name, args, { requestId: options.requestId })).text }] } } } })
   t.after(() => { input.end(); return served })
@@ -224,8 +224,13 @@ test('link_files send and fetch: inside the folders the app opened, progress tol
   assert.match(sent.content[0].text, /^Copied to TOWER-PC: .*a\.bin, 2500000 bytes \(2\.5 MB\).*SHA-256 [0-9a-f]{64}, the same on both computers\.$/)
   assert.deepEqual([told.at(-1).progressToken, told.at(-1).progress, told.at(-1).total], ['p1', 2_500_000, 2_500_000])
   assert.match(done[0][1], /^[a-f0-9]{32}$/)
+  assert.ok(done.length > 1, 'composite send uses multiple connector requests')
+  assert.equal(new Set(done.map(([, id]) => id)).size, done.length, 'each distinct file part request has its own id')
+  assert.equal(diagnostics.find(note => note.phase === 'directory-resolve' && note.outcome === 'started').requestTag,
+    createHash('sha256').update(done[0][1]).digest('hex').slice(0, 16), 'first request matches directory trace')
   assert.notEqual((await files({ action: 'fetch', path: join(there, 'a.bin'), local: join(here, 'sub', 'c.bin') })).isError, true)
   assert.equal(asked, 1, 'the folders are asked for once')
+  assert.equal(new Set(done.map(([, id]) => id)).size, done.length, 'send and fetch never share a deduplication id')
 
   const before = done.length
   const refused = await files({ action: 'send', local: join(base, 'b.bin'), path: 'C:\\Users\\me\\b.bin' })
