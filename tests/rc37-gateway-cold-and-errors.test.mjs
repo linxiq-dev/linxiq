@@ -77,17 +77,20 @@ test('an outstanding initial account-directory refresh does not serialize indepe
 
 test('plugin exceptions are ordinary MCP errors, not broken sessions; core failures carry bounded diagnostics without safe-retry promises', { timeout: 5000 }, async t => {
   const audits = [], harmless = [], pluginCalls = []
+  const pluginCodes = ['PLUGIN_APPROVAL_REQUIRED', 'PLUGIN_SCOPE_CHANGED', 'PLUGIN_PAUSED', 'PLUGIN_UNAVAILABLE', 'PLUGIN_TIMEOUT']
+  const serviceCodes = ['SERVICE_DIRECTORY_CHANGED', 'SERVICE_TARGET_AMBIGUOUS', 'SERVICE_CALL_TIMEOUT', 'MAY_HAVE_RUN']
+  const customCode = 'PLUGIN_private_device_identifier'
   const synthetic = (message, code) => Object.assign(new Error(message), { code })
   let coreCalls = 0
   const gateway = await createLocalMcpGateway({
     audit(note) { audits.push(note) },
     coreTools: [{ name: 'core_failure', inputSchema: schema, call() { coreCalls++; throw synthetic('Unknown service', 'SERVICE_TARGET_UNKNOWN') } },
+      ...serviceCodes.map(code => ({ name: code.toLowerCase(), inputSchema: schema, call() { coreCalls++; throw synthetic('Fixture failure', code) } })),
       { name: 'local_status', inputSchema: schema, call() { harmless.push(1); return ok() } }],
   })
-  const customCode = 'arbitrary-plugin-private-identifier'
   gateway.registerPlugin({
-    id: 'fixture', tools: ['denied', 'custom'].map(name => ({ name, inputSchema: schema })),
-    call(name) { pluginCalls.push(name); throw synthetic('Fixture failure', name === 'denied' ? 'PERMISSION_DENIED' : customCode) },
+    id: 'fixture', tools: ['denied', 'custom', ...pluginCodes.map(code => code.toLowerCase())].map(name => ({ name, inputSchema: schema })),
+    call(name) { pluginCalls.push(name); throw synthetic('Fixture failure', name === 'denied' ? 'PERMISSION_DENIED' : name === 'custom' ? customCode : name.toUpperCase()) },
   })
   t.after(() => gateway.close())
   let sid, id = 0
@@ -126,6 +129,21 @@ test('plugin exceptions are ordinary MCP errors, not broken sessions; core failu
   assert.equal(audits.find(a => a.tool === 'link_fixture_denied').outcome, 'denied')
   const core = await call('core_failure')
   assert.equal(core.isError, true); assert.deepEqual(core.structuredContent, { code: 'SERVICE_TARGET_UNKNOWN', phase: 'gateway' })
-  assert.equal(coreCalls, 1); assert.deepEqual(pluginCalls, ['denied', 'custom'])
+  for (const code of pluginCodes) {
+    const result = await call('link_fixture_' + code.toLowerCase())
+    assert.equal(result.isError, true)
+    assert.deepEqual(result.structuredContent, { code, phase: 'gateway-plugin' })
+    assert.match(result.content[0].text, new RegExp(code))
+  }
+  for (const code of serviceCodes) {
+    const result = await call(code.toLowerCase())
+    assert.equal(result.isError, true)
+    assert.deepEqual(result.structuredContent, { code, phase: 'gateway' })
+    assert.match(result.content[0].text, new RegExp(code))
+  }
+  // Even when a first-party timeout or scope error reaches this boundary, a
+  // handler was entered; no code alone establishes that it is safe to retry.
+  assert.equal(coreCalls, 1 + serviceCodes.length)
+  assert.deepEqual(pluginCalls, ['denied', 'custom', ...pluginCodes.map(code => code.toLowerCase())])
   assert.deepEqual(await call('local_status'), ok()); assert.equal(harmless.length, 1)
 })
