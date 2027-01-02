@@ -1824,6 +1824,14 @@ async function start() {
     })().catch(error => { desktopLink = undefined; throw error })
     return desktopLink
   }
+  // Device events and missed events during control recovery invalidate the authoritative
+  // directory generation only, never the independent authenticated peer connections.
+  const invalidateControllerDirectory = () => {
+    const pending = desktopLink
+    if (pending) void pending.then(link => {
+      if (desktopLink === pending) link.invalidateDirectory()
+    }).catch(() => {})
+  }
   const desktopRecents = createDesktopRecents(home, () => hostId, line => console.warn(line))
   const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line),
     recent: desktopRecents.get, onPresented: desktopRecents.record, localAddresses: iceAddresses })
@@ -3591,6 +3599,7 @@ async function start() {
         if (frame.type === 'vault.handoff.notify') onVaultHandoff(frame.payload)
         if (frame.type === 'cloud.event' && frame.payload.kind === 'storage') scheduleV1DriveSync({ immediate: true })
         if (frame.type === 'cloud.event' && frame.payload.kind === 'device') {
+          invalidateControllerDirectory()
           syncDeviceNameFromServer(current)
           mcpDeviceTools?.refreshCatalog?.()
         }
@@ -3604,6 +3613,7 @@ async function start() {
           // This is the inbound Host socket. Independently authenticated outbound links have
           // their own liveness and revocation handling; an inbound reconnect does not invalidate them.
           console.log('host control reconnected; refreshing MCP catalog')
+          invalidateControllerDirectory()
           mcpDeviceTools?.refreshCatalog?.()
         }
       },
