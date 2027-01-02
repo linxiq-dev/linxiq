@@ -55,15 +55,75 @@ test('link_devices answers within its budget while a computer is still connectin
   assert.ok(took < 2_500, `answered in ${Math.round(took)} ms`)
   assert.match(listed.result.content[0].text, /TOWER-PC/)
   assert.doesNotMatch(listed.result.content[0].text, /gcp-tw \(linux/)
-  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_command'))
+  // A successful authoritative directory contains both computers; the slow
+  // one is not a verified callable row. Expose partial metadata without
+  // conflating unknown capabilities with offline membership.
+  const partial = listed.result._meta?.['linxiq.com/discovery']
+  assert.equal(partial?.incomplete, true)
+  assert.equal(partial.complete, false)
+  assert.equal(partial.pendingDeviceCount, 1)
+  assert.deepEqual(partial.unreachableDevices.map(({name, deviceId}) => ({name, deviceId})), [{name:'gcp-tw', deviceId:'slow'}])
+  assert.match(listed.result.content[0].text, /discovery is incomplete/i)
+  assert.match(listed.result.content[0].text, /gcp-tw \[linux\].*reported online.*not verified/i)
+  const partialTools = (await request('tools/list', {})).result
+  assert.deepEqual(partialTools._meta?.['linxiq.com/discovery'], partial)
+  assert.ok(partialTools.tools.some(item => item.name === 'link_command'))
+  assert.ok(!partialTools.tools.some(item => item.name === 'link_files'))
 
   // The slow computer answers later: it joins the list behind, and the Agent is told the tools changed.
   const before = notes.filter(note => note === 'notifications/tools/list_changed').length
   answerSlow()
   for (let i = 0; i < 40 && notes.filter(note => note === 'notifications/tools/list_changed').length === before; i++) await delay(25)
   assert.ok(notes.filter(note => note === 'notifications/tools/list_changed').length > before, 'told the tools changed')
-  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_files'))
-  assert.match((await request('tools/call', { name: 'link_devices', arguments: {} })).result.content[0].text, /gcp-tw \(linux/)
+  const convergedTools = (await request('tools/list', {})).result
+  assert.ok(convergedTools.tools.some(item => item.name === 'link_files'))
+  const converged = (await request('tools/call', { name: 'link_devices', arguments: {} })).result
+  assert.match(converged.content[0].text, /gcp-tw \(linux/)
+  assert.equal(converged._meta?.['linxiq.com/discovery'], undefined)
+  assert.equal(convergedTools._meta?.['linxiq.com/discovery'], undefined)
+  assert.doesNotMatch(converged.content[0].text, /discovery is incomplete/i)
+})
+
+test('a newer authority list removes a pending member; its old describe cannot restore the row or a route', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  const fast = {deviceId:'fast', name:'FAST', platform:'darwin', online:true, describe:describe('command')}
+  const pending = {deviceId:'gone', name:'GONE', platform:'linux', online:true}
+  let removed = false, lateDescribe, dispatched = 0, now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const served = serveLocalMcp({version:'test',input,output,controller:{
+    devices:async ({onDescribed} = {}) => {
+      onDescribed?.(fast)
+      if (removed) return [fast]
+      lateDescribe = onDescribed
+      return [fast, {...pending, describeError:'The device did not describe itself in time'}]
+    },
+    tools:async id=>({tools:[tool('computer'),tool(id==='fast'?'command':'files')]}),
+    resolve:async name=>{
+      if(name==='GONE') throw Object.assign(new Error('Membership no longer present'),{code:'DEVICE_REVOKED'})
+      return fast
+    },
+    call:async()=>{dispatched++;return {content:[{type:'text',text:'ok'}]}},
+  }})
+  t.after(()=>{input.end();return served})
+  const {request} = client(input,output)
+  await request('initialize',{clientInfo:{name:'test',version:'1'}})
+  await request('tools/list',{})
+  const old = (await request('tools/call',{name:'link_devices',arguments:{}})).result
+  assert.equal(old._meta?.['linxiq.com/discovery'].unreachableDevices[0].deviceId,'gone')
+  assert.doesNotMatch(old.content[0].text,/GONE \(linux/)
+  removed=true;now+=10_000
+  const verified = (await request('tools/call',{name:'link_devices',arguments:{refresh:true}})).result
+  assert.equal(verified._meta?.['linxiq.com/discovery'], undefined)
+  assert.doesNotMatch(verified.content[0].text,/GONE/)
+  lateDescribe?.({...pending, describe:describe('files')})
+  await delay(100)
+  const latest = (await request('tools/call',{name:'link_devices',arguments:{}})).result
+  assert.doesNotMatch(latest.content[0].text,/GONE/)
+  assert.equal(latest._meta?.['linxiq.com/discovery'],undefined)
+  assert.ok(!(await request('tools/list',{})).result.tools.some(t=>t.name==='link_files'))
+  const denied=(await request('tools/call',{name:'link_command',arguments:{device:'GONE',command:'echo fixture',task:'fixture'}})).result
+  assert.equal(denied.isError,true)
+  assert.equal(dispatched,0)
 })
 
 test('a computer whose tool list does not come in time keeps the tools it offered last time', async t => {
@@ -199,6 +259,12 @@ test('控制器长时间重连时，刷新快速返回缓存并标明在线状�
   assert.ok(Date.now() - start < 3000)
   assert.match(result.content[0].text, /离线缓存，设备在线状态未核实/)
   assert.match(result.content[0].text, /Mac/)
+  assert.equal(result.isError, true)
+  const partial = result._meta?.['linxiq.com/discovery']
+  assert.equal(partial?.incomplete, true)
+  assert.equal(partial.complete, false)
+  assert.equal(typeof partial.error, 'string')
+  assert.doesNotMatch(result.content[0].text, /reported online/)
 })
 
 test('a slow peer does not gate a usable first catalog or healthy built-in dispatch', async t => {
@@ -310,6 +376,10 @@ test('unverified local schema is incomplete while a healthy peer is still usable
   const listing=(await request('tools/list',{})).result
   assert.equal(listing._meta['linxiq.com/discovery'].complete,false)
   assert.ok(listing._meta['linxiq.com/discovery'].unreachableDevices.some(d=>d.deviceId==='local'))
+  const deviceList = (await request('tools/call',{name:'link_devices',arguments:{}})).result
+  assert.deepEqual(deviceList._meta?.['linxiq.com/discovery'], listing._meta['linxiq.com/discovery'])
+  assert.match(deviceList.content[0].text, /LOCAL.*reported online.*not verified/i)
+  assert.match(deviceList.content[0].text, /PEER/)
   assert.equal((await request('tools/call',{name:'link_command',arguments:{device:'PEER',command:'echo ok',task:'test'}})).result.content[0].text,'ok')
   assert.deepEqual(calls,['peer'])
   now+=2_000; unavailable=false

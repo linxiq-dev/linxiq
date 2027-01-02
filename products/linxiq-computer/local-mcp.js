@@ -1652,8 +1652,13 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const { devices } = catalog
       // A list that could not be fetched now is not "all offline": say why, and show the old list only as last seen.
       failure ??= lastError && Date.now() - catalog.at >= DISCOVERY_TTL_MS ? lastError : undefined
+      // Same completeness contract as tools/list, including an explicit distinction
+      // between an unavailable authority directory (error) and incomplete live
+      // capability descriptions. This is informational only, not an added route.
+      const discovery = discoveryMeta()
+      const discoveryFields = discovery ? { _meta: { 'linxiq.com/discovery': discovery } } : {}
       // Not signed in: a link the person allows in a browser (main.mjs signInHelp), not an error to retry.
-      if (failure?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp) return { content: [{ type: 'text', text: await controller.signInHelp({ email: args.email }) }], isError: true }
+      if (failure?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp) return { content: [{ type: 'text', text: await controller.signInHelp({ email: args.email }) }], isError: true, ...discoveryFields }
       if (failure) {
         const seen = devices
           .filter(device => device.online !== false)
@@ -1661,7 +1666,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         const cacheStamp = lastCatalogAt > 0
           ? `离线缓存，设备在线状态未核实（缓存时间 ${new Date(lastCatalogAt).toISOString()}，距今 ${Math.max(0, Math.round((Date.now() - lastCatalogAt) / 1000))} 秒）：`
           : '离线缓存，设备在线状态未核实（无已核实时间戳）：'
-        return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\n${cacheStamp}\n${seen.join('\n')}` : ''}` }], isError: true }
+        return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}\nWarning: Device discovery is incomplete; current directory membership and online status could not be verified.${seen.length ? `\n${cacheStamp}\n${seen.join('\n')}` : ''}` }], isError: true, ...discoveryFields }
       }
       // 1.0 has no independent account notebook. Cloud-drive AGENTS.md is injected by mcp-gateway.js.
       const purpose = {}
@@ -1688,10 +1693,17 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           return [line, ...(system ? [`  system: ${system}`] : []), ...(problems ? [problems] : []), ...uses.map(use => `  用途：${use}`),
             ...published.map(service => `  service: ${service.name} → ${service.url} (${service.status})`)].join('\n')
         }).join('\n')
-        : (unreachableList.length ? 'No linxiq device has described itself yet.' : 'No linxiq device is online in this account.')
+        : (unreachableList.length ? 'No linxiq device has described itself yet.'
+          : discovery ? 'No verified linxiq device details are available yet.' : 'No linxiq device is online in this account.')
+      const partialText = discovery
+        ? '\nWarning: Device discovery is incomplete. Missing device details or unverified capabilities do not mean that a device is offline; use only capabilities listed on ordinary device rows; each call still verifies current access.'
+          + (discovery.pendingDeviceCount ? ` ${discovery.pendingDeviceCount} device description(s) still pending.` : '')
+          + (discovery.pendingPluginDevices?.length ? ` Plugin discovery is pending on ${discovery.pendingPluginDevices.length} device(s).` : '')
+          + ' Call link_devices with refresh:true or re-list tools after notifications/tools/list_changed.'
+        : ''
       const unreachableText = unreachableList.length
-        ? `\nWarning: ${unreachableList.length} online device(s) did not complete describe (retrying in background; call link_devices with refresh:true in a moment):\n`
-          + unreachableList.map(d => `- ${d.name} [${d.platform}] — online, describe failed: ${d.reason}`).join('\n')
+        ? `\nDirectory reports these ${unreachableList.length} device(s) online, but live capability metadata is not fully verified:\n`
+          + unreachableList.map(d => `- ${d.name} [${d.platform}] — reported online, capabilities not verified: ${String(d.reason).startsWith('Local schema temporarily unavailable') ? d.reason : 'describe failed: ' + d.reason}`).join('\n')
         : ''
       const dupText = onlineHereCount > 1
         ? `\nNote: ${onlineHereCount} online device records match this host (machineId). You can remove stale duplicate entries in Devices settings.`
@@ -1703,7 +1715,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         : ''
       const library = flowsSource(devices)?.describe?.flows
       const flowsText = library?.count ? `\n做法库 (the account's flows, ${library.count}; ${FLOWS} list, then run instead of doing them step by step): ${library.flows.map(item => `${item.name} (${item.sites.join(', ')})`).join('; ')}` : ''
-      return { content: [{ type: 'text', text: `${text}${unreachableText}${dupText}${pluginHint}${flowsText}` }] }
+      return { content: [{ type: 'text', text: `${text}${partialText}${unreachableText}${dupText}${pluginHint}${flowsText}` }], ...discoveryFields }
     }
     if (name === AGENT_TOOL.name && (controller.agents || controller.agentsElsewhere)) {
       const isHere = item => !!masterId && item?.describe?.machineId === masterId
