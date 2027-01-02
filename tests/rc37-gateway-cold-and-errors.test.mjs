@@ -77,7 +77,8 @@ test('an outstanding initial account-directory refresh does not serialize indepe
 
 test('plugin exceptions are ordinary MCP errors, not broken sessions; core failures carry bounded diagnostics without safe-retry promises', { timeout: 5000 }, async t => {
   const audits = [], harmless = [], pluginCalls = []
-  const pluginCodes = ['PLUGIN_APPROVAL_REQUIRED', 'PLUGIN_SCOPE_CHANGED', 'PLUGIN_PAUSED', 'PLUGIN_UNAVAILABLE', 'PLUGIN_TIMEOUT']
+  const pluginCodes = ['PLUGIN_APPROVAL_REQUIRED', 'PLUGIN_SCOPE_CHANGED', 'PLUGIN_PAUSED', 'PLUGIN_UNAVAILABLE', 'PLUGIN_TIMEOUT',
+    'PLUGIN_LEASE_INVALID', 'PLUGIN_LEASE_MISMATCH', 'PLUGIN_LEASE_EXPIRED', 'PLUGIN_LEASE_REVOKED', 'PRO_PLAN_REQUIRED', 'PLUGIN_NOT_FOUND']
   const serviceCodes = ['SERVICE_DIRECTORY_CHANGED', 'SERVICE_TARGET_AMBIGUOUS', 'SERVICE_CALL_TIMEOUT', 'MAY_HAVE_RUN']
   const customCode = 'PLUGIN_private_device_identifier'
   const synthetic = (message, code) => Object.assign(new Error(message), { code })
