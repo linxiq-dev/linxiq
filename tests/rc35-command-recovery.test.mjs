@@ -8,7 +8,7 @@ import { executeCommand } from '../products/linxiq-computer/computer/operations.
 import { sayingWhy, callDevice } from '../products/linxiq-computer/link-lost.js'
 
 registerHooks({ resolve: (name, context, next) => name === '@local/linxiq-runtime'
-  ? { url: `data:text/javascript,${encodeURIComponent('export class ClientModeRuntime {}; export class ClientServerApi {}; export class IdentityStore {}; export class ServerCredentialStore {}; export const loadNodeRtcFactory = 0; export const serverStorageDirectory = () => ""')}`, shortCircuit: true }
+  ? { url: `data:text/javascript,${encodeURIComponent('export class ClientModeRuntime {}; export class ClientServerApi {}; export class IdentityStore {}; export class ServerCredentialStore {}; export const loadNodeRtcFactory = 0; export const serverStorageDirectory = () => ""; export { isPathIndependentConnectionRefusal } from ' + JSON.stringify(new URL('../core/runtime/dist/client-runtime-contract.js', import.meta.url).href))}`, shortCircuit: true }
   : next(name, context) })
 const { LinkController } = await import('../core/sdk/remote-controller/index.js')
 const marker = 'RC35_FIXTURE_OK'

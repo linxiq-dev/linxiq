@@ -12,7 +12,7 @@ import { mcpServer } from '../products/linxiq-computer/mcp.js'
 
 // The controller of the SDK as it is, over a network made here (its own runtime package is bundled in at build).
 registerHooks({ resolve: (name, context, next) => name === '@local/linxiq-runtime'
-  ? { url: `data:text/javascript,${encodeURIComponent('export class ClientModeRuntime {}; export class ClientServerApi {}; export class IdentityStore {}; export class ServerCredentialStore {}; export const loadNodeRtcFactory = 0; export const serverStorageDirectory = () => ""')}`, shortCircuit: true }
+  ? { url: `data:text/javascript,${encodeURIComponent('export class ClientModeRuntime {}; export class ClientServerApi {}; export class IdentityStore {}; export class ServerCredentialStore {}; export const loadNodeRtcFactory = 0; export const serverStorageDirectory = () => ""; export { isPathIndependentConnectionRefusal } from ' + JSON.stringify(new URL('../core/runtime/dist/client-runtime-contract.js', import.meta.url).href))}`, shortCircuit: true }
   : next(name, context) })
 const { LinkController } = await import('../core/sdk/remote-controller/index.js')
 
