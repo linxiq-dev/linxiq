@@ -188,3 +188,88 @@ test('two successive published hosts: 13 calls to the second process actual HTTP
   }
   assert.equal(listReads, 2); assert.equal(calls, 14); assert.equal(posts, 1)
 })
+
+test('account or server change while public bearer is pending cannot dispatch a stale side effect', async t => {
+  for (const change of ['account', 'server', 'same account sign-out/in']) {
+    const gated = deferred(), tokenEntered = deferred()
+    let account = 'A', server = 'https://control-a.test', reads = 0, posts = 0, block = true
+    const access = createServiceAccess({ home: '.', account: () => account, server: () => server,
+      token: async () => {
+        if (reads > 0 && block) { tokenEntered.resolve(); await gated.promise }
+        return 'fixture-' + account
+      },
+      fetch: async (url, opts) => {
+        if (new URL(url).pathname === '/api/v1/services') { reads++; return Response.json({ items: [row('shared')] }) }
+        if (opts.method === 'POST') posts++
+        return Response.json({})
+      } })
+    t.after(() => access.close())
+    await access.catalogForCall()
+    const core = createLinkServicesCoreTool({ serviceAccess: () => access })
+    const pending = core.call({ action: 'call', slug: 'shared', method: 'POST' }, {})
+    await tokenEntered.promise
+    if (change === 'account') account = 'B'
+    else if (change === 'server') server = 'https://control-b.test'
+    else { account = 'B'; access.invalidate(); account = 'A' }
+    const rejected = assert.rejects(pending, { code: 'SERVICE_DIRECTORY_CHANGED' })
+    block = false; gated.resolve()
+    await rejected
+    assert.equal(posts, 0, change)
+    // Explicit new caller can operate under current authority; the original write is not replayed.
+    await access.call({ target: 'shared', method: 'POST' })
+    assert.equal(posts, 1, change)
+  }
+})
+
+test('identity change while direct stream opens destroys the unused stream and does not fallback to HTTPS', async t => {
+  const { PassThrough } = await import('node:stream')
+  const entered = deferred(), gate = deferred(), stream = new PassThrough()
+  let account = 'A', requests = 0
+  const access = createServiceAccess({ home: '.', account: () => account, server: () => 'https://control.test', token: async () => 'fixture-' + account,
+    direct: { async connectStream() { entered.resolve(); return gate.promise } },
+    fetch: async (url, opts) => {
+      if (new URL(url).pathname === '/api/v1/services') return Response.json({ items: [row('shared')] })
+      requests++; return Response.json({})
+    } })
+  t.after(() => access.close())
+  await access.catalogForCall()
+  const core = createLinkServicesCoreTool({ serviceAccess: () => access })
+  const pending = core.call({ action: 'call', name: 'shared', method: 'POST', body: 'fixture' }, {})
+  await entered.promise
+  account = 'B'
+  const rejected = assert.rejects(pending, { code: 'SERVICE_DIRECTORY_CHANGED' })
+  gate.resolve({ stream, transport: 'lan-tcp' })
+  await rejected
+  assert.equal(stream.destroyed, true); assert.equal(requests, 0)
+})
+
+test('typed selector result cannot cross a directory generation before serviceAccess.call starts', async t => {
+  const { state, access } = world(t)
+  await access.catalogForCall()
+  const original = access.findForCall
+  access.findForCall = async (...args) => {
+    const found = await original(...args)
+    // The same label/host could remain valid when the new account signs in.
+    state.account = 'other'
+    return found
+  }
+  const core = createLinkServicesCoreTool({ serviceAccess: () => access })
+  await assert.rejects(core.call({ action: 'call', slug: 'old', method: 'POST' }, {}), { code: 'SERVICE_DIRECTORY_CHANGED' })
+  assert.equal(state.calls.length, 0)
+})
+
+test('identity change after business dispatch does not retry or report the already executed POST as unsent', async t => {
+  let account = 'A', requests = 0
+  const access = createServiceAccess({ home: '.', account: () => account, server: () => 'https://control.test', token: async () => 'fixture-' + account,
+    fetch: async (url, opts) => {
+      if (new URL(url).pathname === '/api/v1/services') return Response.json({ items: [row('shared')] })
+      assert.equal(opts.headers.authorization, 'Bearer fixture-A')
+      requests++
+      account = 'B'
+      return Response.json({ applied: true })
+    } })
+  t.after(() => access.close())
+  const response = await access.call({ target: 'shared', method: 'POST' })
+  assert.deepEqual(JSON.parse(response.body), { applied: true })
+  assert.equal(requests, 1)
+})

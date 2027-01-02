@@ -617,6 +617,7 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
   return {
     resolve,
     findForCall: catalog.find,
+    captureIdentity: catalog.captureIdentity,
     catalogForCall: services,
     invalidate: catalog.invalidate,
     /**
@@ -767,15 +768,19 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
     },
     connections() { load(); return { items: entries.map(view) } },
     /** One request to a service (the Agents' link_services call): streams large responses (>64 KiB, up to 100 MiB) to saveToPath or auto-spools without losing data. */
-    async call({ target, method = 'GET', path, headers = {}, body, saveToPath: saveToPathArg, timeoutMs, actor: _actor, signal }) {
+    async call({ target, method = 'GET', path, headers = {}, body, saveToPath: saveToPathArg, timeoutMs, actor: _actor, signal, checkIdentity: parentIdentity }) {
       // A single deadline from tool entry, including discovery, route selection, token, headers and the entire body.
+      const identity = catalog.captureIdentity()
+      const checkIdentity = () => { parentIdentity?.(); identity() }
       const id = randomBytes(8).toString('hex'), start = performance.now()
       let phase = 'directory', transport = 'unknown'
       const report = (event, extra = {}) => {
         try { log('service.call ' + JSON.stringify({ trace: id, phase, transport, event, elapsedMs: Math.round(performance.now() - start), ...extra })) } catch {}
       }
       const run = withServiceDeadline(timeoutMs, signal, async callSignal => {
+        checkIdentity()
         const found = await resolve(target, callSignal)
+        checkIdentity()
         report('directory_ready')
         phase = 'route'
         const at = typeof path === 'string' && path.startsWith('/') ? path : found.path
@@ -795,6 +800,7 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
         // Keep the authenticated catalog as source of truth and recheck live local service version.
         let directConn
         const workbench = localServices()
+        checkIdentity()
         const local = workbench?.resolveLocal?.(found.host)
         if (account() && found.status === 'active' && local?.active && local.id === found.id &&
             local.version === found.version && workbench?.peer) {
@@ -805,10 +811,11 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
           } catch { /* no request dispatched; use authoritative public route */ }
         }
         directConn ??= await tryDirectStream(found, callSignal, (step, detail) => report(step, detail))
-        try { checkServiceDeadline(callSignal) }
+        try { checkServiceDeadline(callSignal); checkIdentity() }
         catch (error) { directConn?.stream?.destroy(); throw error }
         transport = directConn?.transport ?? (directConn?.stream ? 'direct-unknown' : 'public-https')
         report('route_ready')
+        try { checkIdentity() } catch (error) { directConn?.stream?.destroy(); throw error }
         if (directConn?.stream) {
           const { stream } = directConn
           const reqHeaders = { ...merged, host: found.host, connection: 'close', ...(payload !== undefined ? { 'content-length': String(Buffer.byteLength(payload)) } : {}) }
@@ -837,18 +844,21 @@ export function createServiceAccess({ home, direct, localServices = () => undefi
         }
 
         phase = 'token'
-        const issued = await waitFor(callSignal, tokenFor)
+        checkIdentity()
+        const issued = await waitFor(callSignal, () => { checkIdentity(); return tokenFor() })
+        checkIdentity()
         report('token_ready'); phase = 'headers'
         merged.authorization = `Bearer ${issued.token}`
         const targetUrl = `https://${found.host}${at}`
         let response
         try {
-          response = await waitFor(callSignal, () => request(targetUrl, {
+          response = await waitFor(callSignal, () => { checkIdentity(); return request(targetUrl, {
             method: String(method).toUpperCase(), redirect: 'manual', signal: callSignal,
             headers: merged,
             ...(payload !== undefined ? { body: payload } : {}),
-          }), discardResponse)
+          }) }, discardResponse)
         } catch (error) {
+          if (error?.code === 'SERVICE_DIRECTORY_CHANGED') throw error
           checkServiceDeadline(callSignal)
           const causeCode = error?.cause?.code || error?.code
           const causeMsg = error?.cause?.message || error?.message || String(error)

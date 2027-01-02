@@ -2555,6 +2555,8 @@ async function start() {
     try { return await operation() } finally { accountBusy = false }
   }
   async function disconnectRemote() {
+    // Retire in-flight service directory identities even if the same account signs back in.
+    serviceAccess?.invalidate()
     const previous = runtime
     runtime = undefined
     clearTimeout(v1DriveSyncTimer)

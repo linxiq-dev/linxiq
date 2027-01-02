@@ -67,6 +67,12 @@ export function createServiceCatalogCache({ scope, load, ttlMs, now = () => perf
 
   return {
     invalidate,
+    captureIdentity() {
+      const key = identity(), gen = generation
+      return () => {
+        if (identity() !== key || generation !== gen) throw changed()
+      }
+    },
     async list(signal) {
       checkServiceDeadline(signal)
       const key = identity()

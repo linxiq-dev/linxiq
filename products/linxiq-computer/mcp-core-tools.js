@@ -336,13 +336,16 @@ export function createLinkServicesCoreTool(deps) {
       }
 
       if (action === 'call') {
+        const remote = args.device && !deps.isLocalDevice(args.device)
+        const access = remote ? undefined : deps.serviceAccess()
+        const checkIdentity = access?.captureIdentity?.()
         return withServiceDeadline(args.timeoutMs, signal, async callSignal => {
-          if (args.device && !deps.isLocalDevice(args.device)) {
+          if (remote) {
             const { device: _d, action: _a, op: _o, ...rest } = args
             return deps.callDevice({ args: { action: 'call', device: args.device, ...rest, target: args.target ?? args.url }, agentLabel, sessionId, requestId, signal: callSignal })
           }
-          const access = deps.serviceAccess()
           if (!access) throw new Error('这台电脑还没有登录灵栖账号，不能调用共享服务')
+          checkIdentity?.()
           let target = args.target ?? args.url
           if (!target && (args.serviceId || args.slug || args.name)) {
             // Look up the typed selector in the authenticated directory. Refresh a cached miss once,
@@ -355,8 +358,9 @@ export function createLinkServicesCoreTool(deps) {
             target = item.host ? `https://${item.host}` : (item.slug ?? args.serviceId ?? args.slug ?? args.name)
           }
           if (!target) throw Object.assign(new Error('调用服务需要 serviceId、slug 或 target（https 地址/服务名）'), { code: 'INVALID_REQUEST' })
+          checkIdentity?.()
           const out = await access.call({
-            target, signal: callSignal, method: args.method ?? 'GET', path: args.path,
+            target, signal: callSignal, checkIdentity, method: args.method ?? 'GET', path: args.path,
             headers: args.headers ?? {},
             ...(args.body !== undefined ? { body: args.body } : {}),
             ...(args.saveToPath !== undefined ? { saveToPath: args.saveToPath } : {}),
