@@ -8,7 +8,7 @@ export function localDiscoveryId({ hostId, settings, runtime, link, control, bus
     const host = runtime.hostStatus()
     const controller = link?.status?.()
     if (!host.online || host.authorized !== true || host.accountRequired ||
-        host.deviceId !== hostId || host.endpointId !== hostId || runtime.currentIdentity().deviceId !== hostId ||
+        typeof host.deviceId !== 'string' || !host.deviceId || host.endpointId !== hostId || runtime.currentIdentity().deviceId !== hostId ||
         !host.account || !controller?.signedIn || !controller.identityReady || !controller.deviceId ||
         !controller.serverUrl || new URL(controller.serverUrl).href !== new URL(settings.server).href ||
         typeof control?.check !== 'function') return undefined
@@ -16,12 +16,22 @@ export function localDiscoveryId({ hostId, settings, runtime, link, control, bus
     if (settings.account && String(settings.account).trim().toLowerCase() !== String(host.account).trim().toLowerCase()) return undefined
     if (controller.account && String(controller.account).trim().toLowerCase() !== String(host.account).trim().toLowerCase()) return undefined
     control.check({ deviceId: controller.deviceId }) // real signed-in controller ID; preserve owner disconnect.
-    return hostId
+    return host.deviceId
   } catch { return undefined }
 }
 
 /** Require membership in the signed-in controller's own current device directory. */
-export function hasLocalDirectoryRow(rows, deviceId) {
+export function hasLocalDirectoryRow(rows, deviceId, endpointId = deviceId) {
   return Boolean(deviceId && Array.isArray(rows) && rows.some(row =>
-    row.deviceId === deviceId && row.online === true && !row.harnessVersion && !row.organizationShare && !row.assistGrant))
+    row.deviceId === deviceId && (endpointId === deviceId || row.endpointId === endpointId) && row.online === true && !row.harnessVersion && !row.organizationShare && !row.assistGrant))
+}
+
+
+/** A transient catalogue miss must not turn a verified local schema probe into an encrypted self-connection. */
+export async function admitLocalSchema({ deviceId, current, listed, endpointId, background = false }) {
+  if (!deviceId || deviceId !== current()) return false
+  const rows = await Promise.resolve().then(listed).catch(() => null)
+  if (deviceId === current() && hasLocalDirectoryRow(rows, deviceId, endpointId)) return true
+  if (background) throw Object.assign(new Error('Local schema discovery temporarily unavailable'), { code: 'LOCAL_SCHEMA_UNAVAILABLE' })
+  return false
 }
