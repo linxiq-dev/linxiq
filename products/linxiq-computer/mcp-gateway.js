@@ -22,6 +22,7 @@
  */
 import { createServer, request as httpRequest } from 'node:http'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { existsSync, mkdirSync, readFileSync, rmSync, watch } from 'node:fs'
 import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
@@ -340,6 +341,7 @@ export async function createLocalMcpGateway({
         add({
           name: mapped,
           description: tool.description || `[${plugin.id}] ${tool.name}`,
+          ...(tool.annotations && { annotations: tool.annotations }),
           inputSchema: tool.inputSchema ?? { type: 'object', properties: {} },
         })
       }
@@ -850,9 +852,18 @@ export async function createLocalMcpGateway({
     },
     registerPlugin(plugin) {
       if (!plugin?.id) throw new Error('Plugin id is required')
-      dynamicPlugins.set(plugin.id, plugin)
-      broadcastNotification('notifications/tools/list_changed', {})
-      broadcastNotification('notifications/resources/updated', { uri: CONTEXT_URI })
+      const old = dynamicPlugins.get(plugin.id)
+      // Retain an immutable-for-comparison copy of the declaration even when
+      // a provider reuses/mutates objects. Never deduplicate the call handler.
+      const next = { ...plugin, tools: structuredClone(plugin.tools ?? []),
+        catalogMetadata: structuredClone(plugin.catalogMetadata ?? null) }
+      dynamicPlugins.set(plugin.id, next)
+      if (!old || !isDeepStrictEqual(old.tools, next.tools) || !isDeepStrictEqual(old.catalogMetadata, next.catalogMetadata)) {
+        broadcastNotification('notifications/tools/list_changed', {})
+      }
+      if (!old || (old.instructions ?? '') !== (next.instructions ?? '')) {
+        broadcastNotification('notifications/resources/updated', { uri: CONTEXT_URI })
+      }
     },
     unregisterPlugin(pluginId) {
       if (dynamicPlugins.delete(pluginId)) {

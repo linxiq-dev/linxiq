@@ -42,6 +42,11 @@ export function bindPluginHostToMcpGateway({
   log = null,
 }) {
   const registered = new Set()
+  let issuedSnapshot = 0
+  let appliedSnapshot = 0
+  const forget = id => {
+    if (registered.delete(id)) gateway.unregisterPlugin(id)
+  }
   const refreshInFlight = new Map()
   const lastRefreshFailedAt = new Map()
   const lastWarnAt = new Map()
@@ -106,6 +111,7 @@ export function bindPluginHostToMcpGateway({
   }
 
   async function sync() {
+    const generation = ++issuedSnapshot
     let snapshot
     if (typeof pluginHost?.status === 'function') {
       snapshot = await pluginHost.status()
@@ -113,14 +119,20 @@ export function bindPluginHostToMcpGateway({
       snapshot = await pluginHost.owner({ action: 'status' }).catch(() => null)
     }
     const installed = snapshot?.installed ?? snapshot?.plugins ?? []
-    const nextActive = new Set()
+    // A stale status or lease promise must never re-register a removed plugin.
+    // Only supersede an older sync once a newer status has actually returned.
+    if (generation < appliedSnapshot) return { active: [...registered] }
+    appliedSnapshot = generation
+    const active = installed.filter(plugin => plugin.enabled && (plugin.running === true || plugin.state === 'ready'))
+    const activeIds = new Set(active.map(plugin => plugin.id))
+    for (const id of registered) if (!activeIds.has(id)) forget(id)
 
-    for (const plugin of installed) {
-      const isLive = plugin.running === true || plugin.state === 'ready'
-      if (!isLive || !plugin.enabled) continue
-
-      // Verify 24h Ed25519 entitlement lease when configured; refresh online when expired, fall back to offline grace.
-      if (!await ensureLeaseAllows(plugin.id)) continue
+    await Promise.all(active.map(async plugin => {
+      // Do not cache this decision with the catalog: verify entitlement on every
+      // sync. Independent plugins must not wait for an unrelated lease refresh.
+      const allowed = await ensureLeaseAllows(plugin.id)
+      if (generation !== appliedSnapshot) return
+      if (!allowed) { forget(plugin.id); return }
 
       const rawTools = Array.isArray(plugin.liveTools) && plugin.liveTools.length
         ? plugin.liveTools
@@ -134,9 +146,19 @@ export function bindPluginHostToMcpGateway({
           ...(t.annotations ? { annotations: t.annotations } : {}),
         }))
 
-      nextActive.add(plugin.id)
       gateway.registerPlugin({
         id: plugin.id,
+        // Only stable route/policy signals belong here; do not fingerprint
+        // tokens, lease check times, process handles or diagnostics.
+        catalogMetadata: {
+          version: plugin.version,
+          accessRevision: plugin.accessRevision ?? snapshot?.accessRevision,
+          permissions: plugin.permissions,
+          liveCatalog: Boolean(plugin.liveTools?.length),
+          policies: Array.isArray(plugin.tools) ? plugin.tools.map(t => typeof t === 'string' ? { name: t } : {
+            name: t.name, scope: t.scope, effect: t.effect, prepares: t.prepares, approval: t.approval,
+          }) : [],
+        },
         ...(typeof plugin.instructions === 'string' && plugin.instructions.trim()
           ? { instructions: plugin.instructions.trim() }
           : {}),
@@ -166,15 +188,8 @@ export function bindPluginHostToMcpGateway({
           return response?.result ?? response
         },
       })
-    }
-
-    for (const prevId of [...registered]) {
-      if (!nextActive.has(prevId)) {
-        gateway.unregisterPlugin(prevId)
-        registered.delete(prevId)
-      }
-    }
-    for (const id of nextActive) registered.add(id)
+      registered.add(plugin.id)
+    }))
     return { active: [...registered] }
   }
 
