@@ -16,7 +16,8 @@ function fakeLink(log) {
     status: () => ({ serverUrl: 'https://remote.example' }),
     devices: async options => { log.push(['devices', options]); return [{ deviceId: 'pc', name: 'TOWER-PC' }] },
     resolve: async name => ({ deviceId: 'pc', name }),
-    tools: async (deviceId, connector) => ({ tools: [{ name: `${connector}-tool` }] }),
+    describe: async (id, opts) => { log.push(['describe', id, opts]); return { product:'linxiq' } },
+    tools: async (id, connector, opts) => { log.push(['tools', id, opts]); return { tools: [{ name: `${connector}-tool` }] } },
     call: (deviceId, connector, name, args, options) => {
       log.push(['call', name, options.meta ?? null])
       if (name !== 'slow') return Promise.resolve({ content: [{ type: 'text', text: 'done' }] })
@@ -60,6 +61,21 @@ test('one link per Agent serves all its processes, with the Agent\'s own sign-in
   assert.ok(log.some(entry => entry[0] === 'closed'))
   await proxies[1].resolve('TOWER-PC')
   assert.equal(opened.length, 2)
+})
+
+test('owner bridge preserves background discovery without treating quiet foreground requests as discovery', async t => {
+  const { base, home, log, links } = setup()
+  t.after(() => { links.close(); rmSync(base, { recursive:true, force:true }) })
+  const proxy = agentLinkProxy({ request: (params, signal) => links.handle({ agent:'codex', home, ...params }, signal) })
+  await proxy.devices()
+  log.length = 0
+  await proxy.describe('pc', {quiet:true})
+  await proxy.describe('pc', {quiet:true, background:true})
+  await proxy.tools('pc','computer',{background:true})
+  await proxy.tools('pc','computer')
+  assert.deepEqual(log.map(([op,,opts])=>[op,opts?.background]), [
+    ['describe',false], ['describe',true], ['tools',true], ['tools',false],
+  ])
 })
 
 test('only Agents of this computer, signed in, and a link no session uses closes', async t => {

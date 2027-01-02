@@ -695,7 +695,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
    * and one still connecting (a relay-only network, a link falling back) keeps what it said and offered last time.
    * Its answers, when they come, are merged in behind and the Agent is told the tools changed.
    */
-  async function lookup(force = false, { coldStart = false, timeoutMs } = {}) {
+  async function lookup(force = false, { coldStart = false, timeoutMs, explicitRefresh = false } = {}) {
     const cacheGeneration = sharedCache?.getGeneration?.()
     const invalidationAtStart = new Map(invalidated)
     const effectiveTimeout = timeoutMs ?? (coldStart ? Math.min(COLD_EMPTY_WAIT_MS, 8_000) : DEVICE_LIST_TIMEOUT_MS)
@@ -719,7 +719,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     let markUsable
     const firstUsable = new Promise(resolve => { markUsable = resolve })
     const ask = (device, kind = 'described') => {
-      if (device.closed) return
+      // Keep an offline row's last verified built-ins via merge(), but don't
+      // dial it for schemas. New calls still use the normal resolution path.
+      if (device.closed || device.online === false) return
       const prevKind = asked.get(device.name)
       if (prevKind === 'described' || (prevKind === 'fallback' && kind === 'fallback')) return
       asked.set(device.name, kind)
@@ -727,7 +729,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const gen = (askGen.get(device.name) ?? 0) + 1
       askGen.set(device.name, gen)
       if (mine === lookups) pendingTools++
-      pending.push(offeredBy(device).then(found => {
+      pending.push(offeredBy(device, { background: !explicitRefresh }).then(found => {
         if (outdated(device.deviceId) || askGen.get(device.name) !== gen) return
         if (kind === 'described' && !device.browser && invalidated.get(device.deviceId) === changeGeneration) {
           invalidated.delete(device.deviceId)
@@ -815,6 +817,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       }
     }
     const listed = rawListed.map(device => {
+      if (device.online === false && device.describe) return withoutPluginConnectors(device)
       if (device.describe || !known.get(device.deviceId)?.describe) return device
       const base = { ...device, describe: known.get(device.deviceId).describe }
       return fallbackIds.has(device.deviceId) ? withPendingPluginConnectors(base) : withoutPluginConnectors(base)
@@ -875,12 +878,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     const look = looks.get(deviceId) ?? 0
     let timeout
     const describe = await Promise.race([
-      Promise.resolve().then(() => controller.describe(deviceId)),
+      Promise.resolve().then(() => controller.describe(deviceId, { background: true, quiet: true })),
       new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('device describe timed out')), TOOLS_TIMEOUT_MS); timeout.unref?.() }),
     ]).finally(() => clearTimeout(timeout))
     if (describe?.product !== 'linxiq') { catalog.at = 0; toolsChanged(); return }
     const fresh = expand({ ...before, online: true, describe })
-    const results = await Promise.all(fresh.filter(device => !device.closed).map(async device => [device.name, await offeredBy(device, { quiet: true })]))
+    const results = await Promise.all(fresh.filter(device => !device.closed).map(async device => [device.name, await offeredBy(device, { background: true, quiet: true })]))
     // A whole new list came in meanwhile: it has this. So has a later look, after another change.
     if (listing !== list || looks.get(deviceId) !== look) return
     invalidated.delete(deviceId)
@@ -1628,7 +1631,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     if (name === `${PREFIX}devices`) {
       let failure
-      await discover(args.refresh === true).catch(error => { failure = lastError = error; return catalog })
+      await discover(args.refresh === true, { explicitRefresh: args.refresh === true }).catch(error => { failure = lastError = error; return catalog })
       // If a known plugin-bearing peer is still settling just past LOOKUP_BUDGET_MS, wait briefly so
       // direct `link_devices { refresh: true }` returns verified plugin tools instead of flashing discovering.
       if (!failure && hasPendingPlugins() && isSettling()) {

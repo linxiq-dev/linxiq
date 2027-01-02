@@ -4242,14 +4242,14 @@ async function start() {
         }
         return link.tools(deviceId, connector, options)
       },
-      describe: async deviceId => {
+      describe: async (deviceId, options) => {
         const link = await desktopController()
         if (await localSchemaEligible(link, deviceId)) {
           const result = await describeLocalSelf()
           if (deviceId !== currentLocalDiscoveryId(link)) throw new Error('Local host discovery changed')
           return result
         }
-        return link.describe(deviceId, { quiet: true })
+        return link.describe(deviceId, { quiet: true, background: options?.background === true })
       },
       resources: withAccountLink((link, deviceId, connector, method, params, options) => askPlugin(link, deviceId, connector, method, params, options)),
       subscribeResource: (sessionId, deviceId, connector, uri, options) => gatewaySubscriptions.subscribe(sessionId, deviceId, connector, uri, options),
@@ -5956,7 +5956,7 @@ else if (false) {
       resolveBrowser: healed((link, name) => link.resolveBrowser(name)),
       tools: healed((link, deviceId, connector, options) => link.tools(deviceId, connector, options)),
       // One computer again, because it said that its tools changed: over the link that is there, never a reason to open one.
-      describe: async deviceId => { if (!link) throw new Error('No link is open'); return link.describe(deviceId, { quiet: true }) },
+      describe: async (deviceId, options) => { if (!link) throw new Error('No link is open'); return link.describe(deviceId, { quiet: true, background: options?.background === true }) },
       // A connection that broke under it (that computer's runtime restarted, a sandbox reaped it): link-lost.js.
       call: healed(callDevice),
       endOperator: healed((link, deviceId, session) => link.endOperator(deviceId, session)),

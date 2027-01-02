@@ -235,11 +235,12 @@ test('a tools_changed event hides a stale plugin before delayed rediscovery; lat
   const pc = { deviceId: 'pc', name: 'PC', online: true, describe: { ...describe('command'),
     connectors: [...describe('command').connectors, { type: 'plugin:notes', tools: [plugin] }] } }
   const gone = describe('command'), slow = Promise.withResolvers()
+  const schemaCalls = [], describeCalls = []
   let signalEvent, changed = false, dispatched = 0
   const controller = {
-    devices: async () => [pc],
-    tools: async (_id, route) => ({ tools: [tool(route === 'plugin:notes' ? plugin : 'command')] }),
-    describe: async () => changed ? slow.promise : pc.describe,
+    devices: async () => [pc, { ...pc, deviceId:'gone', name:'GONE', online:false }],
+    tools: async (id, route, opts) => { schemaCalls.push({id,opts}); return { tools: [tool(route === 'plugin:notes' ? plugin : 'command')] } },
+    describe: async (id,opts) => { describeCalls.push({id,opts}); return changed ? slow.promise : pc.describe },
     resolve: async () => pc,
     call: async () => { dispatched++; return { content: [{ type:'text',text:'ok' }] } },
     onResourceNotification(listener) { signalEvent = listener; return () => {} },
@@ -259,4 +260,30 @@ test('a tools_changed event hides a stale plugin before delayed rediscovery; lat
   await delay(400)
   assert.ok(!(await request('tools/list',{})).result.tools.some(t => t.name === 'link_'+plugin))
   assert.ok(notes.includes('notifications/tools/list_changed'))
+  assert.ok(describeCalls.some(({id,opts})=>id==='pc' && opts?.background===true))
+  assert.ok(schemaCalls.some(({id,opts})=>id==='pc' && opts?.quiet===true && opts.background===true))
+  assert.ok(schemaCalls.every(({id,opts})=>id!=='gone' && opts?.background===true))
+})
+
+test('explicit directory refresh can recheck an online schema; offline cached plugin cannot persist', async t => {
+  const input = new PassThrough(), output = new PassThrough(), called = []
+  const host = { deviceId:'pc', name:'PC', online:true, describe:describe('command') }
+  const peer = { deviceId:'peer', name:'PEER', online:true, describe:{ ...describe('files'),
+    connectors:[{type:'plugin:notes',tools:['notes_read']}] } }
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const served = serveLocalMcp({ version:'test', input, output, controller:{
+    devices:async () => [host, peer],
+    tools:async (id,route,opts) => { called.push([id,opts?.background]); return {tools:[tool(route==='plugin:notes'?'notes_read':'command')]} },
+  } })
+  t.after(() => { input.end(); return served })
+  const {request} = client(input, output)
+  await request('initialize', {clientInfo:{name:'test',version:'1'}})
+  assert.ok((await request('tools/list',{})).result.tools.some(t=>t.name==='link_notes_read'))
+  peer.online=false
+  now+=2_000
+  called.length=0
+  await request('tools/call',{name:'link_devices',arguments:{refresh:true}})
+  assert.deepEqual(called,[['pc',false]])
+  assert.ok(!(await request('tools/list',{})).result.tools.some(t=>t.name==='link_notes_read'))
 })

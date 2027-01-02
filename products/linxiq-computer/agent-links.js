@@ -159,10 +159,10 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
         }
         case 'status': return { serverUrl: link.status()?.serverUrl }
         case 'devices': return await link.devices({ describe: args[0]?.describe === true, ...(Number.isFinite(args[0]?.describeTimeoutMs) ? { describeTimeoutMs: args[0].describeTimeoutMs } : {}) })
-        case 'describe': return await link.describe(args[0])
+        case 'describe': return await link.describe(args[0], { background: args[1]?.background === true })
         case 'resolve': return await link.resolve(args[0])
         case 'resolveBrowser': return await link.resolveBrowser(args[0])
-        case 'tools': return await link.tools(args[0], args[1])
+        case 'tools': return await link.tools(args[0], args[1], { background: args[2]?.background === true })
         case 'call': return await callDevice(link, args[0], args[1], args[2], args[3], { ...(args[4] ?? {}), signal })
         case 'mcp': {
           if (typeof args[1] !== 'string' || !args[1].startsWith('plugin:')) throw new Error('Not a plugin request an Agent sends through')
@@ -243,10 +243,10 @@ export function agentLinkProxy({ request, watch, onGone = () => {}, sessionId, s
     shared: true,
     status: () => ({ serverUrl }),
     devices: (options = {}) => op('devices', [{ describe: options.describe === true, ...(Number.isFinite(options.describeTimeoutMs) ? { describeTimeoutMs: options.describeTimeoutMs } : {}) }]),
-    describe: (deviceId, { quiet } = {}) => op('describe', [deviceId], undefined, quiet),
+    describe: (deviceId, { quiet, background } = {}) => op('describe', background === true ? [deviceId, { background: true }] : [deviceId], undefined, quiet),
     resolve: name => op('resolve', [name]),
     resolveBrowser: name => op('resolveBrowser', [name]),
-    tools: (deviceId, connector, { quiet } = {}) => op('tools', [deviceId, connector], undefined, quiet),
+    tools: (deviceId, connector, { quiet, background } = {}) => op('tools', background === true ? [deviceId, connector, { background: true }] : [deviceId, connector], undefined, quiet),
     call: (deviceId, connector, name, args, { signal, meta, requestId } = {}) => op('call', [deviceId, connector, name, args, { ...(meta ? { meta } : {}), ...(requestId ? { requestId } : {}) }], signal),
     mcp: (deviceId, connector, method, params, { signal } = {}) => op('mcp', [deviceId, connector, method, params], signal),
     subscribeResource: async (deviceId, connector, uri, { signal } = {}) => {
