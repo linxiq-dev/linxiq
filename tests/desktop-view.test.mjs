@@ -8,7 +8,20 @@ import { attachFilesChannel, attachScreenInput, closeScreenStreams, detachScreen
 import { createDesktopViewer } from '../products/linxiq-computer/viewer.js'
 import { createDesktopRecents } from '../products/linxiq-computer/desktop-window.js'
 
-test('only the selected offline registration is removed, regardless of duplicate names', async () => {
+// Directory-only fixtures must not start the real native standby process from a
+// release runner's cached build. The dedicated standby fixture below exercises
+// the actual window protocol; unrelated tests still read the foreground list.
+function withoutNativeStandby(t) {
+  const previous = process.env.LINXIQ_VIEW_STANDBY
+  process.env.LINXIQ_VIEW_STANDBY = '0'
+  t.after(() => {
+    if (previous === undefined) delete process.env.LINXIQ_VIEW_STANDBY
+    else process.env.LINXIQ_VIEW_STANDBY = previous
+  })
+}
+
+test('only the selected offline registration is removed, regardless of duplicate names', async t => {
+  withoutNativeStandby(t)
   const rows = [
     { name: 'TOWER-PC', deviceId: 'new', platform: 'win32', online: true },
     { name: 'TOWER-PC', deviceId: 'old', platform: 'win32', online: false },
@@ -22,6 +35,7 @@ test('only the selected offline registration is removed, regardless of duplicate
     runtime: { removeDevice: async id => removed.push(id) },
   }
   const viewer = createDesktopViewer({ controller: async () => link, name: 'viewer', self: () => 'self' })
+  t.after(() => viewer.closeAll())
   const peers = await viewer.peers()
   assert.deepEqual(peers.filter(peer => peer.canRemove).map(peer => peer.deviceId), ['old'])
   await assert.rejects(viewer.removeOffline('new'), /已在线/)
@@ -361,14 +375,30 @@ test('the device list someone looks at asks its computers to have their screen r
       return pending
     },
   }
-  const previous = process.env.LINXIQ_VIEW_BIN
-  process.env.LINXIQ_VIEW_BIN = join(tmpdir(), 'no-such-linxiq-view') // no window started here
-  t.after(() => { if (previous === undefined) delete process.env.LINXIQ_VIEW_BIN; else process.env.LINXIQ_VIEW_BIN = previous })
+  // This case must leave remote standby enabled: disabling it would prevent
+  // readyAhead() itself, which is what the test checks. On POSIX use a real
+  // private protocol stub rather than a nonexistent path (which falls back to
+  // the cached native binary). Always close both viewer instances on failure.
+  const previous = { LINXIQ_VIEW_STANDBY: process.env.LINXIQ_VIEW_STANDBY, LINXIQ_VIEW_BIN: process.env.LINXIQ_VIEW_BIN }
+  process.env.LINXIQ_VIEW_STANDBY = '1'
+  let dir
   const background = createDesktopViewer({ controller: async () => link, name: 'viewer' })
+  const looking = createDesktopViewer({ controller: async () => link, name: 'viewer' })
+  t.after(async () => {
+    background.closeAll()
+    looking.closeAll()
+    for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value
+    if (dir) await rm(dir, { recursive: true, force: true })
+  })
+  if (process.platform !== 'win32') {
+    dir = await mkdtemp(join(tmpdir(), 'linxiq-list-view-test-'))
+    const binary = join(dir, 'view')
+    await writeFile(binary, "#!/usr/bin/env node\nprocess.stdin.resume().on('end', () => process.exit(0))\n", { mode: 0o700 })
+    process.env.LINXIQ_VIEW_BIN = binary
+  }
   await background.peers({ background: true })
   await delay(10)
   assert.deepEqual(asked.filter(method => method === 'deviceTools/screenRtcFeatures'), [], 'the tray polling every 2 s asks nothing')
-  const looking = createDesktopViewer({ controller: async () => link, name: 'viewer' })
   await looking.peers()
   await delay(10)
   await looking.peers()
