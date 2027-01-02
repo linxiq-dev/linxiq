@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { generateKeyPair, signWithIdentity } from '../core/sdk/remote-crypto/dist/index.js'
@@ -447,51 +449,128 @@ function tombstoneCleared(manager) {
   return manager.status().tombstones === 0
 }
 
-test('真实 dsh-screen --assist-web 编码 H.264 Annex B → 桥接器 E2EE → 网页端 webAssistCrypto 解密并解析出 avc1 codec', {
-  skip: existsSync(process.env.DSH_SCREEN_BIN || DEFAULT_SCREEN) ? false : 'dsh-screen binary not built',
-}, async t => {
-  const binary = process.env.DSH_SCREEN_BIN || DEFAULT_SCREEN
+// The packaged screen engine and the prepack Homebrew engine both use
+// registries. Test with fresh private registry/encoder caches; never depend
+// on the user's registry, earlier tests, or the runner's existing cache.
+function isolatedNativeScreen() {
+  const root = mkdtempSync(join(tmpdir(), 'linxiq-assist-web-'))
+  const home = join(root, 'home')
+  const cache = join(root, 'tmp')
+  mkdirSync(home)
+  mkdirSync(cache)
+  const registry = join(root, 'registry.bin')
+  assert.equal(existsSync(registry), false, 'private GStreamer registry begins empty')
+  const spawnImpl = (file, args, options) => spawn(file, args, {
+    ...options,
+    env: { ...options.env, HOME: home, TMPDIR: cache, TMP: cache, TEMP: cache,
+      GST_REGISTRY: registry, GST_REGISTRY_1_0: registry },
+  })
+  return { binary: process.env.DSH_SCREEN_BIN || DEFAULT_SCREEN, spawnImpl, registry, cleanup: () => rmSync(root, { recursive: true, force: true }) }
+}
+
+async function actualH264E2ee(t, { binary, spawnImpl, waitForNativeReady = false }) {
   const relay = new FakeAssistRelay()
   const identity = generateKeyPair()
   const GRANT = 'grant-real-screen'
+  let tap, tapStarted, startupMs
   const bridge = createAssistWebBridge({
     grantId: GRANT, deviceId: 'dev-target', wsUrl: 'ws://relay.test/ws/v1/assist', deviceToken: 'dt',
     permissions: { mode: 'control' },
     signTranscript: bytes => signWithIdentity(identity.privateKey, Buffer.from(bytes).toString('utf8')),
-    videoTapFactory: opts => createDshScreenTap({ ...opts, source: { kind: 'test' }, fps: 15, startKbps: 1500, binary }),
+    videoTapFactory: opts => {
+      tap = createDshScreenTap({ ...opts, source: { kind: 'test', width: 320, height: 240 }, fps: 15, startKbps: 1500, binary, spawnImpl })
+      return {
+        ...tap,
+        // Capture the real bridge's startup promise, not a second tap or a guessed time delay.
+        start() {
+          const began = performance.now()
+          tapStarted = tap.start().then(meta => { startupMs = performance.now() - began; return meta })
+          return tapStarted
+        },
+      }
+    },
     WebSocketImpl: relay.WebSocketClass(),
     metaDelayMs: 30,
   })
-  t.after(() => bridge.close())
-  await bridge.start()
-  const helper = await helperConnect({ relay, grantId: GRANT, identityPub: identity.publicKey })
-  t.after(() => helper.ws.close(1000))
+  let helper
+  try {
+    await bridge.start()
+    helper = await helperConnect({ relay, grantId: GRANT, identityPub: identity.publicKey })
 
-  let metaSeen = false, keyframeCodec = null, framesDecoded = 0, lastTs = 0
-  const deadline = Date.now() + 8000
-  while (Date.now() < deadline && !(metaSeen && keyframeCodec)) {
-    const frame = await nextBinary(helper.ws)
-    const decoded = await helper.session.decryptFrame(frame)
-    if (decoded.channel === CHANNEL_CONTROL) {
-      if (decoded.message.t === 'meta') metaSeen = true
-      continue
+    if (waitForNativeReady) {
+      assert.ok(tapStarted, 'the authenticated helper caused the bridge to start the actual native tap')
+      // createDshScreenTap.start() already enforces the production 15s startup
+      // contract. A brand-new GStreamer registry may enumerate system plugins
+      // before it can emit started; don't conflate that with the 3s media budget.
+      await tapStarted
+      assert.ok(startupMs < 15_000, 'actual native startup within the existing 15s product deadline')
+      assert.equal(tap.isRunning(), true, 'the real native tap reported started and is running')
+      assert.equal(bridge.status().ready, true, 'E2EE relay remains ready after native preparation')
     }
-    assert.equal(decoded.channel, CHANNEL_VIDEO)
-    assert.equal(decoded.codec, CODEC_H264)
-    assert.ok(decoded.timestampUs > lastTs, 'video timestamps strictly increasing')
-    lastTs = decoded.timestampUs
-    if (decoded.keyframe && !keyframeCodec) {
-      keyframeCodec = parseH264CodecFromAnnexB(decoded.data)
-      assert.ok(decoded.width > 0 && decoded.height > 0)
+
+    let metaSeen = false, keyframeCodec = null, framesDecoded = 0, lastTs = 0
+    const frameBegan = performance.now()
+    const deadline = Date.now() + 8000
+    while (Date.now() < deadline && !(metaSeen && keyframeCodec)) {
+      const frame = await nextBinary(helper.ws)
+      const decoded = await helper.session.decryptFrame(frame)
+      if (decoded.channel === CHANNEL_CONTROL) {
+        if (decoded.message.t === 'meta') metaSeen = true
+        continue
+      }
+      assert.equal(decoded.channel, CHANNEL_VIDEO)
+      if (!framesDecoded) assert.ok(performance.now() - frameBegan < 3000, 'first real encrypted media frame within 3s')
+      assert.equal(decoded.codec, CODEC_H264)
+      assert.ok(decoded.timestampUs > lastTs, 'video timestamps strictly increasing')
+      lastTs = decoded.timestampUs
+      if (decoded.keyframe && !keyframeCodec) {
+        keyframeCodec = parseH264CodecFromAnnexB(decoded.data)
+        assert.equal(decoded.width, 320)
+        assert.equal(decoded.height, 240)
+      }
+      framesDecoded++
     }
-    framesDecoded++
+    assert.equal(metaSeen, true, 'helper decrypted meta control frame')
+    assert.ok(keyframeCodec && /^avc1\.[0-9a-f]{6}$/i.test(keyframeCodec), `parsed WebCodecs codec string: ${keyframeCodec}`)
+    assert.ok(framesDecoded >= 1)
+    assert.ok(bridge.status().videoFrames >= 1, 'bridge sent an actual native H.264 frame')
+
+    assert.ok(tapStarted, 'bridge started a native tap')
+    await tapStarted
+    assert.ok(startupMs < 15_000, 'actual native startup within the existing 15s product deadline')
+    assert.equal(tap.isRunning(), true, 'native H.264 tap still running')
+    t.diagnostic(`actual native startup ${Math.round(startupMs)}ms; E2EE media verified in ${Math.round(performance.now() - frameBegan)}ms after ${waitForNativeReady ? 'native readiness' : 'helper handshake'}`)
+    await bridge.close('done')
+  } finally {
+    await bridge.close('test-end')
+    helper?.ws.close(1000)
   }
-  assert.equal(metaSeen, true, 'helper decrypted meta control frame')
-  assert.ok(keyframeCodec && /^avc1\.[0-9a-f]{6}$/i.test(keyframeCodec), `parsed WebCodecs codec string: ${keyframeCodec}`)
-  assert.ok(framesDecoded >= 1)
+}
 
-  await bridge.close('done')
-  void CHANNEL_VIDEO; void CHANNEL_CONTROL
+const nativeScreenTest = () => existsSync(process.env.DSH_SCREEN_BIN || DEFAULT_SCREEN) ? false : 'dsh-screen binary not built'
+
+test('真实 dsh-screen 冷启动：隔离注册表，在原有原生启动期限内准备 H.264，再按原媒体期限 E2EE 解密', {
+  skip: nativeScreenTest(),
+}, async t => {
+  const fixture = isolatedNativeScreen()
+  try {
+    await actualH264E2ee(t, { ...fixture, waitForNativeReady: true })
+    assert.ok(existsSync(fixture.registry), 'cold native execution populated its own registry')
+  } finally { fixture.cleanup() }
+})
+
+test('真实 dsh-screen --assist-web 编码 H.264 Annex B → 桥接器 E2EE → 网页端 webAssistCrypto 解密并解析出 avc1 codec', {
+  skip: nativeScreenTest(),
+}, async t => {
+  const fixture = isolatedNativeScreen()
+  try {
+    // Warm via an actual encrypted H.264 stream from this exact binary, not a
+    // stub or inherited registry; the next run retains its original 3s wait
+    // starting at the authenticated helper connection (no readiness wait).
+    await actualH264E2ee(t, { ...fixture, waitForNativeReady: true })
+    assert.ok(existsSync(fixture.registry), 'actual warm-up produced the private registry')
+    await actualH264E2ee(t, fixture)
+  } finally { fixture.cleanup() }
 })
 
 test('Web E2EE 提权：被控 widen 失败时本地权限与输入闸门不放大，成功后才放开', async t => {
