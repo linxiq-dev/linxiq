@@ -246,14 +246,29 @@ export function servicePeerHost({
       if (peer.signal.aborted) { try { adapter.close() } catch {} denied() }
 
       const p2pId = randomUUID()
-      const entry = { id: p2pId, connection: peer.connectionId, adapter, mux: null }
+      const entry = {
+        id: p2pId, connection: peer.connectionId, caller: peer.deviceId, adapter, mux: null,
+        serviceId: service.id, host: service.host, version: service.version, user,
+        trickleReply: data.trickleReply === 1, gathered: new Set(), received: new Set(),
+      }
+      const receive = async candidates => {
+        for (const c of Array.isArray(candidates) ? candidates.slice(0, 16) : []) {
+          if (entry.received.size >= 16) break
+          if (!isUsableP2pCandidate(c) || entry.received.has(c)) continue
+          if (p2pPeers.get(p2pId) !== entry || peer.signal.aborted) denied()
+          validatePeer(peer)
+          entry.received.add(c)
+          await adapter.addIceCandidate(c)
+        }
+      }
+      entry.receive = receive
       p2pPeers.set(p2pId, entry)
       const onAbort = () => dropP2pPeer(p2pId)
       peer.signal.addEventListener('abort', onAbort, { once: true })
 
-      const gathered = []
       adapter.onIceCandidate(cand => {
-        if (gathered.length < 16 && isUsableP2pCandidate(cand)) gathered.push(cand)
+        if (p2pPeers.get(p2pId) === entry && !peer.signal.aborted &&
+            entry.gathered.size < 16 && isUsableP2pCandidate(cand)) entry.gathered.add(cand)
       })
       adapter.onConnectionStateChange(st => {
         if (st === 'failed' || st === 'closed') {
@@ -278,12 +293,11 @@ export function servicePeerHost({
 
       try {
         const answerSdp = await adapter.acceptOfferAndCreateAnswer(data.sdp)
-        for (const c of Array.isArray(data.candidates) ? data.candidates.slice(0, 16) : []) {
-          if (isUsableP2pCandidate(c)) await adapter.addIceCandidate(c)
-        }
+        await receive(data.candidates)
         await new Promise(resolve => { const t = setTimeout(resolve, 140); t.unref?.() })
         validatePeer(peer)
-        return { id: p2pId, sdp: answerSdp, candidates: gathered }
+        if (p2pPeers.get(p2pId) !== entry || peer.signal.aborted) denied()
+        return { id: p2pId, sdp: answerSdp, candidates: [...entry.gathered], ...(entry.trickleReply ? { trickleReply: 1 } : {}) }
       } catch (error) {
         peer.signal.removeEventListener('abort', onAbort)
         dropP2pPeer(p2pId)
@@ -294,11 +308,28 @@ export function servicePeerHost({
 
     if (op === 'direct_p2p_cand') {
       const entry = p2pPeers.get(data.id)
-      if (!entry || entry.connection !== peer.connectionId) return {}
-      for (const c of Array.isArray(data.candidates) ? data.candidates.slice(0, 16) : []) {
-        if (isUsableP2pCandidate(c)) await entry.adapter.addIceCandidate(c)
+      if (!entry || entry.connection !== peer.connectionId || entry.caller !== peer.deviceId) return {}
+      validatePeer(peer)
+      const pull = entry.trickleReply && data.pull === true
+      const known = Number.isInteger(data.known) && data.known >= 0 && data.known <= 16 ? data.known : 0
+      const additions = (Array.isArray(data.candidates) ? data.candidates.slice(0, 16) : [])
+        .filter(c => isUsableP2pCandidate(c) && !entry.received.has(c))
+      // Only refresh authority for an actual exchange. Empty capability polls send no host
+      // address data; a revoked/removed service cannot disclose newly gathered addresses.
+      const sends = pull && entry.gathered.size > known
+      if (additions.length || sends) {
+        const user = await authorize(peer, { directOnly: false })
+        const service = await lookup(entry.host, { fresh: true })
+        if (p2pPeers.get(data.id) !== entry || peer.signal.aborted || user !== entry.user ||
+            service?.status !== 'active' || service.id !== entry.serviceId ||
+            (service.device ?? service.deviceId) !== device() || service.version !== entry.version ||
+            !isAuthorizedUser(service, user)) denied()
+        validatePeer(peer)
+        await entry.receive(additions)
       }
-      return {}
+      if (p2pPeers.get(data.id) !== entry || peer.signal.aborted) denied()
+      validatePeer(peer)
+      return sends ? { candidates: [...entry.gathered] } : {}
     }
 
     // LAN / Tailscale Encrypted TCP negotiation (allowed even while peer.mode is relay/LAN/P2P,
@@ -467,6 +498,7 @@ export function directServices({
   const negativeTcpCache = new Map() // deviceId -> until ms (avoid re-probing unreachable WAN TCP every req)
   const negativeP2pCache = new Map() // deviceId -> until ms
   const nativePool = useNativeWorker ? createNativeRtcWorkerPool() : null
+  let p2pGeneration = 0
 
   async function ensureP2pSession(deviceId, client, service) {
     const existing = p2pSessions.get(deviceId)
@@ -475,6 +507,8 @@ export function directServices({
     const negUntil = negativeP2pCache.get(deviceId) ?? 0
     if (negUntil > Date.now()) return null
 
+    const generation = p2pGeneration
+    const current = () => generation === p2pGeneration
     const inflight = (async () => {
       let adapter = null
       try {
@@ -497,21 +531,27 @@ export function directServices({
           })
         }
         adapter = await buildOfferAdapter()
+        if (!current()) denied()
 
-        const localCands = []
+        const localCands = new Set()
+        const sentCands = new Set()
+        const remoteCands = new Set()
         let remotePeerId = null
         let dcResolve, dcReject
         const dcReady = new Promise((res, rej) => { dcResolve = res; dcReject = rej })
         dcReady.catch(() => {})
 
         adapter.onIceCandidate(cand => {
-          if (!isUsableP2pCandidate(cand)) return
-          if (remotePeerId) {
-            void client.rpc('service.direct', { op: 'direct_p2p_cand', id: remotePeerId, candidates: [cand] }, undefined, { timeoutMs: 2_000 }).catch(() => {})
-          } else if (localCands.length < 16) {
-            localCands.push(cand)
-          }
+          if (current() && localCands.size < 16 && isUsableP2pCandidate(cand)) localCands.add(cand)
         })
+        const receive = async (items, stop = () => false) => {
+          for (const c of Array.isArray(items) ? items.slice(0, 16) : []) {
+            if (!current() || stop() || remoteCands.size >= 16) return
+            if (!isUsableP2pCandidate(c) || remoteCands.has(c)) continue
+            remoteCands.add(c)
+            await adapter.addIceCandidate(c)
+          }
+        }
         adapter.onConnectionStateChange(st => {
           if (st === 'failed' || st === 'closed') {
             dcReject(new Error('p2p connection failed'))
@@ -526,25 +566,57 @@ export function directServices({
         const offerSdp = await adapter.createOffer()
         await new Promise(resolve => { const t = setTimeout(resolve, 180); t.unref?.() })
 
+        if (!current()) denied()
+        const offeredCands = [...localCands]
+        for (const c of offeredCands) sentCands.add(c)
         const reply = await client.rpc('service.direct', {
           op: 'direct_p2p_offer',
           service: service.id,
           host: service.host,
           sdp: offerSdp,
-          candidates: localCands,
+          candidates: offeredCands,
+          trickleReply: 1,
         }, undefined, { timeoutMs: 3_500 })
+        if (!current()) denied()
         if (!reply?.sdp || !reply?.id) throw new Error('p2p offer rejected')
         remotePeerId = reply.id
         await adapter.setRemoteAnswer(reply.sdp)
-        for (const hc of Array.isArray(reply.candidates) ? reply.candidates : []) {
-          if (isUsableP2pCandidate(hc)) await adapter.addIceCandidate(hc)
-        }
+        if (!current()) denied()
+        await receive(reply.candidates)
 
-        let openTimer
+        // Preserve the existing 3s DataChannel-open budget. New peers explicitly advertise
+        // bidirectional trickle support; old peers still receive ordinary late caller candidates.
+        // At most one RPC at a time, only during negotiation; never replay a business stream.
+        let stopPump = false, openTimer
+        const end = performance.now() + 3_000
+        const pump = async () => {
+          for (let attempt = 0; attempt < 21 && current() && !stopPump; attempt++) {
+            const remaining = end - performance.now()
+            if (remaining <= 0) return
+            const unsent = [...localCands].filter(c => !sentCands.has(c))
+            if (unsent.length || reply.trickleReply === 1) {
+              try {
+                const answer = await client.rpc('service.direct', {
+                  op: 'direct_p2p_cand', id: remotePeerId, candidates: unsent,
+                  ...(reply.trickleReply === 1 ? { pull: true, known: remoteCands.size } : {}),
+                }, undefined, { timeoutMs: Math.max(1, Math.min(2_000, Math.ceil(remaining))) })
+                if (!current() || stopPump || performance.now() >= end) return
+                for (const c of unsent) sentCands.add(c)
+                if (reply.trickleReply === 1) await receive(answer?.candidates, () => stopPump || performance.now() >= end)
+              } catch (error) {
+                if (isServiceDirectDenial(error)) throw error
+              }
+            }
+            if (stopPump || !current() || performance.now() >= end) return
+            await new Promise(resolve => { const t = setTimeout(resolve, Math.min(150, Math.max(0, end - performance.now()))); t.unref?.() })
+          }
+        }
+        pump().catch(dcReject)
         const dc = await Promise.race([
           dcReady,
-          new Promise((_, rej) => { openTimer = setTimeout(() => rej(new Error('p2p dc open timeout')), 3_000); openTimer.unref?.() }),
-        ]).finally(() => clearTimeout(openTimer))
+          new Promise((_, rej) => { openTimer = setTimeout(() => rej(new Error('p2p dc open timeout')), Math.max(0, end - performance.now())); openTimer.unref?.() }),
+        ]).finally(() => { stopPump = true; clearTimeout(openTimer) })
+        if (!current()) denied()
 
         const session = new DataChannelMuxSession(dc, {
           role: 'client',
@@ -558,6 +630,7 @@ export function directServices({
       } catch (error) {
         try { adapter?.close() } catch {}
         if (isServiceDirectDenial(error)) throw error
+        if (!current()) denied()
         negativeP2pCache.set(deviceId, Date.now() + 25_000)
         return null
       } finally {
@@ -829,6 +902,7 @@ export function directServices({
     connectStream,
     ensureConnected,
     close() {
+      p2pGeneration++
       for (const e of entries.values()) e.close()
       entries.clear()
       for (const item of tcpSessions.values()) item.session?.close()

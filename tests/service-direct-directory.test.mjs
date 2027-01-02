@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createServiceDirectory } from '../products/linxiq-computer/storage/service-directory.js'
 import { sharedStorage } from '../products/linxiq-computer/storage/index.js'
@@ -106,7 +107,7 @@ test('directory rejects revoked identity and aborted or assisted peer without st
  assert.equal(w.hits.length,before)
 })
 
-async function transportFixture(t, mode) {
+async function transportFixture(t, mode, { delayed = false, legacy = false, cancelPending = false, revokePending = false } = {}) {
  const w=await world(t)
  const payload=Buffer.alloc(2*1024*1024,0x5b)
  const hash=createHash('sha256').update(payload).digest('hex')
@@ -122,13 +123,55 @@ async function transportFixture(t, mode) {
  }:undefined})
  const endpoint=()=>createDirectTcpEndpoint({addresses:()=>mode==='lan'?['127.0.0.1']:[],allowLoopback:true})
  const hostPeer=servicePeerHost({lookup:w.directory.lookup,authorize:w.directory.authorize,validatePeer:w.directory.validatePeer,open:gateway.peer,device:()=>host.id,tcpEndpoint:endpoint(),allowLoopback:true,useNativeWorker:mode!=='lan'})
+ const signals=[]; let offerID
+ let entered, release, candidateReturned
+ const pendingEntered = new Promise(r=>{entered=r}), pendingRelease = new Promise(r=>{release=r})
+ const returned = new Promise(r=>{candidateReturned=r})
  const link=directServices({lookup:w.directory.lookup,device:()=>client.id,enabled:()=>true,tcpEndpoint:endpoint(),allowLoopback:true,useNativeWorker:mode!=='lan',
-  connect:async()=>({client:{getStats:()=>({mode:mode==='lan'?'LAN':'Relay'}),rpc:async(method,data)=>{assert.equal(method,'service.direct');return hostPeer(data,{...w.peer,mode:mode==='lan'?'LAN':'Relay'})}}})})
+  connect:async()=>({client:{getStats:()=>({mode:mode==='lan'?'LAN':'Relay'}),rpc:async(method,data)=>{
+   assert.equal(method,'service.direct')
+   const wire=JSON.parse(JSON.stringify(data))
+   if(legacy)delete wire.trickleReply
+   if((cancelPending||revokePending)&&wire.op==='direct_p2p_cand'){entered();await pendingRelease}
+   const reply=JSON.parse(JSON.stringify(await hostPeer(wire,{...w.peer,mode:mode==='lan'?'LAN':'Relay'})))
+   if(wire.op==='direct_p2p_offer')offerID=reply.id
+   signals.push({op:wire.op,sent:wire.candidates?.length,received:reply.candidates?.length,pull:wire.pull,capability:reply.trickleReply})
+   if(delayed&&wire.op==='direct_p2p_offer')await sleep(700)
+   if(cancelPending&&wire.op==='direct_p2p_cand')candidateReturned()
+   return reply
+  }}})})
  const traces=[]
  const access=createServiceAccess({home:w.home,server:()=>w.base,account:()=>host.userId,token:async()=> 'synthetic-qa',direct:link,
   log:line=>traces.push(line),
   fetch:async(url,init)=>{if(new URL(url).hostname==='127.0.0.1')return fetch(url,init);fallback++;return Response.json({fallback:true})}})
  t.after(()=>{access.close();link.close();hostPeer.close();gateway.close();app.closeAllConnections();app.close()})
+ if(cancelPending||revokePending){
+   const ac=new AbortController()
+   const pending=access.call({target:svc.id,method:'POST',body:'cancel before dispatch',signal:ac.signal,timeoutMs:10000})
+   const rejected=assert.rejects(pending,revokePending?denied:undefined)
+   const timerAbort=new AbortController()
+   try{
+     await Promise.race([pendingEntered, sleep(5000,undefined,{signal:timerAbort.signal}).then(()=>{throw Error('candidate request not reached')})]);timerAbort.abort()
+     if(revokePending){
+       // Server revocation before the transport's connection signal has fired: a late
+       // candidate pull must be denied and not fall back or dispatch the business POST.
+       assert.equal(w.peer.signal.aborted,false)
+       w.devices([host,{...client,status:'revoked'}])
+       release()
+       await rejected
+     }else{
+       ac.abort(new Error('cancelled caller'))
+       await rejected
+       link.close() // retire the entire caller generation while candidate reply is still outstanding
+       release()
+       await returned
+     }
+     await sleep(300)
+     assert.equal(calls,0);assert.equal(posts,0);assert.equal(fallback,0)
+     assert.equal(signals.filter(x=>x.op==='direct_p2p_cand').length,revokePending?0:1,'denied/retired candidate pump must not continue')
+   }finally{timerAbort.abort();ac.abort();release(); await rejected.catch(()=>{})}
+   return
+ }
  const samples=[]
  for(let i=0;i<9;i++){
    const start=performance.now(),method=i?'GET':'POST'
@@ -140,6 +183,23 @@ async function transportFixture(t, mode) {
    assert.equal(createHash('sha256').update(readFileSync(result.savedPath)).digest('hex'),hash)
  }
  assert.equal(posts,1);assert.equal(calls,9);assert.equal(fallback,0)
+ if(delayed){
+   const offer=signals.find(x=>x.op==='direct_p2p_offer')
+   assert.equal(offer.sent,0);assert.equal(offer.received,0);assert.equal(offer.capability,1)
+   assert.ok(signals.some(x=>x.op==='direct_p2p_cand'&&x.sent>0&&x.received>0&&x.pull===true))
+   assert.ok(signals.filter(x=>x.op==='direct_p2p_cand').length<=21)
+ }
+ if(legacy){assert.ok(!signals.some(x=>x.pull===true),'legacy peer must not receive pull RPC');assert.equal(signals.find(x=>x.op==='direct_p2p_offer').capability,undefined)}
+ if(offerID){
+   const cand={op:'direct_p2p_cand',id:offerID,pull:true,candidates:[]}
+   assert.deepEqual(await hostPeer(cand,{...w.peer,connectionId:'other-session'}),{})
+   assert.deepEqual(await hostPeer(cand,{...w.peer,deviceId:'other-device'}),{})
+   if(!legacy){
+     w.devices([host,{...client,status:'revoked'}])
+     await assert.rejects(hostPeer(cand,w.peer),denied)
+     w.devices([host,client])
+   }
+ }
  assert.equal(traces.filter(line=>line.includes('"event":"route_ready"')&&line.includes('"transport":"'+(mode==='lan'?'lan-tcp':'p2p-rtc')+'"')).length,9)
  console.log('service route fixture',JSON.stringify({mode,n:samples.length,bytes:payload.length,samples}))
  // Same established route: actual directory metadata pauses the service
@@ -154,11 +214,33 @@ async function transportFixture(t, mode) {
  assert.equal(posts,1);assert.equal(calls,9);assert.equal(fallback,0)
  // Actual live peer abort closes the mux.
  w.ac.abort()
+ if(offerID)await assert.rejects(hostPeer({op:'direct_p2p_cand',id:offerID,pull:true,candidates:[]},w.peer),denied)
  assert.ok(w.hits.every(h=>h.method==='GET'&&!h.path.includes('/storage/')))
 }
 
 test('actual loopback encrypted LAN stream uses corrected directory, warm revoke refuses new stream and no repeat', async t=>transportFixture(t,'lan'))
 test('actual native P2P RTC stream uses corrected directory with hash parity, warm revoke refuses new stream', {skip:!rtcWorkerBinary()}, async t=>transportFixture(t,'p2p'))
+test('native service P2P capability negotiation remains compatible with a legacy peer', {skip:!rtcWorkerBinary()}, async t=>transportFixture(t,'p2p',{legacy:true}))
+
+// The executable forwarding fixture uses a POSIX shebang; Windows still runs the native
+// transport and legacy-capability cases above. The wrapper never sends any new network traffic.
+const delayedSkip = process.platform==='win32' ? 'POSIX native worker tracing fixture' : !rtcWorkerBinary()
+function delayNative(t) {
+ const real=rtcWorkerBinary()
+ const save=Object.fromEntries(['LINXIQ_RTC_WORKER_BIN','QA_REAL_RTC_WORKER','QA_LATE_ICE'].map(k=>[k,process.env[k]]))
+ process.env.LINXIQ_RTC_WORKER_BIN=fileURLToPath(new URL('./fixtures/service-rtc-delay-worker.mjs',import.meta.url))
+ process.env.QA_REAL_RTC_WORKER=real;process.env.QA_LATE_ICE='1'
+ t.after(()=>{for(const [k,v] of Object.entries(save)){if(v===undefined)delete process.env[k];else process.env[k]=v}})
+}
+test('late ICE candidates in both directions reach native P2P through serialized candidate exchange before the existing deadline', {skip:delayedSkip}, async t=>{
+ delayNative(t);await transportFixture(t,'p2p',{delayed:true})
+})
+test('cancellation and generation retirement during late candidate exchange never dispatch a pending business POST', {skip:delayedSkip}, async t=>{
+ delayNative(t);await transportFixture(t,'p2p',{delayed:true,cancelPending:true})
+})
+test('late candidate exchange rechecks revoked registry identity before disclosure or business dispatch', {skip:delayedSkip}, async t=>{
+ delayNative(t);await transportFixture(t,'p2p',{delayed:true,revokePending:true})
+})
 
 test('parallel authorization waits share request, cancelled waiter does not cancel other; recheck policy after response', async t=>{
  const w=await world(t)
