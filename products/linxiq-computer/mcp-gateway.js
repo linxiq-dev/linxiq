@@ -599,12 +599,13 @@ export async function createLocalMcpGateway({
           audit({ agentLabel, tool: toolName, target: `plugin:${pluginMatch.pluginId}`, outcome: result?.isError ? 'error' : 'ok' })
           return { jsonrpc: '2.0', id, result }
         } catch (err) {
-          audit({ agentLabel, tool: toolName, target: `plugin:${pluginMatch.pluginId}`, outcome: err?.code === 'LINXIQ_OWN_UI' ? 'denied' : 'error', detail: { code: err?.code } })
+          const details = mcpErrorDetails(err, { phase: 'gateway-plugin' })
+          const outcome = ['LINXIQ_OWN_UI', 'PERMISSION_DENIED'].includes(details.code) ? 'denied' : 'error'
+          audit({ agentLabel, tool: toolName, target: `plugin:${pluginMatch.pluginId}`, outcome, detail: { code: details.code } })
           return {
-            jsonrpc: '2.0',
-            id,
-            result: { isError: true, content: [{ type: 'text', text: `${err?.code ? `[${err.code}] ` : ''}${err?.message ?? String(err)}` }],
-            structuredContent: details },
+            jsonrpc: '2.0', id,
+            result: { isError: true, content: [{ type: 'text', text: `${err?.code ? `[${details.code}] ` : ''}${err?.message ?? String(err)}` }],
+              structuredContent: details },
           }
         }
       }
@@ -647,9 +648,9 @@ export async function createLocalMcpGateway({
         const details = mcpErrorDetails(err, { phase: 'gateway' })
         audit({ agentLabel, tool: toolName, target: String(args?.device ?? 'local'), outcome, detail: { code: details.code } })
         return {
-          jsonrpc: '2.0',
-          id,
-          result: { isError: true, content: [{ type: 'text', text: `${err?.code ? `[${err.code}] ` : ''}${err?.message ?? String(err)}` }] },
+          jsonrpc: '2.0', id,
+          result: { isError: true, content: [{ type: 'text', text: `${err?.code ? `[${details.code}] ` : ''}${err?.message ?? String(err)}` }],
+            structuredContent: details },
         }
       }
     }
