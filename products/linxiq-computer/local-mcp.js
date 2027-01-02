@@ -452,7 +452,7 @@ function writeCatalog(file, catalog) {
   } catch {}
 }
 
-export function serveLocalMcp({ controller, version, preview, jev, caller, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, masterName, masterId, masterDeviceId, authorizeDevice, sharedCache = null, input = process.stdin, output = process.stdout }) {
+export function serveLocalMcp({ controller, version, preview, jev, caller, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, masterName, masterId, masterDeviceId, authorizeDevice, sharedCache = null, registerCatalogRefresh, input = process.stdin, output = process.stdout }) {
   const write = message => output.write(JSON.stringify(message) + '\n')
   const ownDeviceId = () => typeof masterDeviceId === 'function' ? masterDeviceId() : masterDeviceId
   const cacheFile = controller.home ? join(controller.home, 'mcp-catalog.json') : null
@@ -462,6 +462,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     : (cacheFile ? { ...readCatalog(cacheFile), unreachable: [] } : { at: 0, devices: [], tools: new Map(), unreachable: [] })
   let sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0, listing = null
   let lastCatalogAt = warm?.at ?? 0
+  let sessionClosed = false, refreshPending = false, refreshing = null
   const mergeListeners = new Set()
   const invalidated = new Map() // deviceId -> latest tools_changed generation
   let pendingDescribes = new Set()
@@ -500,10 +501,27 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       ?? computers.find(device => masterId && device.describe?.machineId === masterId)
       ?? computers.sort((a, b) => (b.describe.flows.count ?? 0) - (a.describe.flows.count ?? 0))[0]
   }
-  const signatureOf = listed => [false, listed, [...catalog.tools].map(([name, entry]) => [name, entry.version, entry.routes])]
+  // Compare the exact exposed schema and completeness, plus the routing and grant
+  // information used by calls. Names alone cannot distinguish a replaced device,
+  // changed plugin schema, scope or route. Do not include volatile discovery timestamps.
+  const signatureOf = listed => [
+    listed, discoveryMeta(),
+    new Map([...catalog.tools].map(([name, entry]) => [name, {
+      tool: entry.tool, version: entry.version, connector: entry.connector, routes: entry.routes,
+    }])),
+    new Map(catalog.devices.map(device => [JSON.stringify([device.deviceId, device.browser ?? null]), {
+      name: device.name, online: device.online, closed: device.closed, platform: device.platform,
+      assistGrant: device.assistGrant, organizationShare: device.organizationShare,
+      appVersion: device.describe?.appVersion, connectors: device.describe?.connectors,
+    }])),
+    catalog.rejected ?? new Map(),
+  ]
   const jevLine = () => ''
   const toolsChanged = () => {
-    if (sent === null) return
+    // During a lookup, keep the previously published state until its first
+    // verified result or error. Otherwise every unchanged refresh would flash
+    // "incomplete" and then "complete" just because a promise was in flight.
+    if (sent === null || inflight || sessionClosed) return
     const current = signatureOf(listTools())
     if (isDeepStrictEqual(current, sent)) return
     sent = structuredClone(current)
@@ -600,7 +618,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   /** Online linxiq runtimes, their connectors and each connector tool's schema; one lookup at a time. */
   function discover(force = false, opts = {}) {
     if (!force && Date.now() - catalog.at < DISCOVERY_TTL_MS && !(catalog.unreachable?.length)) return Promise.resolve(catalog)
-    const minGap = opts.coldStart ? 250 : force ? FORCE_LOOKUP_GAP_MS : LOOKUP_GAP_MS
+    const minGap = opts.catalogRefresh ? 0 : opts.coldStart ? 250 : force ? FORCE_LOOKUP_GAP_MS : LOOKUP_GAP_MS
     if (Date.now() - lastLookup < minGap) {
       if (inflight) return inflight
       const pendingIds = [...new Set(catalog.devices
@@ -624,9 +642,38 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         toolsChanged()
       }
       throw error
-    }).finally(() => { inflight = null })
+    }).finally(() => { inflight = null; toolsChanged() })
     return inflight
   }
+
+  // The gateway's account/device event invalidates the shared snapshot immediately.
+  // Refresh *this* session too (only if it has actually exposed a list), using the
+  // same signature and notification path as delayed descriptions and plugin events.
+  // A burst before a lookup starts coalesces; an event received during a lookup
+  // requires another verified lookup rather than being swallowed by the old result.
+  function refreshCatalog({ incompleteOnly = false } = {}) {
+    if (sessionClosed || sent === null || (incompleteOnly && !discoveryMeta())) return Promise.resolve(false)
+    catalog.at = 0
+    refreshPending = true
+    if (!refreshing) {
+      refreshing = Promise.resolve().then(async () => {
+        try {
+          while (refreshPending && !sessionClosed) {
+            await inflight?.catch(() => {})
+            if (sessionClosed) return
+            refreshPending = false
+            await discover(true, { catalogRefresh: true }).catch(() => {})
+          }
+        } finally {
+          // Clear in the same continuation as the loop's final check: an event
+          // delivered in a later microtask must start a new drain.
+          refreshing = null
+        }
+      })
+    }
+    return refreshing.then(() => !sessionClosed && !!discoveryMeta())
+  }
+  registerCatalogRefresh?.(refreshCatalog)
 
   /** A computer and the browsers on it (the linxiq extension, through the computer), each a device of its own. */
   function expand(computer) {
@@ -2209,6 +2256,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     try { message = JSON.parse(line) } catch { return write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) }
     void handle(message)
   }, () => {
+    sessionClosed = true
+    refreshPending = false
     sent = null
     if (jevWatch) clearInterval(jevWatch)
     for (const timer of changed.values()) clearTimeout(timer)

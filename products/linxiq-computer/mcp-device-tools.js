@@ -55,10 +55,9 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     const pending = new Map(), calls = new Map()
     let nextId = 0, closed = false
     const REFRESH_BACKOFF_MS = [2_000, 5_000, 10_000]
-    let refreshTimer = null, lastToolNames = null, refreshScheduled = false
+    let refreshTimer = null, refreshScheduled = false
+    let refreshSessionCatalog = () => Promise.resolve()
     const permittedTools = listed => (listed?.tools ?? []).filter(tool => permitted(tool?.name))
-    const namesOf = tools => new Set(tools.map(tool => tool?.name).filter(name => typeof name === 'string'))
-    const sameNames = (a, b) => !!a && a.size === b.size && [...b].every(name => a.has(name))
     const scheduleInitialRefresh = (incomplete = false, attempt = 0) => {
       if (closed) return
       if (attempt === 0 && refreshScheduled) return
@@ -67,19 +66,11 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       refreshTimer = setTimeout(() => {
         refreshTimer = null
         if (closed) return
-        request('tools/list', {}).then(listed => {
+        // The local MCP session owns the semantic signature. A second tools/list
+        // would reset that signature and could emit a duplicate names-only event.
+        refreshSessionCatalog({ incompleteOnly: true }).then(stillIncomplete => {
           if (closed) return
-          const nextNames = namesOf(permittedTools(listed))
-          const changed = !sameNames(lastToolNames, nextNames)
-          lastToolNames = nextNames
-          if (changed) {
-            const message = { jsonrpc: '2.0', method: 'notifications/tools/list_changed', params: {} }
-            for (const listener of listeners) listener(sessionId, message)
-          }
-          const stillIncomplete = listed?._meta?.['linxiq.com/discovery']?.complete === false
-          if (stillIncomplete && attempt + 1 < REFRESH_BACKOFF_MS.length) {
-            scheduleInitialRefresh(true, attempt + 1)
-          }
+          if (stillIncomplete && attempt + 1 < REFRESH_BACKOFF_MS.length) scheduleInitialRefresh(true, attempt + 1)
         }).catch(() => {})
       }, delayMs)
       refreshTimer.unref?.()
@@ -99,7 +90,7 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       sessionController.onResourceNotification = listener => controller.onResourceNotification(sessionId, listener)
     }
     const preview = previewFactory?.(agentLabel)
-    const served = serveLocalMcp({ controller: sessionController, version, masterName, masterId, masterDeviceId, preview, sharedCache, input, output })
+    const served = serveLocalMcp({ controller: sessionController, version, masterName, masterId, masterDeviceId, preview, sharedCache, registerCatalogRefresh: refresh => { refreshSessionCatalog = refresh }, input, output })
     const fail = error => {
       for (const [, entry] of pending) { clearTimeout(entry.timer); entry.reject(error) }
       pending.clear()
@@ -115,8 +106,8 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
             clearTimeout(entry.timer)
             if (message.error) entry.reject(Object.assign(new Error(message.error.message), { code: message.error.code }))
             else entry.resolve(message.result)
-          } else if (typeof message.method === 'string') {
-            for (const listener of listeners) listener(sessionId, message)
+          } else if (!closed && !sessionId.startsWith('__daemon_warm_') && typeof message.method === 'string') {
+            for (const listener of listeners) { try { listener(sessionId, message) } catch {} }
           }
         }
       } catch (error) { fail(error) }
@@ -131,10 +122,10 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
     })
     const session = {
       request,
+      refreshCatalog() { return refreshSessionCatalog() },
       async listWithMeta() {
         const listed = await request('tools/list', {})
         const tools = permittedTools(listed)
-        lastToolNames = namesOf(tools)
         scheduleInitialRefresh(listed?._meta?.['linxiq.com/discovery']?.complete === false, 0)
         return { tools, _meta: listed?._meta }
       },
@@ -253,32 +244,25 @@ export function createMcpDeviceTools({ controller, version, masterName, masterId
       })()
       return daemonWarming
     },
-    /** Refreshes warm catalog & notifies active MCP sessions (e.g. after a device rename) without dropping active peer links. */
+    /** Revalidate each listed session; only changed verified signatures notify. */
     refreshCatalog() {
       sharedCache.invalidate()
       clearTimeout(daemonWarmRetryTimer); daemonWarmRetryTimer = null
-      if (!closedAll) {
-        void this.warmDaemon(0)
-        for (const sid of sessions.keys()) {
-          for (const listener of listeners) {
-            try { listener(sid, { jsonrpc: '2.0', method: 'notifications/tools/list_changed', params: {} }) } catch {}
-          }
-        }
-      }
+      if (closedAll) return Promise.resolve()
+      // A warm-up session is internal, not a notification recipient. Active
+      // refreshes already share the account's control connection and warm cache.
+      const active = [...sessions].filter(([sid]) => !sid.startsWith('__daemon_warm_'))
+      const revalidated = active.map(([sid, opening]) => opening.then(s => {
+        if (sessions.get(sid) === opening) return s.refreshCatalog()
+      }).catch(() => {}))
+      // A complete active-session refresh already populated the shared warm
+      // snapshot. Warm separately only if no active refresh could do so.
+      return Promise.all(revalidated).then(() => this.warmDaemon(0))
     },
-    /** Called when the host control socket recovers from a silence/network disconnect: purge stale peer links & warm cache and re-discover. */
+    /** Legacy explicit reconnect path: drop stale links, then revalidate catalog. */
     onControlReconnect() {
-      sharedCache.invalidate()
-      clearTimeout(daemonWarmRetryTimer); daemonWarmRetryTimer = null
       try { controller?.dropAll?.() } catch { /* ignore */ }
-      if (!closedAll) {
-        void this.warmDaemon(0)
-        for (const sid of sessions.keys()) {
-          for (const listener of listeners) {
-            try { listener(sid, { jsonrpc: '2.0', method: 'notifications/tools/list_changed', params: {} }) } catch {}
-          }
-        }
-      }
+      return this.refreshCatalog()
     },
     respond(sessionId, message) {
       const opening = sessions.get(sessionId)

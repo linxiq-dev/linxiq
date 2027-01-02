@@ -101,7 +101,7 @@ test('rc.21 Group 1B + 2: online device with describeError is NEVER silently dro
   assert.ok(!/WARNING: Initial discovery/.test(listed2.tools.find(tool => tool.name === 'link_devices').description))
 })
 
-test('rc.21 Group 1: mcpDeviceTools.onControlReconnect purges stale peer links and notifies active MCP sessions', async t => {
+test('rc.21 Group 1: mcpDeviceTools.onControlReconnect purges stale peer links and only notifies changed active MCP sessions', async t => {
   let droppedAll = 0
   const notifications = []
   const pc = {
@@ -120,9 +120,14 @@ test('rc.21 Group 1: mcpDeviceTools.onControlReconnect purges stale peer links a
   t.after(() => dt.close())
   dt.onNotification((sid, msg) => notifications.push({ sid, msg }))
   await dt.list('sess-1', 'qa')
-  dt.onControlReconnect()
+  await dt.onControlReconnect()
   assert.equal(droppedAll, 1)
+  assert.deepEqual(notifications, [], 'same verified catalog is not a change')
+  pc.name = 'HOME-PC-renamed'
+  await dt.onControlReconnect()
+  assert.equal(droppedAll, 2)
   assert.ok(notifications.some(n => n.sid === 'sess-1' && n.msg.method === 'notifications/tools/list_changed'))
+  assert.equal(notifications.length, 1)
 })
 
 test('rc.21 Group 3: services.js syncs route table BEFORE opening publisher tunnel (cures restart 403) + v2 workbench ping/pong & silence reconnect', async t => {

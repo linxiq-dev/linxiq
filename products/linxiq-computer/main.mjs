@@ -2240,7 +2240,7 @@ async function start() {
     process.env.LINXIQ_DEVICE_NAME = clean
     writeSettings(settings)
     mcpDeviceTools?.refreshCatalog?.()
-    mcpGateway?.notifyToolsChanged?.()
+    mcpGateway?.notifyToolsChanged?.({ deviceCatalog: false })
     return true
   }
   const syncDeviceNameFromServer = (current = runtime) => {

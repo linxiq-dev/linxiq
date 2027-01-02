@@ -369,6 +369,14 @@ export async function createLocalMcpGateway({
   }
 
   function sendNotification(session, method, params = {}) {
+    // A verified catalog may change before the first SSE stream or between
+    // streams. Keep a generation-scoped dirty bit rather than sending a
+    // duplicate speculative notification later.
+    if (method === 'notifications/tools/list_changed' && !session.sseResponses.size) {
+      session.toolsChangeGeneration = (session.toolsChangeGeneration ?? 0) + 1
+      session.pendingToolsChanged = session.toolsChangeGeneration
+      return
+    }
     sendSseMessage(session, { jsonrpc: '2.0', method, params })
   }
 
@@ -480,7 +488,11 @@ export async function createLocalMcpGateway({
     }
 
     if (method === 'tools/list') {
+      const pendingBefore = session.pendingToolsChanged
       const { tools, _meta } = await buildToolListWithMeta(session)
+      // A fresh list acknowledges any event that preceded this request. Do not
+      // clear an event produced while the list was being assembled.
+      if (session.pendingToolsChanged === pendingBefore) session.pendingToolsChanged = 0
       return { jsonrpc: '2.0', id, result: { tools, ...(_meta ? { _meta } : {}) } }
     }
 
@@ -695,9 +707,15 @@ export async function createLocalMcpGateway({
         'cache-control': 'no-cache, no-store',
         connection: 'keep-alive',
         'mcp-session-id': session.id,
+        ...(session.pendingToolsChanged ? { 'x-linxiq-tools-changed': 'pending' } : {}),
       })
       res.write(': connected\n\n')
       session.sseResponses.add(res)
+      if (session.pendingToolsChanged) {
+        session.pendingToolsChanged = 0
+        // Deliver on the new stream; the bridge sees the pending header and does not also fabricate an event.
+        sendNotification(session, 'notifications/tools/list_changed', {})
+      }
       req.on('close', () => session.sseResponses.delete(res))
       return
     }
@@ -823,8 +841,8 @@ export async function createLocalMcpGateway({
       refreshDriveWatcher()
       broadcastNotification('notifications/resources/updated', { uri: CONTEXT_URI })
     },
-    notifyToolsChanged() {
-      broadcastNotification('notifications/tools/list_changed', {})
+    notifyToolsChanged({ deviceCatalog = true } = {}) {
+      if (deviceCatalog) broadcastNotification('notifications/tools/list_changed', {})
       broadcastNotification('notifications/resources/updated', { uri: CONTEXT_URI })
     },
     registerPlugin(plugin) {
@@ -1094,7 +1112,7 @@ export async function runStdioBridge({
           return
         }
         sseBackoffIndex = 0
-        if (notifyOnConnect && sseConnectedOnce) writeToolsChanged()
+        if (notifyOnConnect && sseConnectedOnce && res.headers['x-linxiq-tools-changed'] !== 'pending') writeToolsChanged()
         sseConnectedOnce = true
         let buf = ''
         res.setEncoding('utf8')

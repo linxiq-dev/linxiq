@@ -389,6 +389,20 @@ test('SSE 断连自动重连：退避重连拿到 200 后向 stdio 补发 list_c
     }
     assert.ok(bridge.messages.filter(m => m.method === 'notifications/tools/list_changed').length > beforeCount, 'SSE push works after reconnect')
 
+    // A real event during the next short disconnection is queued by the gateway.
+    // The reconnect bridge must deliver that event once rather than queueing its
+    // own speculative invalidation as well.
+    const beforePending = bridge.messages.filter(m => m.method === 'notifications/tools/list_changed').length
+    for (const up of [...upstreams]) up.destroy()
+    proxy.closeAllConnections?.()
+    await delay(100)
+    gw.unregisterPlugin('canvasdemo')
+    const pendingStart = Date.now()
+    while (Date.now() - pendingStart < 5000 && bridge.messages.filter(m => m.method === 'notifications/tools/list_changed').length === beforePending) await delay(20)
+    await delay(150)
+    assert.equal(bridge.messages.filter(m => m.method === 'notifications/tools/list_changed').length, beforePending + 1)
+
+
     await bridge.stop()
     bridge = null
   } finally {
@@ -501,7 +515,7 @@ test('场景4：link_canvas 移出 retired、默认白名单含 link_canvas 与 
   }
 })
 
-test('首次 list 后 4 秒补刷兜底：内部工具集补齐但与上次发给调用方不同时发 list_changed，close 清除定时器', async t => {
+test('首次 list 后补齐通知只发送一次；旧 4 秒兜底不得重复通知，close 清除定时器', async t => {
   const notifications = []
   let lateTimer = null
   const commandTool = { name: 'command', description: 'command', inputSchema: { type: 'object', properties: {} } }
@@ -561,25 +575,18 @@ test('首次 list 后 4 秒补刷兜底：内部工具集补齐但与上次发�
   await stableTools.list('s-closed', 'agent-closed')
   await stableTools.closeSession('s-closed')
 
+  // Real background completion is the authoritative change; it should arrive
+  // promptly, not require a second names-only refresh at the old 4s timer.
   const start = Date.now()
-  while (Date.now() - start < 6000) {
-    const hit = notifications.find(n => n.sessionId === 's-grow' && n.message.method === 'notifications/tools/list_changed'
-      && n.message.params && Object.keys(n.message.params).length === 0)
-    if (hit) {
-      assert.ok(Date.now() - start >= 3500, 'fallback fires on the ~4s timer')
-      break
-    }
-    await delay(50)
-  }
-  const hit = notifications.find(n => n.sessionId === 's-grow' && n.message.method === 'notifications/tools/list_changed'
-    && n.message.params && Object.keys(n.message.params).length === 0)
-  assert.ok(hit, 'fallback emitted notifications/tools/list_changed with empty params after tools became complete')
-  assert.deepEqual(hit.message, { jsonrpc: '2.0', method: 'notifications/tools/list_changed', params: {} })
+  while (Date.now() - start < 3000 && !notifications.some(n => n.sessionId === 's-grow' && n.message.method === 'notifications/tools/list_changed')) await delay(25)
+  assert.ok(notifications.some(n => n.sessionId === 's-grow' && n.message.method === 'notifications/tools/list_changed'))
+  assert.ok((await growTools.list('s-grow', 'agent-grow')).some(tool => tool.name === 'link_files'))
+  // Wait past the original fallback interval: no duplicate on an unchanged
+  // verified signature, and no emission for stable or closed sessions.
+  await delay(Math.max(0, 4400 - (Date.now() - start)))
+  assert.equal(notifications.filter(n => n.sessionId === 's-grow' && n.message.method === 'notifications/tools/list_changed').length, 1)
+  assert.deepEqual(stableNotes.filter(n => n.message.method === 'notifications/tools/list_changed'), [])
 
-  // Give stable sessions' timers a chance to have fired too; neither unchanged nor closed sessions notify with our payload.
-  await delay(200)
-  const stableFallbackNotes = stableNotes.filter(n => n.message.method === 'notifications/tools/list_changed' && n.message.params && Object.keys(n.message.params).length === 0)
-  assert.deepEqual(stableFallbackNotes, [])
 })
 
 test('跨设备插件放行与冷启动保护：默认规则放行远端 link_wechat_*、拦截 link_wechat_watch，冷启动未返回时不显示空括号且拒绝时立刻移除', async t => {
