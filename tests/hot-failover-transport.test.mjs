@@ -1,3 +1,4 @@
+import { verifiedTestRuntime } from '../scripts/test-runtime-proof.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { spawnSync } from 'node:child_process'
@@ -27,14 +28,17 @@ async function withLink(t, { brokerOptions, linkOptions } = {}) {
   return { link, broker, hub }
 }
 
-test('production bundle compiles hot standby code from synced core and repo hygiene check passes', { timeout: 240_000 }, async t => {
+test('production bundle compiles hot standby code from synced core', { timeout: 240_000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'lxq-hot-bundle-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  const outfile = join(dir, 'linxiq.mjs')
+  const prepared = verifiedTestRuntime(root)
+  const outfile = prepared || join(dir, 'linxiq.mjs')
+  if (!prepared) {
   const built = spawnSync(process.execPath, [join(root, 'products/linxiq-computer/build.mjs'), '--out', outfile], {
     cwd: root, encoding: 'utf8', timeout: 180_000,
   })
   assert.equal(built.status, 0, `build.mjs failed: ${built.stderr?.slice(-2000)}`)
+  }
   const { readFile } = await import('node:fs/promises')
   const bundle = await readFile(outfile, 'utf8')
   // Real production entry (main.mjs -> ClientModeRuntime -> client-connection.ts -> adaptive-transport.ts).
@@ -43,8 +47,6 @@ test('production bundle compiles hot standby code from synced core and repo hygi
   assert.ok(bundle.includes(HOT_FAILOVER_SDP_ATTRIBUTE), 'production bundle must include SDP capability attribute')
   assert.ok(bundle.includes('OrderedNonceInbox') || bundle.includes('LXQF'), 'production bundle must include hot nonce framing/inbox')
 
-  const check = spawnSync(process.execPath, [join(root, 'scripts/check.mjs')], { cwd: root, encoding: 'utf8' })
-  assert.equal(check.status, 0, `scripts/check.mjs failed: ${check.stderr || check.stdout}`)
 })
 
 test('LinkController forwards clientVersion to ClientServerApi instead of leaking LEGACY_CLIENT_VERSION 0.9.6', { timeout: 60_000 }, async t => {

@@ -1,3 +1,4 @@
+import { verifiedTestRuntime } from '../scripts/test-runtime-proof.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { spawn, spawnSync } from 'node:child_process'
@@ -18,6 +19,8 @@ const BUNDLE = join(ROOT, '.artifacts', 'linxiq', 'linxiq.mjs')
 
 let builtOnce = false
 function ensureBundle() {
+  const prepared = verifiedTestRuntime(ROOT)
+  if (prepared) return prepared
   if (builtOnce && existsSync(BUNDLE)) return BUNDLE
   const res = spawnSync(process.execPath, [BUILD], { cwd: ROOT, encoding: 'utf8', timeout: 60_000 })
   assert.equal(res.status, 0, `build.mjs failed:\n${res.stderr}\n${res.stdout}`)

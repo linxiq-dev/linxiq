@@ -45,7 +45,7 @@ async function hub(t, options = {}) {
     assert.equal((await lines.next()).value, '{"ready":true}')
     return { up, down, say: text => up.write(text + '\n'), next: async () => (await lines.next()).value }
   }
-  return { running, file, ended, token, dial, session }
+  return { running, file, ended, token, dial, session, starts: () => count }
 }
 
 test('sessions share the process and nothing else, and the hub ends after the last one', async t => {
@@ -79,19 +79,90 @@ test('a session ends with its window, whichever of its two connections is gone f
   await running
 })
 
-test('a connection without the token, or a second one for the same side, gets no session', async t => {
-  const { running, token, dial } = await hub(t, { pairMs: 200 })
-  for (const hello of [{ token: 'wrong', session: 'x', side: 'in' }, { session: 'x', side: 'out' }, { token, session: '../x', side: 'in' }, { token, session: 'x', side: 'both' }]) {
-    const socket = await dial(hello)
+test('a connection without the token, or a second one for the same side, gets no session', { timeout: 15_000 }, async t => {
+  const { running, token, dial, starts, ended } = await hub(t, { pairMs: 5000, idleMs: 800 })
+  const sockets = []
+  t.after(() => { for (const s of sockets) s.destroy() })
+  const track = async hello => { const s = await dial(hello); sockets.push(s); return s }
+  // A genuinely rejected half closes before the unrelated 5-second pairing
+  // deadline. Merely waiting for close could accidentally pass unauthorized
+  // halves that were accepted and discarded later.
+  const rejected = async socket => {
     socket.resume()
-    await once(socket, 'close')
+    if (!socket.destroyed) await once(socket, 'close', { signal: AbortSignal.timeout(2500) })
   }
-  const first = await dial({ token, session: 'y', side: 'in' }), again = await dial({ token, session: 'y', side: 'in' })
-  again.resume(); first.resume()
-  await once(again, 'close')
-  // Its other half never came.
-  await once(first, 'close')
+  for (const [i, bad] of [
+    { token: 'wrong', side: 'in' }, { side: 'out' },
+    { token, session: '../x', side: 'in' }, { token, side: 'both' },
+  ].entries()) {
+    const id = bad.session ?? 'x' + i
+    // A complementary legitimate half exposes erroneous acceptance: the
+    // unauthorized input must never create a ready session or invoke a handler.
+    // For an unauthorized output, send it before any valid input. A bad half accepted into
+    // the pairing queue would now linger for pairMs and fail the prompt-close oracle.
+    const other = bad.side === 'out' ? null : await track({ token, session: id, side: 'out' })
+    let received = ''
+    other?.on('data', chunk => { received += chunk.toString() })
+    const invalid = await track({ session: id, ...bad })
+    await rejected(invalid)
+    assert.equal(starts(), 0, 'invalid half must not start a handler')
+    assert.doesNotMatch(received, /"ready":true/)
+    other?.destroy()
+  }
+  const first = await track({ token, session: 'y', side: 'in' })
+  const duplicate = await track({ token, session: 'y', side: 'in' })
+  await rejected(duplicate)
+  assert.equal(starts(), 0)
+  // The first allowed half must remain paired with the one legitimate output.
+  // Rejecting duplicates must not discard or replace it.
+  const out = await track({ token, session: 'y', side: 'out' })
+  const lines = createInterface({ input: out })[Symbol.asyncIterator]()
+  async function next() {
+    let timer
+    return Promise.race([lines.next(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('fixture response timeout')), 2500) })]).finally(() => clearTimeout(timer))
+  }
+  assert.equal((await next()).value, '{"ready":true}')
+  assert.equal(starts(), 1)
+  first.write('hello\n')
+  assert.equal((await next()).value, '1:hello')
+  first.end()
+  assert.equal((await next()).value, '1:bye')
+  assert.deepEqual(ended, [1])
   await running
+})
+
+test('an abandoned unpaired connection releases only its own timer; the real pairing deadline still closes a waiting half', { timeout: 8000 }, async t => {
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout, pairMs = 7000
+  const waitingTimers = new Map()
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms !== pairMs) return realSet(fn, ms, ...args)
+    const token = {}; waitingTimers.set(token, () => fn(...args)); return token
+  })
+  t.mock.method(globalThis, 'clearTimeout', timer => {
+    if (waitingTimers.delete(timer)) return
+    return realClear(timer)
+  })
+  const h = await hub(t, { pairMs, idleMs: 500 })
+  const abandoned = await h.dial({ token: h.token, session: 'abandoned', side: 'out' })
+  t.after(() => abandoned.destroy())
+  await until(() => waitingTimers.size === 1, 'pair timer started')
+  abandoned.destroy()
+  await h.running
+  assert.equal(waitingTimers.size, 0, 'closed half must not keep the process alive')
+  assert.equal(h.starts(), 0)
+
+  const h2 = await hub(t, { pairMs, idleMs: 500 })
+  const waiting = await h2.dial({ token: h2.token, session: 'waiting', side: 'in' })
+  t.after(() => waiting.destroy()); waiting.resume()
+  await until(() => waitingTimers.size === 1, 'real deadline scheduled')
+  const [id, fire] = waitingTimers.entries().next().value
+  waitingTimers.delete(id)
+  const closed = once(waiting, 'close', { signal: AbortSignal.timeout(2500) })
+  fire()
+  await closed
+  await h2.running
+  assert.equal(h2.starts(), 0, 'an expired half never starts a session')
+  assert.equal(waitingTimers.size, 0)
 })
 
 /** linxiq as linxiq-mcp finds it, with sessions that say which process and which opening they had. */

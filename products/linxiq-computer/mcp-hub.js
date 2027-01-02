@@ -99,6 +99,7 @@ export async function runMcpHub({ home, key, version, session, idleMs = IDLE_MS,
   const server = createServer({ allowHalfOpen: true }, socket => {
     socket.on('error', () => {})
     const impatient = setTimeout(() => socket.destroy(), pairMs)
+    socket.once('close', () => clearTimeout(impatient))
     firstLine(socket, (hello, more) => {
       const id = hello?.session
       if (typeof id !== 'string' || !KEY.test(id) || !['in', 'out'].includes(hello.side) ||

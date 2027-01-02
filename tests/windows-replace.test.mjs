@@ -2,10 +2,11 @@
 // macros, in a folder of its own with a service name that does not exist. It needs Windows, NSIS (MAKENSIS or on the
 // PATH) and a linxiq-mcp.exe: the one built here, or LINXIQ_TEST_MCP (an installed one: what an update meets).
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { execFileSync, spawn } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative, isAbsolute } from 'node:path'
 import { createInterface } from 'node:readline'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -37,8 +38,8 @@ OutFile "\${OUTFILE}"
 InstallDir "\${DIR}"
 RequestExecutionLevel user
 SetCompress off
-!define HOME "\${DIR}-home"
-!define SERVICE "LinxiqReplaceTest"
+!define HOME "\${TESTHOME}"
+!define SERVICE "\${TESTSERVICE}"
 !include "\${REPLACE}"
 Section
   !insertmacro SetLinxiqAside
@@ -58,6 +59,14 @@ SectionEnd
 
 function scene(t) {
   const dir = mkdtempSync(join(tmpdir(), 'lx-replace-')), app = join(dir, 'app'), stage = join(dir, 'stage'), home = join(dir, 'home')
+  // Never point the production installer macros at an installed client/service.
+  for (const folder of [app, stage, home]) {
+    const rel = relative(dir, folder)
+    assert.ok(rel && !rel.startsWith('..') && !isAbsolute(rel), 'fixture root must be inside unique temp directory')
+  }
+  const service = 'LinxiqReplaceQa' + randomUUID().replaceAll('-', '')
+  const exists = execFileSync('powershell.exe', ['-NoProfile','-NonInteractive','-Command', `if (Get-Service -Name '${service}' -ErrorAction SilentlyContinue) { 'present' } else { 'absent' }`], { encoding:'utf8', windowsHide:true }).trim()
+  assert.equal(exists, 'absent', 'fixture service must not exist')
   for (const folder of [join(app, 'node'), join(stage, 'node'), home]) mkdirSync(folder, { recursive: true })
   for (const [folder, version] of [[app, '1'], [stage, '2']]) {
     copyFileSync(process.execPath, join(folder, 'node', 'node.exe'))
@@ -67,7 +76,7 @@ function scene(t) {
   }
   writeFileSync(join(dir, 'test.nsi'), installer)
   const setup = join(dir, 'setup.exe')
-  execFileSync(makensis, ['-V2', '-INPUTCHARSET', 'UTF8', `-DOUTFILE=${setup}`, `-DDIR=${app}`, `-DSTAGE=${stage}`, `-DREPLACE=${join(root, 'products/linxiq-computer/windows/replace.nsh')}`, join(dir, 'test.nsi')], { stdio: 'inherit' })
+  execFileSync(makensis, ['-V2', '-INPUTCHARSET', 'UTF8', `-DOUTFILE=${setup}`, `-DDIR=${app}`, `-DSTAGE=${stage}`, `-DTESTHOME=${home}`, `-DTESTSERVICE=${service}`, `-DREPLACE=${join(root, 'products/linxiq-computer/windows/replace.nsh')}`, join(dir, 'test.nsi')], { stdio: 'inherit' })
   const children = []
   const agent = async name => {
     const child = spawn(join(app, 'linxiq-mcp.exe'), ['--as', 'codex'], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, LINXIQ_HOME: home, LINXIQ_MCP_WAIT: '30' } })
@@ -83,7 +92,11 @@ function scene(t) {
     for (const child of children) child.kill('SIGKILL')
     for (let i = 0; i < 40; i++) { try { rmSync(dir, { recursive: true, force: true }); return } catch { await new Promise(resolve => setTimeout(resolve, 250)) } }
   })
-  const run = (file, ...args) => new Promise((resolve, reject) => spawn(file, args, { stdio: 'ignore', windowsVerbatimArguments: true }).once('error', reject).once('exit', resolve))
+  const run = (file, ...args) => new Promise((resolve, reject) => {
+    assert.ok(file === setup || file === join(app,'uninstall.exe'), 'only the fixture installer/uninstaller may run')
+    const child = spawn(file, args, { stdio: 'ignore', windowsVerbatimArguments: true, windowsHide: true })
+    children.push(child); child.once('error', reject).once('exit', resolve)
+  })
   return { dir, app, stage, agent, run, setup }
 }
 

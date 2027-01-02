@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { request as httpRequest } from 'node:http'
@@ -125,8 +126,16 @@ test('M3.8 plugin lease verification: valid 24h Ed25519, 7d offline grace, expir
 })
 
 test('M3.8 cross-repo integration: linxiq-wechat 1.0 manifest + dynamic registration into local MCP gateway', async t => {
-  const wechatManifestPath = join(import.meta.dirname, '..', '..', 'linxiq-wechat', 'plugin.json')
-  if (!existsSync(wechatManifestPath)) {
+  const fixture = process.env.LINXIQ_TEST_WECHAT_DIR
+  const wechatDir = fixture || join(import.meta.dirname, '..', '..', 'linxiq-wechat')
+  const wechatManifestPath = join(wechatDir, 'plugin.json')
+  if (fixture) {
+    const pinned = process.env.LINXIQ_TEST_WECHAT_COMMIT
+    assert.match(pinned || '', /^[a-f0-9]{40}$/, 'explicit WeChat fixture must be pinned')
+    assert.equal(execFileSync('git', ['-C', wechatDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), pinned)
+    execFileSync('git', ['-C', wechatDir, 'diff', '--quiet', 'HEAD', '--'])
+    assert.ok(existsSync(wechatManifestPath), 'explicit pinned WeChat fixture is required')
+  } else if (!existsSync(wechatManifestPath)) {
     t.skip('sibling linxiq-wechat repo not present in this checkout')
     return
   }
