@@ -88,6 +88,65 @@ export async function fetchSitePluginKeys({ server, fetchImpl = globalThis.fetch
   }
 }
 
+// A TLS-authenticated site key is public, but remains part of the trust
+// boundary. Persist only the validated Ed25519 key for that exact HTTPS
+// endpoint; never take a key from the ticket, another server or a redirect.
+export function leaseSiteIdentity(server) {
+  try {
+    const url = new URL(server)
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null
+    return url.toString()
+  } catch { return null }
+}
+
+function validatedLeaseKey(value) {
+  if (typeof value !== 'string' || value.length > 4096) return null
+  try {
+    const key = toEd25519PublicKey(value)
+    return key?.asymmetricKeyType === 'ed25519' ? key.export({ type: 'spki', format: 'pem' }).toString() : null
+  } catch { return null }
+}
+
+export function createLeaseSiteKeyCache({ directory, fetchKeys = fetchSitePluginKeys }) {
+  const memory = new Map(), pending = new Map()
+  const keyPath = site => join(directory, 'site-lease-key-' + createHash('sha256').update(site).digest('hex') + '.json')
+  function get(server) {
+    const site = leaseSiteIdentity(server)
+    if (!site) return null
+    if (memory.has(site)) return memory.get(site)
+    let key = null
+    try {
+      const parsed = JSON.parse(readFileSync(keyPath(site), 'utf8'))
+      if (parsed?.site === site) key = validatedLeaseKey(parsed.key)
+    } catch { /* no trusted persisted key */ }
+    memory.set(site, key)
+    return key
+  }
+  async function refresh(server) {
+    const site = leaseSiteIdentity(server)
+    if (!site) return null
+    if (pending.has(site)) return pending.get(site)
+    const work = (async () => {
+      let metadata
+      try { metadata = await fetchKeys({ server: site }) } catch {
+        return get(site) // Previously obtained over TLS; permits offline grace.
+      }
+      const key = validatedLeaseKey(metadata?.pluginLeasePublicKey)
+      // A successful response with an absent/invalid key is not a network
+      // outage. Do not keep accepting the previous key after rotation/removal.
+      memory.set(site, key)
+      try {
+        mkdirSync(directory, { recursive: true, mode: 0o700 })
+        writeFileAtomic(keyPath(site), JSON.stringify({ site, key }) + '\n', 0o600)
+      } catch { /* the verified in-memory key remains usable for this process */ }
+      return key
+    })().finally(() => { pending.delete(site) })
+    pending.set(site, work)
+    return work
+  }
+  return { get, refresh }
+}
+
 export async function fetchApprovedDownload({ server, token, pluginId, versionId, fetchImpl = globalThis.fetch }) {
   const meta = await apiJson({
     server,
@@ -206,6 +265,7 @@ export async function installFromMarket({
   userId,
   deviceId,
   fetchImpl = globalThis.fetch,
+  assertCurrent = () => {},
 }) {
   const catalog = await fetchMarketCatalog({ server, token, channel, fetchImpl })
   const entry = catalog.find(item => item.id === pluginId)
@@ -218,6 +278,7 @@ export async function installFromMarket({
     : { pluginLeasePublicKey: leasePublicKey, trustedPluginPublicKeys: trustedPublisherKeys }
 
   const effectiveLeaseKey = leasePublicKey || siteKeys.pluginLeasePublicKey
+  if (!validatedLeaseKey(effectiveLeaseKey)) throw fail('PLUGIN_LEASE_INVALID', '插件租约验证公钥不可用')
   const effectivePublisherKeys = Array.isArray(trustedPublisherKeys) && trustedPublisherKeys.length
     ? trustedPublisherKeys
     : (publisherPublicKeyPem ? [publisherPublicKeyPem] : siteKeys.trustedPluginPublicKeys)
@@ -256,9 +317,11 @@ export async function installFromMarket({
     deviceId,
     fetchImpl,
   })
+  assertCurrent()
   if (directory) {
     savePluginLease(directory, pluginId, {
       pluginId,
+      server: leaseSiteIdentity(server),
       ticket: lease.ticket,
       verifiedAt: Date.now(),
       payload: lease.verified?.payload ?? null,

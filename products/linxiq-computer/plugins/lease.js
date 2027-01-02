@@ -14,6 +14,11 @@ export const PLUGIN_LEASE_OFFLINE_GRACE_MS = 7 * 86_400_000
 
 const fail = (code, message) => Object.assign(new Error(message), { code })
 
+// Concrete entitlement refusals issued by the control plane. Generic
+// connectivity or token errors are not evidence of revocation.
+export const isLeaseAuthorityDenial = code =>
+  ['DEVICE_REVOKED', 'PLUGIN_NOT_FOUND', 'PRO_PLAN_REQUIRED', 'PLUGIN_LEASE_REVOKED'].includes(code)
+
 function decodeB64u(text) {
   if (typeof text !== 'string' || !/^[A-Za-z0-9_-]+$/.test(text)) {
     throw fail('PLUGIN_LEASE_INVALID', 'Malformed base64url segment in plugin lease')

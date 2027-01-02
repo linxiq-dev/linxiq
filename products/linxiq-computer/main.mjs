@@ -141,7 +141,8 @@ import { pathToFileURL } from 'node:url'
 import { sharedStorage } from './storage/index.js'
 import { startV1DriveSync } from './storage/r2-cloud.js'
 import { runStorageCli } from './storage/cli.js'
-import { fetchMarketCatalog, installFromMarket, fetchAndVerifyLease, fetchSitePluginKeys, loadSavedLeases, savePluginLease } from './plugins/market.js'
+import { isLeaseAuthorityDenial } from './plugins/lease.js'
+import { fetchMarketCatalog, installFromMarket, fetchAndVerifyLease, createLeaseSiteKeyCache, leaseSiteIdentity, loadSavedLeases, savePluginLease } from './plugins/market.js'
 import { createStoragePage } from './storage-window.js'
 import { createServices } from './services.js'
 import { WECHAT_WAKE_RPC } from './wechat-wake.js'
@@ -3985,31 +3986,46 @@ async function start() {
     if (op === 'delete') return mutate('DELETE', `/api/v1/services/${encodeURIComponent(p.id)}`)
     throw new Error(`未知的 1.0 共享服务操作: ${op}`)
   }
-  let cachedLeasePublicKey = null
-  const refreshSiteLeaseKey = async () => {
-    if (!settings.server) return cachedLeasePublicKey
-    try {
-      const site = await fetchSitePluginKeys({ server: remoteServer() })
-      if (site.pluginLeasePublicKey) cachedLeasePublicKey = site.pluginLeasePublicKey
-    } catch { /* non-fatal when offline */ }
-    return cachedLeasePublicKey
-  }
   const marketDir = () => join(home, 'plugins-market')
+  const leaseSiteKeys = createLeaseSiteKeyCache({ directory: marketDir() })
+  const refreshSiteLeaseKey = async () => {
+    const site = leaseSiteIdentity(settings.server && remoteServer())
+    if (!site) return null
+    const key = await leaseSiteKeys.refresh(site)
+    return site === leaseSiteIdentity(settings.server && remoteServer()) ? key : null
+  }
   control.pluginMarket = async ({ op = 'catalog', ...p } = {}) => {
     if (!runtime || !settings.server) throw new Error('请先登录 Linxiq 账号')
-    const server = remoteServer()
-    const token = () => runtime.hostAccessToken()
+    const connection = runtime, server = remoteServer(), device = hostId
+    const account = settings.account ?? connection.hostStatus().account
+    const current = () => connection === runtime && server === remoteServer() && device === hostId &&
+      account === (settings.account ?? runtime?.hostStatus().account)
+    const assertCurrent = () => {
+      if (!current()) throw Object.assign(new Error('插件租约账号已变化'), { code: 'PLUGIN_SCOPE_CHANGED' })
+    }
+    const token = async () => {
+      assertCurrent()
+      const value = await connection.hostAccessToken()
+      assertCurrent()
+      return value
+    }
     if (op === 'catalog') {
       return { items: await fetchMarketCatalog({ server, token, ...(p.channel ? { channel: p.channel } : {}) }) }
     }
     if (op === 'lease') {
       const leaseKey = await refreshSiteLeaseKey()
-      return fetchAndVerifyLease({ server, token, pluginId: p.id, leasePublicKey: leaseKey, deviceId: hostId })
+      if (!leaseKey || !device) throw Object.assign(new Error('插件租约验证公钥或设备身份不可用'), { code: 'PLUGIN_LEASE_INVALID' })
+      assertCurrent()
+      const lease = await fetchAndVerifyLease({ server, token, pluginId: p.id, leasePublicKey: leaseKey, deviceId: device })
+      assertCurrent()
+      return lease
     }
     if (op === 'install') {
       const leaseKey = await refreshSiteLeaseKey()
+      if (!leaseKey || !device) throw Object.assign(new Error('插件租约验证公钥或设备身份不可用'), { code: 'PLUGIN_LEASE_INVALID' })
+      assertCurrent()
       const hostAdapter = {
-        admin: (action, params) => plugins.owner({ action, params }),
+        admin: (action, params) => { assertCurrent(); return plugins.owner({ action, params }) },
       }
       const res = await installFromMarket({
         host: hostAdapter,
@@ -4021,7 +4037,8 @@ async function start() {
         enable: p.enable !== false,
         publisherPublicKeyPem: p.publisherPublicKeyPem,
         leasePublicKey: leaseKey,
-        deviceId: hostId,
+        deviceId: device,
+        assertCurrent,
       })
       await pluginMcpBridge?.sync?.().catch(() => {})
       return res
@@ -4340,22 +4357,49 @@ async function start() {
     pluginMcpBridge = bindPluginHostToMcpGateway({
       pluginHost: plugins,
       gateway: mcpGateway,
-      getLease: pluginId => loadSavedLeases(marketDir())[pluginId] ?? null,
-      leasePublicKeys: () => cachedLeasePublicKey,
+      getLease: pluginId => {
+        const record = loadSavedLeases(marketDir())[pluginId] ?? null
+        // A lease obtained for another server is not an optional local plugin.
+        if (record?.server && record.server !== leaseSiteIdentity(settings.server && remoteServer())) return { ticket: null }
+        return record
+      },
+      leasePublicKeys: () => hostId && settings.server ? leaseSiteKeys.get(remoteServer()) : null,
       userId: () => undefined,
       deviceId: () => hostId,
-      refreshLease: async pluginId => {
-        if (!runtime || !settings.server) return null
+      refreshLease: async (pluginId, previous) => {
+        const connection = runtime, server = leaseSiteIdentity(settings.server && remoteServer()), device = hostId
+        const account = settings.account ?? connection?.hostStatus().account
+        if (!connection || !server || !device) return null
+        const current = () => connection === runtime && server === leaseSiteIdentity(settings.server && remoteServer()) &&
+          device === hostId && account === (settings.account ?? runtime?.hostStatus().account)
         const leaseKey = await refreshSiteLeaseKey()
-        if (!leaseKey) return null
-        const fresh = await fetchAndVerifyLease({
-          server: remoteServer(),
-          token: () => runtime.hostAccessToken(),
-          pluginId,
-          leasePublicKey: leaseKey,
-          deviceId: hostId,
-        })
-        const entry = { pluginId, ticket: fresh.ticket, verifiedAt: Date.now(), payload: fresh.verified?.payload ?? null }
+        if (!leaseKey || !current()) return null
+        let fresh
+        try {
+          fresh = await fetchAndVerifyLease({
+            server,
+            token: async () => {
+              const value = await connection.hostAccessToken()
+              if (!current()) throw Object.assign(new Error('插件租约账号已变化'), { code: 'PLUGIN_SCOPE_CHANGED' })
+              return value
+            },
+            pluginId,
+            leasePublicKey: leaseKey,
+            deviceId: device,
+          })
+        } catch (error) {
+          // Do not let an offline restart revive a ticket the control plane
+          // explicitly rejected. Only annotate the exact still-current record.
+          if (current() && isLeaseAuthorityDenial(error?.code)) {
+            const stored = loadSavedLeases(marketDir())[pluginId]
+            if (stored?.ticket && stored.ticket === previous?.ticket && (!stored.server || stored.server === server)) {
+              try { savePluginLease(marketDir(), pluginId, { ...stored, server, deniedCode: error.code }) } catch { /* still propagate refusal */ }
+            }
+          }
+          throw error
+        }
+        if (!current()) return null
+        const entry = { pluginId, server, ticket: fresh.ticket, verifiedAt: Date.now(), payload: fresh.verified?.payload ?? null }
         savePluginLease(marketDir(), pluginId, entry)
         return entry
       },

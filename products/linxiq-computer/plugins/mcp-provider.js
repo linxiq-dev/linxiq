@@ -9,7 +9,7 @@
  *   (single-flight + failure cooldown), persisting via refreshLease, and 7-day offline grace fallback
  *   (signature is always verified; offline grace only tolerates expired exp, never forged tickets).
  */
-import { verifyPluginLease } from './lease.js'
+import { verifyPluginLease, isLeaseAuthorityDenial } from './lease.js'
 
 /**
  * Connect a `PluginHost` instance to `createLocalMcpGateway()` (`registerPlugin` / `unregisterPlugin`).
@@ -41,7 +41,9 @@ export function bindPluginHostToMcpGateway({
   refreshCooldownMs = 60_000,
   log = null,
 }) {
-  const registered = new Set()
+  const registered = new Map()
+  const leaseRequired = new Set()
+  const deniedTicket = new Map()
   let issuedSnapshot = 0
   let appliedSnapshot = 0
   const forget = id => {
@@ -51,63 +53,79 @@ export function bindPluginHostToMcpGateway({
   const lastRefreshFailedAt = new Map()
   const lastWarnAt = new Map()
 
-  async function ensureLeaseAllows(pluginId) {
-    const resolvedKeys = typeof leasePublicKeys === 'function' ? leasePublicKeys() : leasePublicKeys
-    if (typeof getLease !== 'function' || !resolvedKeys) return true
-    const initialRecord = getLease(pluginId)
-    if (!initialRecord) return true
+  const invalidLease = message => Object.assign(new Error(message), { code: 'PLUGIN_LEASE_INVALID' })
+  const ticketOf = record => typeof record === 'string' ? record : record?.ticket
 
-    const check = (record, offline) => {
+  // Read the persisted ticket and current identity on every admission. There is
+  // no snapshot of rights in the handler and no WAN request on the call path.
+  function localLease(pluginId) {
+    let record
+    try {
+      if (typeof getLease !== 'function') return { allowed: true, refresh: false }
+      record = getLease(pluginId)
+      // Plugins without configured marketplace leases retain existing optional
+      // lease behavior. Once seen, deleting a lease cannot make it optional.
+      if (record != null) leaseRequired.add(pluginId)
+      if (record == null) {
+        if (!leaseRequired.has(pluginId)) return { allowed: true, refresh: false }
+        throw invalidLease('Plugin entitlement lease is missing')
+      }
+      const ticket = ticketOf(record)
+      const rejected = deniedTicket.get(pluginId)
+      const refusal = isLeaseAuthorityDenial(record?.deniedCode) ? record.deniedCode : rejected && rejected.ticket === ticket ? rejected.code : null
+      if (refusal) throw Object.assign(new Error('Plugin entitlement renewal was denied'), { code: refusal })
+      const resolvedKeys = typeof leasePublicKeys === 'function' ? leasePublicKeys() : leasePublicKeys
       const pubKey = typeof resolvedKeys === 'string'
         ? resolvedKeys
         : (resolvedKeys?.[record?.keyId] ?? Object.values(resolvedKeys ?? {})[0])
-      if (!pubKey) throw Object.assign(new Error('no lease public key'), { code: 'PLUGIN_LEASE_INVALID' })
-      const ticket = typeof record === 'string' ? record : record?.ticket
-      verifyPluginLease(ticket, {
-        publicKey: pubKey,
-        pluginId,
-        userId: userId(),
-        deviceId: deviceId(),
-        offline,
-        now: leaseNow,
+      if (!pubKey) throw invalidLease('Plugin entitlement verification key is unavailable')
+
+      // The verifier checks signature and identity even during the documented
+      // seven-day offline grace. Its result indicates whether renewal is due.
+      const result = verifyPluginLease(ticket, {
+        publicKey: pubKey, pluginId, userId: userId(), deviceId: deviceId(),
+        offline: true, now: leaseNow,
       })
+      return { record, allowed: true, refresh: result.offlineGrace }
+    } catch (error) {
+      return { record, allowed: false, refresh: true, error: error?.code ? error : invalidLease('Plugin entitlement lease cannot be verified') }
     }
+  }
 
-    try { check(initialRecord, false); return true } catch { /* expired or needs refresh */ }
-
-    if (typeof refreshLease === 'function') {
-      const lastFail = lastRefreshFailedAt.get(pluginId) ?? 0
-      if (leaseNow() - lastFail >= refreshCooldownMs) {
-        let p = refreshInFlight.get(pluginId)
-        if (!p) {
-          p = Promise.resolve()
-            .then(() => refreshLease(pluginId, initialRecord))
-            .then(record => {
-              if (record) {
-                try { check(record, false); lastRefreshFailedAt.delete(pluginId); return record } catch { /* bad refreshed ticket */ }
-              }
-              lastRefreshFailedAt.set(pluginId, leaseNow())
-              return null
-            })
-            .catch(() => { lastRefreshFailedAt.set(pluginId, leaseNow()); return null })
-            .finally(() => { refreshInFlight.delete(pluginId) })
-          refreshInFlight.set(pluginId, p)
+  // Renewal remains single-flight with failure cooldown. The caller always
+  // re-reads and verifies the current persisted ticket afterwards; a late
+  // refresh's captured ticket/identity is never used for admission.
+  function renewLease(pluginId, record) {
+    if (typeof refreshLease !== 'function') return null
+    const existing = refreshInFlight.get(pluginId)
+    if (existing) return existing
+    if (leaseNow() - (lastRefreshFailedAt.get(pluginId) ?? -Infinity) < refreshCooldownMs) return null
+    const p = Promise.resolve()
+      .then(() => refreshLease(pluginId, record))
+      .then(() => {
+        const current = localLease(pluginId)
+        if (current.allowed && !current.refresh) lastRefreshFailedAt.delete(pluginId)
+        else lastRefreshFailedAt.set(pluginId, leaseNow())
+      })
+      .catch(error => {
+        // Offline grace tolerates loss of contact, not explicit refusal by
+        // the authority. A genuinely new signed ticket can restore access.
+        if (isLeaseAuthorityDenial(error?.code)) {
+          deniedTicket.set(pluginId, { ticket: ticketOf(record), code: error.code })
         }
-        const refreshed = await p
-        if (refreshed) return true
-      }
-    }
+        lastRefreshFailedAt.set(pluginId, leaseNow())
+      })
+      .finally(() => { refreshInFlight.delete(pluginId) })
+    refreshInFlight.set(pluginId, p)
+    return p
+  }
 
-    // Offline grace: verifyPluginLease still verifies the Ed25519 signature and scope, only allowing an
-    // expired exp within PLUGIN_LEASE_OFFLINE_GRACE_MS. Forged or mismatched tickets can never pass here.
-    try { check(initialRecord, true); return true } catch {}
-
+  function warnLease(pluginId) {
     const lastW = lastWarnAt.get(pluginId) ?? 0
     if (leaseNow() - lastW >= 300_000) {
       lastWarnAt.set(pluginId, leaseNow())
       try { log?.(`plugin mcp bridge: ${pluginId} lease invalid and refresh unavailable; withholding tools until a valid lease is available`) } catch {}
     }
-    return false
   }
 
   async function sync() {
@@ -121,19 +139,15 @@ export function bindPluginHostToMcpGateway({
     const installed = snapshot?.installed ?? snapshot?.plugins ?? []
     // A stale status or lease promise must never re-register a removed plugin.
     // Only supersede an older sync once a newer status has actually returned.
-    if (generation < appliedSnapshot) return { active: [...registered] }
+    if (generation < appliedSnapshot) return { active: [...registered.keys()] }
     appliedSnapshot = generation
     const active = installed.filter(plugin => plugin.enabled && (plugin.running === true || plugin.state === 'ready'))
     const activeIds = new Set(active.map(plugin => plugin.id))
-    for (const id of registered) if (!activeIds.has(id)) forget(id)
+    for (const id of registered.keys()) if (!activeIds.has(id)) forget(id)
 
-    await Promise.all(active.map(async plugin => {
-      // Do not cache this decision with the catalog: verify entitlement on every
-      // sync. Independent plugins must not wait for an unrelated lease refresh.
-      const allowed = await ensureLeaseAllows(plugin.id)
-      if (generation !== appliedSnapshot) return
-      if (!allowed) { forget(plugin.id); return }
-
+    function mount(plugin) {
+      // A handler retained across remove/regrant cannot use the later mount.
+      const mountToken = registered.get(plugin.id) ?? Symbol(plugin.id)
       const rawTools = Array.isArray(plugin.liveTools) && plugin.liveTools.length
         ? plugin.liveTools
         : (Array.isArray(plugin.tools) ? plugin.tools : [])
@@ -164,6 +178,16 @@ export function bindPluginHostToMcpGateway({
           : {}),
         tools,
         async call(toolName, args, ctx) {
+          if (registered.get(plugin.id) !== mountToken) {
+            throw Object.assign(new Error('Plugin registration is no longer active'), { code: 'PLUGIN_UNAVAILABLE' })
+          }
+          const admission = localLease(plugin.id)
+          if (!admission.allowed) {
+            forget(plugin.id)
+            throw admission.error
+          }
+          ctx?.signal?.throwIfAborted()
+          // The host separately revalidates current resource and write grants.
           const rpcMsg = {
             jsonrpc: '2.0',
             id: 1,
@@ -188,13 +212,30 @@ export function bindPluginHostToMcpGateway({
           return response?.result ?? response
         },
       })
-      registered.add(plugin.id)
+      registered.set(plugin.id, mountToken)
+    }
+
+    await Promise.all(active.map(async plugin => {
+      // Withhold unverifiable tickets *before* beginning a possible network
+      // refresh; healthy plugins and valid signed grace remain usable.
+      let admission = localLease(plugin.id)
+      if (admission.allowed) mount(plugin)
+      else forget(plugin.id)
+      if (!admission.refresh) return
+      const pending = renewLease(plugin.id, admission.record)
+      if (pending) {
+        await pending
+        if (generation !== appliedSnapshot) return
+        admission = localLease(plugin.id)
+      }
+      if (admission.allowed) mount(plugin)
+      else { forget(plugin.id); warnLease(plugin.id) }
     }))
-    return { active: [...registered] }
+    return { active: [...registered.keys()] }
   }
 
   return {
     sync,
-    activePlugins: () => [...registered],
+    activePlugins: () => [...registered.keys()],
   }
 }
